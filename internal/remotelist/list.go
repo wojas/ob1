@@ -58,6 +58,7 @@ type serverMessage struct {
 
 type pushMessage struct {
 	Op      string `json:"op"`
+	Version int64  `json:"version"`
 	UID     int64  `json:"uid"`
 	Path    string `json:"path"`
 	Size    int64  `json:"size"`
@@ -516,7 +517,7 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 					}
 				}
 			}
-			return 0, changed, nil
+			return push.Version, changed, nil
 		}
 
 		path, err := vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Path)
@@ -545,7 +546,7 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 			Folder: push.Folder,
 			Extra:  previous.Extra,
 		}
-		return 0, true, nil
+		return push.Version, true, nil
 	default:
 		if msg.Status == "err" || msg.Res == "err" {
 			return 0, false, errors.New(strings.TrimSpace(msg.Msg))

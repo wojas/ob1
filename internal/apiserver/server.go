@@ -941,12 +941,17 @@ func (m *Manager) watchLoop(ctx context.Context) {
 		err := remotelist.WatchEntries(ctx, m.logger, m.userToken, m.vaultState, &baseline, func(next remotelist.CacheState) error {
 			m.opMu.Lock()
 			defer m.opMu.Unlock()
-			m.logAction("watch_snapshot", "version", next.Version, "entries", len(next.Entries))
+			previous := m.snapshotForRemote()
+			versionStatus := "advanced"
+			if next.Version == previous.Version {
+				versionStatus = "unchanged_no_push_version"
+			}
+			m.logAction("watch_snapshot", "from_version", previous.Version, "to_version", next.Version, "version_status", versionStatus, "entries", len(next.Entries))
 			summary, err := m.applySnapshot(ctx, next, nil)
 			if err != nil {
 				return err
 			}
-			m.logger.Info("api sync updated from watcher", "from_version", baseline.Version, "to_version", next.Version, "entries", len(next.Entries), "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
+			m.logger.Info("api sync updated from watcher", "from_version", previous.Version, "to_version", next.Version, "version_status", versionStatus, "entries", len(next.Entries), "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
 			return nil
 		})
 		if ctx.Err() != nil {
