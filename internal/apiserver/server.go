@@ -43,7 +43,7 @@ const (
 	defaultPollInterval    = 5 * time.Minute
 	defaultRetryMin        = 2 * time.Second
 	defaultRetryMax        = 1 * time.Minute
-	defaultWatchStableTime = 45 * time.Second
+	defaultWatchStableTime = 5 * time.Minute
 )
 
 type AuthState struct {
