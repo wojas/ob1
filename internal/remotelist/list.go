@@ -91,6 +91,11 @@ type Upload struct {
 	MTime int64
 }
 
+const (
+	watchKeepaliveInterval = 30 * time.Second
+	watchIdleTimeout       = 2 * time.Minute
+)
+
 type pullRequest struct {
 	Op  string `json:"op"`
 	UID int64  `json:"uid"`
@@ -174,7 +179,11 @@ func WatchEntries(ctx context.Context, logger *slog.Logger, token string, state 
 		_ = conn.Close()
 	}()
 
-	entries, version, err := snapshotEntries(logger, conn, rawKey, state, baselineEntries)
+	keepaliveDone := make(chan struct{})
+	defer close(keepaliveDone)
+	go watchKeepalive(ctx, logger, conn, keepaliveDone)
+
+	entries, version, err := snapshotEntriesWithReader(logger, conn, rawKey, state, baselineEntries, readWatchJSONMessage)
 	if err != nil {
 		return err
 	}
@@ -191,12 +200,8 @@ func WatchEntries(ctx context.Context, logger *slog.Logger, token string, state 
 		entriesByUID[entry.UID] = entry
 	}
 
-	keepaliveDone := make(chan struct{})
-	defer close(keepaliveDone)
-	go watchKeepalive(ctx, logger, conn, keepaliveDone)
-
 	for {
-		payload, err := readJSONMessage(logger, conn)
+		payload, err := readWatchJSONMessage(logger, conn)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -236,7 +241,7 @@ func WatchEntries(ctx context.Context, logger *slog.Logger, token string, state 
 }
 
 func watchKeepalive(ctx context.Context, logger *slog.Logger, conn *websocket.Conn, done <-chan struct{}) {
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(watchKeepaliveInterval)
 	defer ticker.Stop()
 
 	for {
@@ -454,13 +459,17 @@ func dialAndInit(ctx context.Context, logger *slog.Logger, token string, state v
 }
 
 func snapshotEntries(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state vaultstore.VaultState, baseline []Entry) ([]Entry, int64, error) {
+	return snapshotEntriesWithReader(logger, conn, rawKey, state, baseline, readJSONMessage)
+}
+
+func snapshotEntriesWithReader(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state vaultstore.VaultState, baseline []Entry, read func(*slog.Logger, *websocket.Conn) ([]byte, error)) ([]Entry, int64, error) {
 	entriesByUID := make(map[int64]Entry, len(baseline))
 	for _, entry := range baseline {
 		entriesByUID[entry.UID] = entry
 	}
 
 	for {
-		payload, err := readJSONMessage(logger, conn)
+		payload, err := read(logger, conn)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -644,6 +653,17 @@ func readJSONMessage(logger *slog.Logger, conn *websocket.Conn) ([]byte, error) 
 	logger.Debug("websocket recv", "payload", prettyJSON(body))
 
 	return body, nil
+}
+
+func readWatchJSONMessage(logger *slog.Logger, conn *websocket.Conn) ([]byte, error) {
+	return readWatchJSONMessageWithTimeout(logger, conn, watchIdleTimeout)
+}
+
+func readWatchJSONMessageWithTimeout(logger *slog.Logger, conn *websocket.Conn, idleTimeout time.Duration) ([]byte, error) {
+	if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+		return nil, fmt.Errorf("set websocket read deadline: %w", err)
+	}
+	return readJSONMessage(logger, conn)
 }
 
 func readCommandResponse(logger *slog.Logger, conn *websocket.Conn) ([]byte, error) {
