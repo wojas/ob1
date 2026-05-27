@@ -951,19 +951,28 @@ func (m *Manager) watchLoop(ctx context.Context) {
 			if err != nil {
 				return err
 			}
-			m.logger.Info("api sync updated from watcher", "from_version", previous.Version, "to_version", next.Version, "version_status", versionStatus, "entries", len(next.Entries), "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
+			if next.Version != previous.Version || summary.filesWritten != 0 || summary.filesRemoved != 0 || len(next.Entries) != len(previous.Entries) {
+				m.logger.Info("api sync updated from watcher", "from_version", previous.Version, "to_version", next.Version, "version_status", versionStatus, "entries", len(next.Entries), "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
+			} else {
+				m.logger.Debug("api watcher snapshot unchanged", "version", next.Version, "entries", len(next.Entries))
+			}
 			return nil
 		})
 		if ctx.Err() != nil {
 			m.logAction("watch_loop_stop", "reason", "context_done")
 			return
 		}
-		if time.Since(started) >= durationOrDefault(m.watchStableTime, defaultWatchStableTime) {
+		watchDuration := time.Since(started)
+		if watchDuration >= durationOrDefault(m.watchStableTime, defaultWatchStableTime) {
 			attempt = 0
 		}
 		attempt++
 		delay := retryDelay(attempt, m.retryMin, m.retryMax)
-		m.logger.Warn("api websocket watcher stopped", "error", err, "retry_in", delay)
+		if isQuietWatcherStop(err, watchDuration, m.watchStableTime) {
+			m.logger.Debug("api websocket watcher reconnecting", "error", err, "retry_in", delay, "watch_duration", watchDuration)
+		} else {
+			m.logger.Warn("api websocket watcher stopped", "error", err, "retry_in", delay, "watch_duration", watchDuration)
+		}
 		m.logAction("watch_stopped", "attempt", attempt, "retry_in", delay.String(), "error", errString(err))
 		select {
 		case <-ctx.Done():
@@ -1465,6 +1474,16 @@ func resetTimer(timer *time.Timer, delay time.Duration) {
 		}
 	}
 	timer.Reset(delay)
+}
+
+func isQuietWatcherStop(err error, watchDuration time.Duration, stableTime time.Duration) bool {
+	if err == nil || watchDuration < durationOrDefault(stableTime, defaultWatchStableTime) {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "unexpected eof") ||
+		strings.Contains(text, "operation timed out") ||
+		strings.Contains(text, "close 1006")
 }
 
 func errString(err error) string {
