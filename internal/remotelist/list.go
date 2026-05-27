@@ -96,6 +96,10 @@ type pullRequest struct {
 	UID int64  `json:"uid"`
 }
 
+type pingRequest struct {
+	Op string `json:"op"`
+}
+
 type pullResponse struct {
 	Deleted bool  `json:"deleted"`
 	Size    int64 `json:"size"`
@@ -187,6 +191,10 @@ func WatchEntries(ctx context.Context, logger *slog.Logger, token string, state 
 		entriesByUID[entry.UID] = entry
 	}
 
+	keepaliveDone := make(chan struct{})
+	defer close(keepaliveDone)
+	go watchKeepalive(ctx, logger, conn, keepaliveDone)
+
 	for {
 		payload, err := readJSONMessage(logger, conn)
 		if err != nil {
@@ -223,6 +231,25 @@ func WatchEntries(ctx context.Context, logger *slog.Logger, token string, state 
 			SavedAt: time.Now().UTC(),
 		}); err != nil {
 			return err
+		}
+	}
+}
+
+func watchKeepalive(ctx context.Context, logger *slog.Logger, conn *websocket.Conn, done <-chan struct{}) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+			if err := writeJSONMessage(logger, conn, pingRequest{Op: "ping"}); err != nil {
+				logger.Debug("websocket keepalive failed", "error", err)
+				return
+			}
 		}
 	}
 }

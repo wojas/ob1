@@ -447,6 +447,10 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 			}
 
 			switch envelope.Op {
+			case "ping":
+				if err := writeWSJSON(conn, map[string]any{"op": "pong"}); err != nil {
+					return
+				}
 			case "pull":
 				var req pullRequest
 				if err := json.Unmarshal(message, &req); err != nil {
