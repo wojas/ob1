@@ -513,7 +513,6 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 					if entry.Path == deletedPath {
 						delete(entriesByUID, uid)
 						changed = true
-						break
 					}
 				}
 			}
@@ -534,6 +533,11 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 		}
 
 		previous := entriesByUID[push.UID]
+		for uid, entry := range entriesByUID {
+			if uid != push.UID && entry.Path == path {
+				delete(entriesByUID, uid)
+			}
+		}
 		entriesByUID[push.UID] = Entry{
 			Path:   path,
 			UID:    push.UID,
