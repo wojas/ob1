@@ -25,3 +25,19 @@ documentation and observed traffic.
 - Unclear: Is `relatedpath` intended to atomically move entries, or to copy metadata/body to a new path while requiring a separate delete of the old path?
 - Current client behavior: after rename push, sends an explicit delete push for the source path.
 - Why this matters: without explicit source deletion, clients can appear to rename successfully but revert after sync.
+
+## 2026-04-24
+
+1. Server-side compare-and-swap semantics for file writes/deletes
+- Context: The local Safe Notes REST API requires ETags for existing-file `PUT`
+  and all `DELETE` requests so agents cannot accidentally overwrite stale
+  content.
+- Unclear: The documented websocket `push` protocol does not expose a
+  server-enforced precondition such as "only update/delete if the previous
+  plaintext hash is X".
+- Current client behavior: the local API refreshes metadata immediately before
+  mutation and enforces ETag checks locally before sending `push` or delete
+  operations.
+- Why this matters: local ETag checks prevent stale agent mistakes and
+  concurrent local API writes, but cannot prove atomicity against a remote
+  client that changes the same path after the final metadata refresh.

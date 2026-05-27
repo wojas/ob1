@@ -142,6 +142,90 @@ func SyncEntries(ctx context.Context, logger *slog.Logger, token string, state v
 	}, nil
 }
 
+func WatchEntries(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, cached *CacheState, onSnapshot func(CacheState) error) error {
+	if strings.TrimSpace(token) == "" {
+		return errors.New("missing auth token")
+	}
+	if onSnapshot == nil {
+		return errors.New("missing snapshot callback")
+	}
+
+	startVersion := int64(0)
+	initial := true
+	baselineEntries := []Entry(nil)
+	if cached != nil {
+		startVersion = cached.Version
+		initial = false
+		baselineEntries = append([]Entry(nil), cached.Entries...)
+	}
+
+	rawKey, conn, err := dialAndInit(ctx, logger, token, state, startVersion, initial)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	go func() {
+		<-ctx.Done()
+		_ = conn.Close()
+	}()
+
+	entries, version, err := snapshotEntries(logger, conn, rawKey, state, baselineEntries)
+	if err != nil {
+		return err
+	}
+	if err := onSnapshot(CacheState{
+		Version: version,
+		Entries: entries,
+		SavedAt: time.Now().UTC(),
+	}); err != nil {
+		return err
+	}
+
+	entriesByUID := make(map[int64]Entry, len(entries))
+	for _, entry := range entries {
+		entriesByUID[entry.UID] = entry
+	}
+
+	for {
+		payload, err := readJSONMessage(logger, conn)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+
+		nextVersion, changed, err := applySnapshotMessage(rawKey, state, entriesByUID, payload)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			continue
+		}
+		if nextVersion > 0 {
+			version = nextVersion
+		}
+
+		nextEntries := make([]Entry, 0, len(entriesByUID))
+		for _, entry := range entriesByUID {
+			nextEntries = append(nextEntries, entry)
+		}
+		sort.Slice(nextEntries, func(i, j int) bool {
+			if nextEntries[i].Path == nextEntries[j].Path {
+				return nextEntries[i].UID < nextEntries[j].UID
+			}
+			return nextEntries[i].Path < nextEntries[j].Path
+		})
+		if err := onSnapshot(CacheState{
+			Version: version,
+			Entries: nextEntries,
+			SavedAt: time.Now().UTC(),
+		}); err != nil {
+			return err
+		}
+	}
+}
+
 func ReadFile(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, targetPath string, cached *CacheState, useCache bool) ([]byte, CacheState, error) {
 	files, snapshot, err := ReadFiles(ctx, logger, token, state, []string{targetPath}, cached, useCache)
 	if err != nil {
@@ -341,10 +425,7 @@ func snapshotEntries(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, s
 			return nil, 0, fmt.Errorf("decode websocket message: %w", err)
 		}
 
-		switch msg.Op {
-		case "pong":
-			continue
-		case "ready":
+		if msg.Op == "ready" {
 			var ready struct {
 				Op      string `json:"op"`
 				Version int64  `json:"version"`
@@ -364,62 +445,95 @@ func snapshotEntries(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, s
 				return entries[i].Path < entries[j].Path
 			})
 			return entries, ready.Version, nil
-		case "push":
-			var push pushMessage
-			if err := json.Unmarshal(payload, &push); err != nil {
-				return nil, 0, fmt.Errorf("decode push message: %w", err)
-			}
+		}
 
-			if push.Deleted {
-				if push.UID != 0 {
+		_, _, err = applySnapshotMessage(rawKey, state, entriesByUID, payload)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+}
+
+func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByUID map[int64]Entry, payload []byte) (int64, bool, error) {
+	var msg serverMessage
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return 0, false, fmt.Errorf("decode websocket message: %w", err)
+	}
+
+	switch msg.Op {
+	case "pong":
+		return 0, false, nil
+	case "ready":
+		var ready struct {
+			Op      string `json:"op"`
+			Version int64  `json:"version"`
+		}
+		if err := json.Unmarshal(payload, &ready); err != nil {
+			return 0, false, fmt.Errorf("decode ready message: %w", err)
+		}
+		return ready.Version, true, nil
+	case "push":
+		var push pushMessage
+		if err := json.Unmarshal(payload, &push); err != nil {
+			return 0, false, fmt.Errorf("decode push message: %w", err)
+		}
+
+		if push.Deleted {
+			changed := false
+			if push.UID != 0 {
+				if _, exists := entriesByUID[push.UID]; exists {
 					delete(entriesByUID, push.UID)
+					changed = true
 				}
-				if strings.TrimSpace(push.Path) != "" {
-					deletedPath, err := vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Path)
-					if err != nil {
-						return nil, 0, fmt.Errorf("decode deleted remote path: %w", err)
-					}
-					for uid, entry := range entriesByUID {
-						if entry.Path == deletedPath {
-							delete(entriesByUID, uid)
-							break
-						}
-					}
-				}
-				continue
 			}
-
-			path, err := vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Path)
-			if err != nil {
-				return nil, 0, fmt.Errorf("decode remote path for uid %d: %w", push.UID, err)
-			}
-
-			hash := ""
-			if strings.TrimSpace(push.Hash) != "" {
-				hash, err = vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Hash)
+			if strings.TrimSpace(push.Path) != "" {
+				deletedPath, err := vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Path)
 				if err != nil {
-					return nil, 0, fmt.Errorf("decode remote hash for uid %d: %w", push.UID, err)
+					return 0, false, fmt.Errorf("decode deleted remote path: %w", err)
+				}
+				for uid, entry := range entriesByUID {
+					if entry.Path == deletedPath {
+						delete(entriesByUID, uid)
+						changed = true
+						break
+					}
 				}
 			}
+			return 0, changed, nil
+		}
 
-			previous := entriesByUID[push.UID]
-			entriesByUID[push.UID] = Entry{
-				Path:   path,
-				UID:    push.UID,
-				Size:   push.Size,
-				Pieces: push.Pieces,
-				Hash:   hash,
-				CTime:  push.CTime,
-				MTime:  push.MTime,
-				Device: push.Device,
-				Folder: push.Folder,
-				Extra:  previous.Extra,
-			}
-		default:
-			if msg.Status == "err" || msg.Res == "err" {
-				return nil, 0, errors.New(strings.TrimSpace(msg.Msg))
+		path, err := vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Path)
+		if err != nil {
+			return 0, false, fmt.Errorf("decode remote path for uid %d: %w", push.UID, err)
+		}
+
+		hash := ""
+		if strings.TrimSpace(push.Hash) != "" {
+			hash, err = vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Hash)
+			if err != nil {
+				return 0, false, fmt.Errorf("decode remote hash for uid %d: %w", push.UID, err)
 			}
 		}
+
+		previous := entriesByUID[push.UID]
+		entriesByUID[push.UID] = Entry{
+			Path:   path,
+			UID:    push.UID,
+			Size:   push.Size,
+			Pieces: push.Pieces,
+			Hash:   hash,
+			CTime:  push.CTime,
+			MTime:  push.MTime,
+			Device: push.Device,
+			Folder: push.Folder,
+			Extra:  previous.Extra,
+		}
+		return 0, true, nil
+	default:
+		if msg.Status == "err" || msg.Res == "err" {
+			return 0, false, errors.New(strings.TrimSpace(msg.Msg))
+		}
+		return 0, false, nil
 	}
 }
 

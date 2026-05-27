@@ -39,6 +39,7 @@ ob1 pull --delete-unknown     # mirror remote deletions for non-hidden files
 ob1 put path/to/note.md       # upload specific files
 ob1 experimental mv note.md archive/note.md # experimental rename/move (see warning below)
 ob1 rm path/to/note.md        # remove remote + local copy (local backup by default)
+ob1 api --listen 127.0.0.1:27123 # run the safer local REST API for agents
 ```
 
 Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that directory to your vault. All subsequent commands operate relative to this directory.
@@ -58,11 +59,47 @@ Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that
 | `get <file> [...]` | Download specific files. Skips files that are already up to date locally. Use `--merge` to merge text changes instead of overwriting. |
 | `pull` | Download all remote files. Use `--only-notes` to limit to `.md` files, `--merge` to merge text changes, and `--delete-unknown` to remove non-hidden local files that no longer exist remotely. Existing files are backed up before overwrite or deletion unless `--no-backup` is set. |
 | `put <file> [...]` | Upload local files to the vault. Skips unchanged files. |
+| `api --listen <host:port>` | Run an authenticated local REST API for safer agent access to vault files. Requires an explicit listen address and binds only to loopback unless `--allow-non-loopback` is set. |
 | `experimental` | Experimental commands with known sync bugs. Do not use on production data. |
 | `experimental mv <source> <destination>` | Move or rename a remote file and its local copy. Destination must include a filename (directory paths like `archive/` are rejected). If the local destination exists, it is backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
 | `rm <file> [...]` | Remove remote files from the vault and remove local copies. Local files are backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
 
 All commands support `--debug` for request and protocol logging, `--no-cache` to bypass the local snapshot cache, and `--dry-run` to show what would change without making local changes. `status` also supports `-v` for human-readable explanations.
+
+`api` does not support `--dry-run` because startup may create `.ob1/api-auth.json`
+and `.ob1/api-cache/`.
+
+## Safe Notes API
+
+`ob1 api --listen 127.0.0.1:27123` starts a long-running local API intended for
+AI agents and other automation. Every request under `/api` requires:
+
+```http
+Authorization: Bearer <token>
+```
+
+The token is generated once in `.ob1/api-auth.json`. The server keeps
+`.ob1/api-cache/` synchronized while running and serves reads/searches from that
+cache.
+
+Useful endpoints:
+
+| Endpoint | Description |
+|---|---|
+| `GET /api` | Agent instructions with examples and constraints. |
+| `GET /api/notes/<path>` | Return a file body with `ETag` and `X-Ob1-ETag`, or list a folder. |
+| `GET /api/list?regexp=<re>` | List the whole vault, optionally filtered by Go regexp. |
+| `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`. |
+| `DELETE /api/notes/<path>` | Delete a file. Requires `If-Match`. |
+| `GET /api/ripgrep?q=<text>` | Search cached `.md` files only with constrained ripgrep options. |
+
+The HTTP `ETag` header is quoted as required by the HTTP spec. For easier agent
+use, JSON `etag` fields and `X-Ob1-ETag` contain the bare hash, and `If-Match`
+accepts either the quoted ETag or the bare hash.
+
+Paths are vault-relative slash paths. Absolute paths, `.` or `..` segments,
+backslashes, empty interior segments, and NUL bytes are rejected. The API does
+not expose rename/move, folder creation, or folder deletion.
 
 ## Experimental Commands
 
@@ -82,6 +119,8 @@ ob1 rm old/path.md
 | `~/.ob1/user.json` | Session token (user-level, shared across vaults) |
 | `.ob1/vault.json` | Vault config: ID, host, encryption key, device name, and sync state |
 | `.ob1/cache.json` | Cached remote file listing for faster `list` and `status` |
+| `.ob1/api-auth.json` | Local REST API bearer token |
+| `.ob1/api-cache/` | Materialized cache used by `ob1 api` |
 | `.ob1/base/` | Merge bases used by `get --merge` and `pull --merge` |
 | `.ob1/backup/` | Backups created by `pull` before overwriting or deleting local files |
 

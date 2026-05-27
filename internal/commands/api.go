@@ -1,0 +1,137 @@
+package commands
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/wojas/ob1/internal/apiserver"
+	"github.com/wojas/ob1/internal/vaultstore"
+)
+
+func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
+	var listenAddr string
+	var allowNonLoopback bool
+
+	cmd := &cobra.Command{
+		Use:   "api --listen HOST:PORT",
+		Short: "Run the authenticated local Safe Notes REST API",
+		Long: strings.TrimSpace(`
+Run a local REST API for safer agent access to vault files.
+
+Every /api request requires Authorization: Bearer <token>. The token is stored
+in .ob1/api-auth.json and generated once when missing.
+
+The API keeps .ob1/api-cache/ synchronized with the remote vault while running.
+Existing-file PUT and all DELETE requests require If-Match. The HTTP ETag
+header is quoted as required by the RFC; JSON etag fields and X-Ob1-ETag use the
+bare hash, and If-Match accepts either form.
+
+Path constraints: paths are vault-relative slash paths. Absolute paths, "." and
+".." segments, backslashes, empty interior segments, and NUL bytes are rejected.
+
+Ripgrep is exposed only as /api/ripgrep?q=... against cached .md files. Only
+safe query parameters are accepted; arbitrary command-line flags are not.
+`),
+		Example: strings.TrimSpace(`
+  ob1 api --listen 127.0.0.1:27123
+  curl -H "Authorization: Bearer $(jq -r .token .ob1/api-auth.json)" http://127.0.0.1:27123/api
+`),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if rt.IsDryRun() {
+				return errors.New("--dry-run is not supported for api")
+			}
+			if err := validateListenAddress(listenAddr, allowNonLoopback); err != nil {
+				return err
+			}
+
+			logger := rt.NewLogger(*debug)
+			userState, err := rt.Store.Load()
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return errors.New("no local session found; login first")
+				}
+				return err
+			}
+			vaultState, err := vaultstore.NewInDir(".").Load()
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return errors.New("no local vault config found; run `ob1 vault setup <id>` first")
+				}
+				return err
+			}
+
+			auth, err := apiserver.LoadOrCreateAuth(".")
+			if err != nil {
+				return err
+			}
+			manager := apiserver.NewManager(".", logger, userState.Token, vaultState)
+			if err := manager.Start(cmd.Context()); err != nil {
+				return err
+			}
+			defer manager.Close()
+
+			listener, err := (&net.ListenConfig{}).Listen(cmd.Context(), "tcp", listenAddr)
+			if err != nil {
+				return fmt.Errorf("listen on %s: %w", listenAddr, err)
+			}
+			defer listener.Close()
+
+			server := &http.Server{
+				Handler: apiserver.NewServer(auth.Token, manager, logger).Handler(),
+			}
+			go func() {
+				<-cmd.Context().Done()
+				_ = server.Shutdown(context.Background())
+			}()
+
+			logger.Info("api server listening", "addr", listener.Addr().String())
+			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				return err
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&listenAddr, "listen", "", "explicit HOST:PORT to listen on; loopback is required unless --allow-non-loopback is set")
+	cmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "allow binding the API server to a non-loopback host")
+	_ = cmd.MarkFlagRequired("listen")
+
+	return cmd
+}
+
+func validateListenAddress(addr string, allowNonLoopback bool) error {
+	if strings.TrimSpace(addr) == "" {
+		return errors.New("--listen is required")
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid --listen %q: expected HOST:PORT", addr)
+	}
+	if strings.TrimSpace(host) == "" {
+		return errors.New("--listen host must be explicit; use 127.0.0.1:PORT or localhost:PORT")
+	}
+	if strings.TrimSpace(port) == "" {
+		return errors.New("--listen port must be explicit")
+	}
+	if _, err := net.LookupPort("tcp", port); err != nil {
+		return fmt.Errorf("invalid --listen port %q: %w", port, err)
+	}
+	if allowNonLoopback {
+		return nil
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("--listen host %q is not loopback; use --allow-non-loopback to override", host)
+}
