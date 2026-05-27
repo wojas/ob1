@@ -570,7 +570,7 @@ func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 		if message == "" {
 			message = err.Error()
 		}
-		writeError(w, http.StatusInternalServerError, message, "The cached search failed. Retry after the API has had time to resync; if it repeats, inspect the server logs.")
+		writeError(w, http.StatusInternalServerError, message, "The synchronized Markdown search failed. Retry after the API has had time to resync; if it repeats, inspect the server logs.")
 		return
 	}
 
@@ -1042,7 +1042,7 @@ func writeError(w http.ResponseWriter, status int, message string, hint string) 
 func defaultErrorHint(status int) string {
 	switch status {
 	case http.StatusUnauthorized:
-		return "Read the bearer token from .ob1/api-auth.json and send Authorization: Bearer <token> on every /api request."
+		return "Get the bearer token from the API operator or configured environment and send Authorization: Bearer <token> on every /api request. Never read or modify .ob1/ state directly."
 	case http.StatusMethodNotAllowed:
 		return "Use GET for /api, /api/notes, /api/list, and /api/ripgrep; use PUT or DELETE only with /api/notes/<path>."
 	case http.StatusNotFound:
@@ -1110,7 +1110,8 @@ Use this API instead of shelling out for note access.
 Authentication:
 
 - Send ` + "`Authorization: Bearer <token>`" + ` on every request.
-- Read the token from ` + "`.ob1/api-auth.json`" + `.
+- Get the token from the user, process supervisor, or configured environment.
+- Never read, write, delete, rename, or otherwise inspect files under ` + "`.ob1/`" + `; that directory is private ob1 state.
 
 Read:
 
@@ -1133,9 +1134,10 @@ Delete:
 
 Search:
 
-- ` + "`GET /api/ripgrep?q=text`" + ` searches cached Markdown files only.
+- ` + "`GET /api/ripgrep?q=text`" + ` searches the synchronized Markdown mirror.
 - Safe options: ` + "`ignore_case=true`" + `, ` + "`fixed=true`" + `, ` + "`word=true`" + `, ` + "`context=N`" + `, ` + "`max_count=N`" + `.
 - Do not pass command-line flags in ` + "`q`" + `; it is treated as search data.
+- The Markdown mirror is intended to be complete and up to date while the API server is healthy; if sync is temporarily unavailable, wait briefly and retry.
 
 Path constraints:
 

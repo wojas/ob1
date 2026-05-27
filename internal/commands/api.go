@@ -26,22 +26,25 @@ func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 Run a local REST API for safer agent access to vault files.
 
 Every /api request requires Authorization: Bearer <token>. The token is stored
-in .ob1/api-auth.json and generated once when missing.
+in .ob1/api-auth.json and generated once when missing. Agents should receive
+the token from their operator or environment and must never read or modify
+.ob1/ state directly.
 
-The API keeps .ob1/api-cache/ synchronized with the remote vault while running.
-Existing-file PUT and all DELETE requests require If-Match. The HTTP ETag
-header is quoted as required by the RFC; JSON etag fields and X-Ob1-ETag use the
-bare hash, and If-Match accepts either form.
+The API keeps a complete local mirror synchronized with the remote vault while
+running. Existing-file PUT and all DELETE requests require If-Match. The HTTP
+ETag header is quoted as required by the RFC; JSON etag fields and X-Ob1-ETag
+use the bare hash, and If-Match accepts either form.
 
 Path constraints: paths are vault-relative slash paths. Absolute paths, "." and
 ".." segments, backslashes, empty interior segments, and NUL bytes are rejected.
 
-Ripgrep is exposed only as /api/ripgrep?q=... against cached .md files. Only
-safe query parameters are accepted; arbitrary command-line flags are not.
+Ripgrep is exposed only as /api/ripgrep?q=... against the synchronized Markdown
+mirror. Only safe query parameters are accepted; arbitrary command-line flags
+are not.
 `),
 		Example: strings.TrimSpace(`
   ob1 api --listen 127.0.0.1:27123
-  curl -H "Authorization: Bearer $(jq -r .token .ob1/api-auth.json)" http://127.0.0.1:27123/api
+  curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api
 `),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if rt.IsDryRun() {

@@ -41,7 +41,7 @@ func TestNotesAPIRequiresAuthAndEnforcesETags(t *testing.T) {
 	if resp.status != http.StatusUnauthorized {
 		t.Fatalf("GET /api without auth status=%d body=%s", resp.status, resp.body)
 	}
-	if !strings.Contains(resp.body, "hint") || !strings.Contains(resp.body, "api-auth.json") {
+	if !strings.Contains(resp.body, "hint") || !strings.Contains(resp.body, "API operator") || !strings.Contains(resp.body, ".ob1/") {
 		t.Fatalf("unauthorized response should tell agents how to authenticate: %s", resp.body)
 	}
 

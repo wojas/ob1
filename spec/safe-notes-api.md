@@ -33,9 +33,14 @@ The token is stored in `.ob1/api-auth.json`:
 If `.ob1/api-auth.json` does not exist, the API command generates it once on
 startup with a cryptographically random token and file mode `0600`.
 
+Agent-facing docs and live API instructions must tell agents to obtain the token
+from their operator or environment and to never read, write, delete, rename, or
+otherwise inspect `.ob1/` state directly.
+
 ## Cache
 
-The API server continuously materializes remote vault contents under
+The API server continuously materializes a complete mirror of remote vault
+contents under
 `.ob1/api-cache/`.
 
 - File bodies live under `.ob1/api-cache/files/`.
@@ -46,8 +51,8 @@ The API server continuously materializes remote vault contents under
 - Watch reconnects and failed fallback polls must use bounded backoff so a
   long-running API process can survive network hiccups without repeatedly
   pounding the remote server.
-- Normal `GET`, list, and ripgrep requests read from this cache and do not wait
-  for a new remote fetch.
+- Normal `GET`, list, and ripgrep requests read from this synchronized mirror
+  and do not wait for a new remote fetch.
 - `PUT` and `DELETE` refresh metadata before checking ETags and sending remote
   mutations.
 
@@ -142,7 +147,8 @@ Deletes a vault file.
 
 ### `GET /api/ripgrep?q=...`
 
-Runs ripgrep against `.ob1/api-cache/files/`, constrained to Markdown files.
+Runs ripgrep against the synchronized mirror under `.ob1/api-cache/files/`,
+constrained to Markdown files.
 
 - Only `.md` files are searched.
 - `q` is required.

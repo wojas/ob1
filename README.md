@@ -79,9 +79,10 @@ Authorization: Bearer <token>
 ```
 
 The token is generated once in `.ob1/api-auth.json`. The server keeps
-`.ob1/api-cache/` synchronized while running and serves reads/searches from that
-cache. See `docs/safe-notes-api-agent-guide.md` for agent usage and recovery
-instructions.
+a complete local mirror synchronized while running and serves reads/searches
+from that mirror. Agents should receive the bearer token from their operator or
+environment and must never read or modify `.ob1/` state directly. See
+`doc/safe-notes-api-agent-guide.md` for agent usage and recovery instructions.
 
 Useful endpoints:
 
@@ -92,7 +93,7 @@ Useful endpoints:
 | `GET /api/list?regexp=<re>` | List the whole vault, optionally filtered by Go regexp. |
 | `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`. |
 | `DELETE /api/notes/<path>` | Delete a file. Requires `If-Match`. |
-| `GET /api/ripgrep?q=<text>` | Search cached `.md` files only with constrained ripgrep options. |
+| `GET /api/ripgrep?q=<text>` | Search the synchronized Markdown mirror with constrained ripgrep options. |
 
 The HTTP `ETag` header is quoted as required by the HTTP spec. For easier agent
 use, JSON `etag` fields and `X-Ob1-ETag` contain the bare hash, and `If-Match`

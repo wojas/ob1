@@ -8,12 +8,16 @@ Start the API from the vault root:
 ob1 api --listen 127.0.0.1:27123
 ```
 
-Read the bearer token from `.ob1/api-auth.json` and send it on every `/api`
-request:
+Receive the bearer token from the user, process supervisor, or a purpose-built
+environment variable, then send it on every `/api` request:
 
 ```http
 Authorization: Bearer <token>
 ```
+
+Never read, write, delete, rename, or otherwise inspect files under `.ob1/`.
+That directory is private ob1 state. Use only the HTTP API described here for
+vault content.
 
 ## Allowed Operations
 
@@ -25,10 +29,12 @@ Authorization: Bearer <token>
 - `GET /api/list?regexp=<go-regexp>` filters the full listing by vault path.
 - `PUT /api/notes/<path>` creates or updates one file with the raw request body.
 - `DELETE /api/notes/<path>` deletes one file.
-- `GET /api/ripgrep?q=<text>` searches cached Markdown files only.
+- `GET /api/ripgrep?q=<text>` searches the server-maintained synchronized
+  Markdown mirror.
 
 The API intentionally does not support rename, move, standalone folder creation,
-folder deletion, arbitrary shell commands, or arbitrary ripgrep flags.
+folder deletion, arbitrary shell commands, direct `.ob1/` state access, or
+arbitrary ripgrep flags.
 
 ## Paths
 
@@ -90,7 +96,8 @@ Use `hint` as the next action when it is present. Predictable errors are meant
 to be recoverable:
 
 - `400`: fix the path, regexp, ripgrep parameter, or request body.
-- `401`: reread `.ob1/api-auth.json` and send the bearer token.
+- `401`: get the API bearer token from the user or process supervisor and send
+  it in `Authorization`.
 - `404`: call `GET /api/list` to verify the path.
 - `409`: the operation targets a folder or folder/file conflict; choose a file
   path or another operation.
@@ -115,17 +122,19 @@ Allowed query parameters:
 - `max_count=N`, where `N` is 1 through 1000
 
 Do not put ripgrep flags in `q`. The API passes `q` as search data after `--`
-and searches only cached `*.md` files.
+and searches the synchronized Markdown mirror only. The mirror is intended to be
+a complete, up-to-date copy of the vault's Markdown files while the API server
+is healthy; if sync is temporarily unavailable, wait briefly and retry.
 
 ## Long-Running Sync
 
-The API keeps `.ob1/api-cache/` synchronized while it is running. It maintains a
-websocket watcher for low-latency updates and uses a conservative polling
-fallback. When the network or remote API has a hiccup, reconnects and failed
-polls back off up to a bounded maximum so the process can recover without
-pounding the remote server.
+The API keeps a complete local mirror of remote vault contents synchronized
+while it is running. It maintains a websocket watcher for low-latency updates
+and uses a conservative polling fallback. When the network or remote API has a
+hiccup, reconnects and failed polls back off up to a bounded maximum so the
+process can recover without pounding the remote server.
 
-Reads and searches use the local cache. Writes and deletes refresh remote
-metadata before checking ETags. If a write or delete fails because sync is
-temporarily unavailable, wait briefly, refetch the file, and retry only after
+Reads and searches use the synchronized local mirror. Writes and deletes refresh
+remote metadata before checking ETags. If a write or delete fails because sync
+is temporarily unavailable, wait briefly, refetch the file, and retry only after
 checking the latest body and ETag.
