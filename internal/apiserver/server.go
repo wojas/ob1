@@ -944,7 +944,7 @@ func (m *Manager) watchLoop(ctx context.Context) {
 			previous := m.snapshotForRemote()
 			versionStatus := "advanced"
 			if next.Version == previous.Version {
-				versionStatus = "unchanged_no_push_version"
+				versionStatus = "unchanged"
 			}
 			m.logAction("watch_snapshot", "from_version", previous.Version, "to_version", next.Version, "version_status", versionStatus, "entries", len(next.Entries))
 			summary, err := m.applySnapshot(ctx, next, nil)

@@ -71,6 +71,42 @@ func TestApplySnapshotMessageReplacesDuplicatePathUIDs(t *testing.T) {
 	}
 }
 
+func TestApplySnapshotMessageUsesPushUIDAsVersionCursor(t *testing.T) {
+	rawKey, err := vaultcrypto.DeriveKey("password", "salt")
+	if err != nil {
+		t.Fatalf("derive key: %v", err)
+	}
+	state := vaultstore.VaultState{
+		Salt:              "salt",
+		EncryptionVersion: obsidianapi.SupportedEncryptionVersion,
+	}
+
+	encodedPath, err := vaultcrypto.EncodeMetadata(rawKey, state.Salt, state.EncryptionVersion, "note.md")
+	if err != nil {
+		t.Fatalf("encode path: %v", err)
+	}
+	payload, err := json.Marshal(pushMessage{
+		Op:   "push",
+		UID:  45,
+		Path: encodedPath,
+	})
+	if err != nil {
+		t.Fatalf("encode push: %v", err)
+	}
+
+	entriesByUID := map[int64]Entry{}
+	version, changed, err := applySnapshotMessage(rawKey, state, entriesByUID, payload)
+	if err != nil {
+		t.Fatalf("apply push: %v", err)
+	}
+	if !changed {
+		t.Fatal("push should report changed")
+	}
+	if version != 45 {
+		t.Fatalf("version=%d want uid cursor 45", version)
+	}
+}
+
 func TestApplySnapshotMessageDeletesAllDuplicatePathUIDs(t *testing.T) {
 	rawKey, err := vaultcrypto.DeriveKey("password", "salt")
 	if err != nil {

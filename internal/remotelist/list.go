@@ -531,6 +531,7 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 		if err := json.Unmarshal(payload, &push); err != nil {
 			return 0, false, fmt.Errorf("decode push message: %w", err)
 		}
+		nextVersion := pushCursorVersion(push)
 
 		if push.Deleted {
 			changed := false
@@ -552,7 +553,7 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 					}
 				}
 			}
-			return push.Version, changed, nil
+			return nextVersion, changed, nil
 		}
 
 		path, err := vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Path)
@@ -586,13 +587,20 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 			Folder: push.Folder,
 			Extra:  previous.Extra,
 		}
-		return push.Version, true, nil
+		return nextVersion, true, nil
 	default:
 		if msg.Status == "err" || msg.Res == "err" {
 			return 0, false, errors.New(strings.TrimSpace(msg.Msg))
 		}
 		return 0, false, nil
 	}
+}
+
+func pushCursorVersion(push pushMessage) int64 {
+	if push.Version > 0 {
+		return push.Version
+	}
+	return push.UID
 }
 
 func awaitInitOK(logger *slog.Logger, conn *websocket.Conn) error {
