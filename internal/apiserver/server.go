@@ -107,6 +107,33 @@ type httpError struct {
 	hint    string
 }
 
+type snapshotSummary struct {
+	filesWritten int
+	filesRemoved int
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *statusRecorder) Write(body []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	n, err := r.ResponseWriter.Write(body)
+	r.bytes += n
+	return n, err
+}
+
 func LoadOrCreateAuth(root string) (AuthState, error) {
 	configDir := filepath.Join(root, configDirName)
 	authPath := filepath.Join(configDir, authFileName)
@@ -291,17 +318,22 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	defer m.opMu.Unlock()
 
 	baseline := m.snapshotForRemote()
+	m.logger.Info("api sync starting", "mode", "incremental", "from_version", baseline.Version, "known_entries", len(baseline.Entries))
 	m.logAction("refresh_start", "mode", "incremental", "baseline_version", baseline.Version, "baseline_entries", len(baseline.Entries))
 	next, err := remotelist.SyncEntries(ctx, m.logger, m.userToken, m.vaultState, &baseline, true)
 	if err != nil {
+		m.logger.Warn("api sync failed", "mode", "incremental", "from_version", baseline.Version, "error", err)
 		m.logAction("refresh_error", "error", err.Error())
 		return err
 	}
 	m.logAction("refresh_snapshot", "version", next.Version, "entries", len(next.Entries))
-	if err := m.applySnapshot(ctx, next, nil); err != nil {
+	summary, err := m.applySnapshot(ctx, next, nil)
+	if err != nil {
+		m.logger.Warn("api sync apply failed", "mode", "incremental", "from_version", baseline.Version, "to_version", next.Version, "error", err)
 		m.logAction("refresh_apply_error", "version", next.Version, "error", err.Error())
 		return err
 	}
+	m.logger.Info("api sync completed", "mode", "incremental", "from_version", baseline.Version, "to_version", next.Version, "entries", len(next.Entries), "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
 	m.logAction("refresh_complete", "version", next.Version, "entries", len(next.Entries))
 	return nil
 }
@@ -311,17 +343,22 @@ func (m *Manager) RefreshFull(ctx context.Context) error {
 	defer m.opMu.Unlock()
 
 	baseline := m.snapshotForRemote()
+	m.logger.Info("api sync starting", "mode", "full", "from_version", baseline.Version, "known_entries", len(baseline.Entries))
 	m.logAction("refresh_start", "mode", "full", "baseline_version", baseline.Version, "baseline_entries", len(baseline.Entries))
 	next, err := remotelist.SyncEntries(ctx, m.logger, m.userToken, m.vaultState, nil, false)
 	if err != nil {
+		m.logger.Warn("api sync failed", "mode", "full", "from_version", baseline.Version, "error", err)
 		m.logAction("refresh_error", "mode", "full", "error", err.Error())
 		return err
 	}
 	m.logAction("refresh_snapshot", "mode", "full", "version", next.Version, "entries", len(next.Entries))
-	if err := m.applySnapshot(ctx, next, nil); err != nil {
+	summary, err := m.applySnapshot(ctx, next, nil)
+	if err != nil {
+		m.logger.Warn("api sync apply failed", "mode", "full", "from_version", baseline.Version, "to_version", next.Version, "error", err)
 		m.logAction("refresh_apply_error", "mode", "full", "version", next.Version, "error", err.Error())
 		return err
 	}
+	m.logger.Info("api sync completed", "mode", "full", "from_version", baseline.Version, "to_version", next.Version, "entries", len(next.Entries), "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
 	m.logAction("refresh_complete", "mode", "full", "version", next.Version, "entries", len(next.Entries))
 	return nil
 }
@@ -395,8 +432,10 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 	defer m.opMu.Unlock()
 
 	m.logAction("put_start", "path", vaultPath, "bytes", len(body), "has_if_match", strings.TrimSpace(ifMatch) != "")
+	m.logger.Info("api upstream write starting", "path", vaultPath, "bytes", len(body), "has_if_match", strings.TrimSpace(ifMatch) != "")
 	baseline, err := m.freshSnapshot(ctx)
 	if err != nil {
+		m.logger.Warn("api upstream write failed", "path", vaultPath, "step", "fresh_snapshot", "error", err)
 		m.logAction("put_error", "path", vaultPath, "step", "fresh_snapshot", "error", err.Error())
 		return "", err
 	}
@@ -428,15 +467,19 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 		MTime: now,
 	}}, &baseline, true)
 	if err != nil {
+		m.logger.Warn("api upstream write failed", "path", vaultPath, "step", "remote_put", "error", err)
 		m.logAction("put_error", "path", vaultPath, "step", "remote_put", "error", err.Error())
 		return "", err
 	}
 
 	etag := quoteETag(plaintextHash(body))
-	if err := m.applySnapshot(ctx, next, map[string][]byte{vaultPath: body}); err != nil {
+	summary, err := m.applySnapshot(ctx, next, map[string][]byte{vaultPath: body})
+	if err != nil {
+		m.logger.Warn("api upstream write failed", "path", vaultPath, "step", "apply_snapshot", "error", err)
 		m.logAction("put_error", "path", vaultPath, "step", "apply_snapshot", "error", err.Error())
 		return "", err
 	}
+	m.logger.Info("api upstream write completed", "path", vaultPath, "etag", unquoteETag(etag), "version", next.Version, "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
 	m.logAction("put_complete", "path", vaultPath, "etag", unquoteETag(etag), "bytes", len(body))
 	return etag, nil
 }
@@ -451,8 +494,10 @@ func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMat
 	}
 
 	m.logAction("delete_start", "path", vaultPath)
+	m.logger.Info("api upstream delete starting", "path", vaultPath)
 	baseline, err := m.freshSnapshot(ctx)
 	if err != nil {
+		m.logger.Warn("api upstream delete failed", "path", vaultPath, "step", "fresh_snapshot", "error", err)
 		m.logAction("delete_error", "path", vaultPath, "step", "fresh_snapshot", "error", err.Error())
 		return err
 	}
@@ -473,13 +518,17 @@ func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMat
 
 	next, err := remotelist.RemoveFiles(ctx, m.logger, m.userToken, m.vaultState, []string{vaultPath}, baseline)
 	if err != nil {
+		m.logger.Warn("api upstream delete failed", "path", vaultPath, "step", "remote_delete", "error", err)
 		m.logAction("delete_error", "path", vaultPath, "step", "remote_delete", "error", err.Error())
 		return err
 	}
-	if err := m.applySnapshot(ctx, next, nil); err != nil {
+	summary, err := m.applySnapshot(ctx, next, nil)
+	if err != nil {
+		m.logger.Warn("api upstream delete failed", "path", vaultPath, "step", "apply_snapshot", "error", err)
 		m.logAction("delete_error", "path", vaultPath, "step", "apply_snapshot", "error", err.Error())
 		return err
 	}
+	m.logger.Info("api upstream delete completed", "path", vaultPath, "version", next.Version, "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
 	m.logAction("delete_complete", "path", vaultPath)
 	return nil
 }
@@ -639,11 +688,20 @@ func NewServer(authToken string, manager *Manager, logger *slog.Logger) *Server 
 
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		recorder := &statusRecorder{ResponseWriter: w}
+		defer func() {
+			status := recorder.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			s.logger.Info("api request completed", "method", r.Method, "path", r.URL.Path, "status", status, "bytes", recorder.bytes, "duration", time.Since(started))
+		}()
 		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
-			s.withAuth(s.handleAPI)(w, r)
+			s.withAuth(s.handleAPI)(recorder, r)
 			return
 		}
-		writeError(w, http.StatusNotFound, "not found", "")
+		writeError(recorder, http.StatusNotFound, "not found", "")
 	})
 }
 
@@ -884,7 +942,12 @@ func (m *Manager) watchLoop(ctx context.Context) {
 			m.opMu.Lock()
 			defer m.opMu.Unlock()
 			m.logAction("watch_snapshot", "version", next.Version, "entries", len(next.Entries))
-			return m.applySnapshot(ctx, next, nil)
+			summary, err := m.applySnapshot(ctx, next, nil)
+			if err != nil {
+				return err
+			}
+			m.logger.Info("api sync updated from watcher", "from_version", baseline.Version, "to_version", next.Version, "entries", len(next.Entries), "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
+			return nil
 		})
 		if ctx.Err() != nil {
 			m.logAction("watch_loop_stop", "reason", "context_done")
@@ -914,10 +977,12 @@ func (m *Manager) freshSnapshot(ctx context.Context) (remotelist.CacheState, err
 		m.logAction("fresh_snapshot_error", "error", err.Error())
 		return remotelist.CacheState{}, err
 	}
-	if err := m.applySnapshot(ctx, next, nil); err != nil {
+	summary, err := m.applySnapshot(ctx, next, nil)
+	if err != nil {
 		m.logAction("fresh_snapshot_apply_error", "version", next.Version, "entries", len(next.Entries), "error", err.Error())
 		return remotelist.CacheState{}, err
 	}
+	m.logger.Info("api sync refreshed before mutation", "from_version", baseline.Version, "to_version", next.Version, "entries", len(next.Entries), "files_changed", summary.filesWritten, "files_removed", summary.filesRemoved)
 	m.logAction("fresh_snapshot_complete", "version", next.Version, "entries", len(next.Entries))
 	return next, nil
 }
@@ -936,7 +1001,7 @@ func (m *Manager) snapshotForRemote() remotelist.CacheState {
 	}
 }
 
-func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState, preloaded map[string][]byte) error {
+func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState, preloaded map[string][]byte) (snapshotSummary, error) {
 	m.mu.RLock()
 	previous := make(map[string]remotelist.Entry, len(m.entries))
 	for path, entry := range m.entries {
@@ -972,13 +1037,16 @@ func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState,
 			}
 			fetchedFiles = pulled
 			if pulled == 1 || pulled == total || pulled%100 == 0 {
+				m.logger.Info("api sync fetch progress", "pulled", pulled, "total", total, "path", file.Entry.Path)
+			}
+			if pulled == 1 || pulled == total || pulled%100 == 0 {
 				m.logAction("fetch_changed_files_progress", "pulled", pulled, "total", total, "path", file.Entry.Path, "bytes", len(file.Body))
 			}
 			return nil
 		})
 		if err != nil {
 			m.logAction("fetch_changed_files_error", "pulled", fetchedFiles, "total", len(pathsToFetch), "error", err.Error())
-			return err
+			return snapshotSummary{}, err
 		}
 		m.logAction("fetch_changed_files_complete", "count", fetchedFiles)
 	} else {
@@ -988,16 +1056,18 @@ func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState,
 	for path, body := range preloaded {
 		if err := m.writeCacheFile(path, body); err != nil {
 			m.logAction("write_cache_file_error", "path", path, "bytes", len(body), "error", err.Error())
-			return err
+			return snapshotSummary{}, err
 		}
 	}
+	removedFiles := 0
 	for path, old := range previous {
 		nextEntry, exists := nextByPath[path]
 		if !old.Folder && (!exists || nextEntry.Folder) {
 			if err := m.removeCacheFile(path); err != nil {
 				m.logAction("remove_cache_file_error", "path", path, "error", err.Error())
-				return err
+				return snapshotSummary{}, err
 			}
+			removedFiles++
 		}
 	}
 
@@ -1008,10 +1078,13 @@ func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState,
 
 	if err := m.writeIndex(next); err != nil {
 		m.logAction("write_index_error", "version", next.Version, "entries", len(next.Entries), "error", err.Error())
-		return err
+		return snapshotSummary{}, err
 	}
 	m.logAction("apply_snapshot_complete", "version", next.Version, "entries", len(next.Entries), "files_written", fetchedFiles+len(preloaded))
-	return nil
+	return snapshotSummary{
+		filesWritten: fetchedFiles + len(preloaded),
+		filesRemoved: removedFiles,
+	}, nil
 }
 
 func (m *Manager) safeEntries(entries []remotelist.Entry) []remotelist.Entry {
