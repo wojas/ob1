@@ -41,6 +41,9 @@ func TestNotesAPIRequiresAuthAndEnforcesETags(t *testing.T) {
 	if resp.status != http.StatusUnauthorized {
 		t.Fatalf("GET /api without auth status=%d body=%s", resp.status, resp.body)
 	}
+	if !strings.Contains(resp.body, "hint") || !strings.Contains(resp.body, "api-auth.json") {
+		t.Fatalf("unauthorized response should tell agents how to authenticate: %s", resp.body)
+	}
 
 	resp = h.request(http.MethodGet, "/api", nil, testAPIToken)
 	if resp.status != http.StatusOK || !strings.Contains(resp.body, "If-Match") {
@@ -69,6 +72,9 @@ func TestNotesAPIRequiresAuthAndEnforcesETags(t *testing.T) {
 	if resp.status != http.StatusPreconditionRequired {
 		t.Fatalf("PUT without If-Match status=%d body=%s", resp.status, resp.body)
 	}
+	if !strings.Contains(resp.body, "GET the file first") {
+		t.Fatalf("PUT precondition response should suggest refetching first: %s", resp.body)
+	}
 
 	resp = h.requestWithHeaders(http.MethodPut, "/api/notes/docs/readme.md", strings.NewReader("bad etag\n"), map[string]string{
 		"Authorization": "Bearer " + testAPIToken,
@@ -76,6 +82,9 @@ func TestNotesAPIRequiresAuthAndEnforcesETags(t *testing.T) {
 	})
 	if resp.status != http.StatusPreconditionFailed {
 		t.Fatalf("PUT bad If-Match status=%d body=%s", resp.status, resp.body)
+	}
+	if !strings.Contains(resp.body, "merge") {
+		t.Fatalf("stale PUT response should tell agents to merge: %s", resp.body)
 	}
 
 	resp = h.requestWithHeaders(http.MethodPut, "/api/notes/docs/readme.md", strings.NewReader("updated note\n"), map[string]string{
@@ -125,6 +134,37 @@ func TestNotesAPIRequiresAuthAndEnforcesETags(t *testing.T) {
 	}
 }
 
+func TestFolderDeleteRejectedWithRecoverableHint(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{
+		"docs/readme.md": []byte("remote note\n"),
+	})
+
+	resp := h.requestWithHeaders(http.MethodDelete, "/api/notes/docs", nil, map[string]string{
+		"Authorization": "Bearer " + testAPIToken,
+		"If-Match":      "anything",
+	})
+	if resp.status != http.StatusConflict {
+		t.Fatalf("DELETE folder status=%d body=%s", resp.status, resp.body)
+	}
+	if !strings.Contains(resp.body, "folder deletes are not supported") {
+		t.Fatalf("folder delete response should explain the unsupported operation: %s", resp.body)
+	}
+}
+
+func TestPutBelowExistingFileReturnsConflictHint(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{
+		"docs/readme.md": []byte("remote note\n"),
+	})
+
+	resp := h.request(http.MethodPut, "/api/notes/docs/readme.md/child.md", strings.NewReader("child\n"), testAPIToken)
+	if resp.status != http.StatusConflict {
+		t.Fatalf("PUT below file status=%d body=%s", resp.status, resp.body)
+	}
+	if !strings.Contains(resp.body, "files cannot contain child paths") {
+		t.Fatalf("PUT below file response should include a useful hint: %s", resp.body)
+	}
+}
+
 func TestListRegexpPathSafetyAndCache(t *testing.T) {
 	h := newAPIHarness(t, map[string][]byte{
 		"notes/a.md": []byte("alpha\n"),
@@ -149,6 +189,14 @@ func TestListRegexpPathSafetyAndCache(t *testing.T) {
 	if resp.status != http.StatusBadRequest {
 		t.Fatalf("traversal status=%d body=%s", resp.status, resp.body)
 	}
+	if !strings.Contains(resp.body, "hint") {
+		t.Fatalf("path safety response should include a recovery hint: %s", resp.body)
+	}
+
+	resp = h.request(http.MethodGet, "/api/notes/notes//a.md", nil, testAPIToken)
+	if resp.status != http.StatusBadRequest {
+		t.Fatalf("double slash path status=%d body=%s", resp.status, resp.body)
+	}
 }
 
 func TestRipgrepSearchesMarkdownOnly(t *testing.T) {
@@ -170,6 +218,56 @@ func TestRipgrepSearchesMarkdownOnly(t *testing.T) {
 	}
 	if strings.Contains(resp.body, "raw.txt") {
 		t.Fatalf("ripgrep should not search non-markdown files: %s", resp.body)
+	}
+
+	resp = h.request(http.MethodGet, "/api/ripgrep?q=needle&context=99", nil, testAPIToken)
+	if resp.status != http.StatusBadRequest || !strings.Contains(resp.body, "context set to an integer") {
+		t.Fatalf("ripgrep bad context should be recoverable status=%d body=%s", resp.status, resp.body)
+	}
+
+	resp = h.request(http.MethodGet, "/api/ripgrep?q=--files", nil, testAPIToken)
+	if resp.status != http.StatusOK || strings.Contains(resp.body, "raw.txt") {
+		t.Fatalf("ripgrep should treat q as search data, status=%d body=%s", resp.status, resp.body)
+	}
+}
+
+func TestPollRefreshRecoversRemoteUpdates(t *testing.T) {
+	h := newAPIHarnessWithConfig(t, map[string][]byte{
+		"notes/a.md": []byte("first\n"),
+	}, func(manager *Manager) {
+		manager.pollInterval = 20 * time.Millisecond
+		manager.retryMin = 5 * time.Millisecond
+		manager.retryMax = 20 * time.Millisecond
+	})
+
+	if err := h.remote.SetFileBody("notes/a.md", []byte("second\n")); err != nil {
+		t.Fatalf("update remote file: %v", err)
+	}
+
+	waitFor(t, time.Second, func() bool {
+		resp := h.request(http.MethodGet, "/api/notes/notes/a.md", nil, testAPIToken)
+		return resp.status == http.StatusOK && resp.body == "second\n"
+	})
+}
+
+func TestRetryDelayBacksOffAndCaps(t *testing.T) {
+	minDelay := 2 * time.Second
+	maxDelay := 10 * time.Second
+	tests := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{attempt: 0, want: minDelay},
+		{attempt: 1, want: minDelay},
+		{attempt: 2, want: 4 * time.Second},
+		{attempt: 3, want: 8 * time.Second},
+		{attempt: 4, want: maxDelay},
+		{attempt: 20, want: maxDelay},
+	}
+	for _, tc := range tests {
+		if got := retryDelay(tc.attempt, minDelay, maxDelay); got != tc.want {
+			t.Fatalf("retryDelay(%d)=%s want %s", tc.attempt, got, tc.want)
+		}
 	}
 }
 
@@ -238,6 +336,10 @@ func (h *apiHarness) requestWithHeaders(method string, path string, body io.Read
 }
 
 func newAPIHarness(t *testing.T, initialFiles map[string][]byte) *apiHarness {
+	return newAPIHarnessWithConfig(t, initialFiles, nil)
+}
+
+func newAPIHarnessWithConfig(t *testing.T, initialFiles map[string][]byte, configure func(*Manager)) *apiHarness {
 	t.Helper()
 	remote, err := testserver.New(testserver.Options{InitialFiles: initialFiles})
 	if err != nil {
@@ -287,6 +389,9 @@ func newAPIHarness(t *testing.T, initialFiles map[string][]byte) *apiHarness {
 	}
 
 	manager := NewManager(root, logger, session.Token, state)
+	if configure != nil {
+		configure(manager)
+	}
 	if err := manager.Start(ctx); err != nil {
 		cancel()
 		remote.Close()
@@ -309,4 +414,20 @@ func newAPIHarness(t *testing.T, initialFiles map[string][]byte) *apiHarness {
 		remote.Close()
 	})
 	return h
+}
+
+func waitFor(t *testing.T, timeout time.Duration, ready func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if ready() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ready() {
+		return
+	}
+	t.Fatalf("condition was not met within %s", timeout)
 }

@@ -43,6 +43,9 @@ The API server continuously materializes remote vault contents under
 - The cache is populated at startup and refreshed while the server is running.
 - Remote update detection is driven by the sync websocket, with implementation
   allowed to use a conservative resync fallback to recover from missed updates.
+- Watch reconnects and failed fallback polls must use bounded backoff so a
+  long-running API process can survive network hiccups without repeatedly
+  pounding the remote server.
 - Normal `GET`, list, and ripgrep requests read from this cache and do not wait
   for a new remote fetch.
 - `PUT` and `DELETE` refresh metadata before checking ETags and sending remote
@@ -172,6 +175,22 @@ JSON list entries use this shape:
 
 `type` is `file` or `folder`. Folders omit `etag`. JSON `etag` fields use the
 bare hash; HTTP `ETag` headers use the RFC-required quoted form.
+
+## Error Shape
+
+Predictable agent mistakes should return JSON with an actionable `hint` when a
+clear recovery path exists:
+
+```json
+{
+  "error": "If-Match does not match current ETag",
+  "hint": "Refetch the file, merge your intended change with the latest body, then retry with the new ETag."
+}
+```
+
+Helpful hints are expected for authentication failures, invalid paths, invalid
+regexp or ripgrep parameters, missing or stale `If-Match`, unsupported folder
+operations, and temporary remote sync failures.
 
 ## Conflict Guarantees
 

@@ -1,0 +1,131 @@
+# Safe Notes API Agent Guide
+
+This guide is for AI agents and automation using `ob1 api`.
+
+Start the API from the vault root:
+
+```sh
+ob1 api --listen 127.0.0.1:27123
+```
+
+Read the bearer token from `.ob1/api-auth.json` and send it on every `/api`
+request:
+
+```http
+Authorization: Bearer <token>
+```
+
+## Allowed Operations
+
+- `GET /api` returns the live API instructions.
+- `GET /api/notes/<path>` reads a file, or lists direct children when `<path>`
+  is a folder.
+- `GET /api/notes` lists the vault root.
+- `GET /api/list` lists every known file and folder.
+- `GET /api/list?regexp=<go-regexp>` filters the full listing by vault path.
+- `PUT /api/notes/<path>` creates or updates one file with the raw request body.
+- `DELETE /api/notes/<path>` deletes one file.
+- `GET /api/ripgrep?q=<text>` searches cached Markdown files only.
+
+The API intentionally does not support rename, move, standalone folder creation,
+folder deletion, arbitrary shell commands, or arbitrary ripgrep flags.
+
+## Paths
+
+Use vault-relative slash paths such as `notes/todo.md`.
+
+Do not send:
+
+- absolute paths
+- `.` or `..` segments
+- empty path segments such as `notes//todo.md`
+- backslashes
+- NUL bytes
+
+If a path is rejected, call `GET /api/list` to discover the current vault paths
+and retry with a normalized vault-relative path.
+
+## ETags And Conflict Recovery
+
+File reads return:
+
+```http
+ETag: "<sha256>"
+X-Ob1-ETag: <sha256>
+```
+
+HTTP `ETag` is quoted. `X-Ob1-ETag` and JSON `etag` fields are bare hashes.
+`If-Match` accepts either form.
+
+For existing-file updates:
+
+1. `GET /api/notes/<path>`.
+2. Keep the returned ETag.
+3. Send `PUT /api/notes/<path>` with the raw new body and `If-Match`.
+4. If the API returns `412`, refetch the file, merge your intended change with
+   the current body, and retry with the new ETag.
+
+For deletes:
+
+1. `GET /api/notes/<path>`.
+2. Confirm the current body is the file you intend to delete.
+3. Send `DELETE /api/notes/<path>` with `If-Match`.
+4. If the API returns `412`, refetch and only retry if deleting the current
+   version is still correct.
+
+Missing `If-Match` on existing-file `PUT` or any `DELETE` returns `428`.
+
+## Error Responses
+
+Errors are JSON:
+
+```json
+{
+  "error": "If-Match does not match current ETag",
+  "hint": "Refetch the file, merge your intended change with the latest body, then retry with the new ETag."
+}
+```
+
+Use `hint` as the next action when it is present. Predictable errors are meant
+to be recoverable:
+
+- `400`: fix the path, regexp, ripgrep parameter, or request body.
+- `401`: reread `.ob1/api-auth.json` and send the bearer token.
+- `404`: call `GET /api/list` to verify the path.
+- `409`: the operation targets a folder or folder/file conflict; choose a file
+  path or another operation.
+- `412`: refetch, merge or reconfirm, then retry with the new ETag.
+- `428`: add `If-Match` from a prior `GET`.
+- `500`: wait briefly and retry; if changing data, refetch before retrying.
+
+## Search
+
+Use:
+
+```http
+GET /api/ripgrep?q=needle
+```
+
+Allowed query parameters:
+
+- `ignore_case=true`
+- `fixed=true`
+- `word=true`
+- `context=N`, where `N` is 0 through 5
+- `max_count=N`, where `N` is 1 through 1000
+
+Do not put ripgrep flags in `q`. The API passes `q` as search data after `--`
+and searches only cached `*.md` files.
+
+## Long-Running Sync
+
+The API keeps `.ob1/api-cache/` synchronized while it is running. It maintains a
+websocket watcher for low-latency updates and uses a conservative polling
+fallback. When the network or remote API has a hiccup, reconnects and failed
+polls back off up to a bounded maximum so the process can recover without
+pounding the remote server.
+
+Reads and searches use the local cache. Writes and deletes refresh remote
+metadata before checking ETags. If a write or delete fails because sync is
+temporarily unavailable, wait briefly, refetch the file, and retry only after
+checking the latest body and ETag.

@@ -80,7 +80,8 @@ Authorization: Bearer <token>
 
 The token is generated once in `.ob1/api-auth.json`. The server keeps
 `.ob1/api-cache/` synchronized while running and serves reads/searches from that
-cache.
+cache. See `docs/safe-notes-api-agent-guide.md` for agent usage and recovery
+instructions.
 
 Useful endpoints:
 

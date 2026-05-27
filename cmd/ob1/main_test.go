@@ -197,6 +197,30 @@ func TestPullDryRunDoesNotWriteState(t *testing.T) {
 	}
 }
 
+func TestAPIDryRunDoesNotWriteState(t *testing.T) {
+	server, err := testserver.New(testserver.Options{})
+	if err != nil {
+		t.Fatalf("start test server: %v", err)
+	}
+	t.Cleanup(server.Close)
+
+	cli := newCLIHarness(t, server.APIBaseURL())
+	loginAndSetup(t, cli, server)
+
+	result := cli.run("--dry-run", "api", "--listen", "127.0.0.1:27123")
+	result.requireFailure(t)
+	if !strings.Contains(result.stderr, "--dry-run is not supported for api") {
+		t.Fatalf("api dry-run error should explain unsupported dry-run:\n%s", result.stderr)
+	}
+
+	if _, err := os.Stat(filepath.Join(cli.workDir, ".ob1", "api-auth.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("api auth was written during dry-run, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cli.workDir, ".ob1", "api-cache")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("api cache was created during dry-run, err=%v", err)
+	}
+}
+
 func TestGetMergePerformsCleanThreeWayMerge(t *testing.T) {
 	requireDiff3(t)
 

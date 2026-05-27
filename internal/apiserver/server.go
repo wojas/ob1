@@ -37,6 +37,11 @@ const (
 	configDirName = ".ob1"
 	dirPerm       = 0o700
 	filePerm      = 0o600
+
+	defaultPollInterval    = 5 * time.Minute
+	defaultRetryMin        = 2 * time.Second
+	defaultRetryMax        = 1 * time.Minute
+	defaultWatchStableTime = 1 * time.Minute
 )
 
 type AuthState struct {
@@ -59,6 +64,11 @@ type Manager struct {
 	entries   map[string]remotelist.Entry
 	version   int64
 	closed    bool
+
+	pollInterval    time.Duration
+	retryMin        time.Duration
+	retryMax        time.Duration
+	watchStableTime time.Duration
 }
 
 type Server struct {
@@ -86,6 +96,7 @@ type RipgrepMatch struct {
 type httpError struct {
 	status  int
 	message string
+	hint    string
 }
 
 func LoadOrCreateAuth(root string) (AuthState, error) {
@@ -169,6 +180,11 @@ func NewManager(root string, logger *slog.Logger, userToken string, vaultState v
 		userToken:  userToken,
 		vaultState: vaultState,
 		entries:    make(map[string]remotelist.Entry),
+
+		pollInterval:    defaultPollInterval,
+		retryMin:        defaultRetryMin,
+		retryMax:        defaultRetryMax,
+		watchStableTime: defaultWatchStableTime,
 	}
 }
 
@@ -289,14 +305,17 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 	entriesByPath := entriesByPath(baseline.Entries)
 	existing, exists := entriesByPath[vaultPath]
 	if exists && existing.Folder {
-		return "", errHTTP(http.StatusConflict, "path is a folder")
+		return "", errHTTP(http.StatusConflict, "path is a folder", "Choose a file path, or list the folder with GET before deciding where to write.")
+	}
+	if parent, conflict := parentFileConflict(entriesByPath, vaultPath); conflict {
+		return "", errHTTP(http.StatusConflict, fmt.Sprintf("parent path %q is a file", parent), "Choose a different path; files cannot contain child paths.")
 	}
 	if exists {
 		if strings.TrimSpace(ifMatch) == "" {
-			return "", errHTTP(http.StatusPreconditionRequired, "If-Match is required for existing files")
+			return "", errHTTP(http.StatusPreconditionRequired, "If-Match is required for existing files", "GET the file first, then retry the PUT with the returned ETag or X-Ob1-ETag in If-Match.")
 		}
 		if !ifMatchContains(ifMatch, quoteETag(existing.Hash)) {
-			return "", errHTTP(http.StatusPreconditionFailed, "If-Match does not match current ETag")
+			return "", errHTTP(http.StatusPreconditionFailed, "If-Match does not match current ETag", "Refetch the file, merge your intended change with the latest body, then retry with the new ETag.")
 		}
 	}
 
@@ -322,7 +341,7 @@ func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMat
 	defer m.opMu.Unlock()
 
 	if strings.TrimSpace(ifMatch) == "" {
-		return errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE")
+		return errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE", "GET the file first, then retry the DELETE with the returned ETag or X-Ob1-ETag in If-Match.")
 	}
 
 	baseline, err := m.freshSnapshot(ctx)
@@ -335,10 +354,10 @@ func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMat
 		return os.ErrNotExist
 	}
 	if existing.Folder {
-		return errHTTP(http.StatusConflict, "folder deletes are not supported")
+		return errHTTP(http.StatusConflict, "folder deletes are not supported", "Delete individual files instead; this API intentionally does not support folder deletion.")
 	}
 	if !ifMatchContains(ifMatch, quoteETag(existing.Hash)) {
-		return errHTTP(http.StatusPreconditionFailed, "If-Match does not match current ETag")
+		return errHTTP(http.StatusPreconditionFailed, "If-Match does not match current ETag", "Refetch the file and only retry the DELETE if you still intend to delete the current version.")
 	}
 
 	next, err := remotelist.RemoveFiles(ctx, m.logger, m.userToken, m.vaultState, []string{vaultPath}, baseline)
@@ -361,10 +380,13 @@ func NewServer(authToken string, manager *Manager, logger *slog.Logger) *Server 
 }
 
 func (s *Server) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api", s.withAuth(s.handleAPI))
-	mux.HandleFunc("/api/", s.withAuth(s.handleAPI))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			s.withAuth(s.handleAPI)(w, r)
+			return
+		}
+		writeError(w, http.StatusNotFound, "not found", "")
+	})
 }
 
 func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
@@ -372,12 +394,12 @@ func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request)) http.Ha
 		got := strings.TrimSpace(r.Header.Get("Authorization"))
 		const prefix = "Bearer "
 		if !strings.HasPrefix(got, prefix) {
-			writeError(w, http.StatusUnauthorized, "missing bearer token")
+			writeError(w, http.StatusUnauthorized, "missing bearer token", "")
 			return
 		}
 		token := strings.TrimSpace(strings.TrimPrefix(got, prefix))
 		if subtle.ConstantTimeCompare([]byte(token), []byte(s.authToken)) != 1 {
-			writeError(w, http.StatusUnauthorized, "invalid bearer token")
+			writeError(w, http.StatusUnauthorized, "invalid bearer token", "")
 			return
 		}
 		next(w, r)
@@ -388,7 +410,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api":
 		if r.Method != http.MethodGet {
-			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
 			return
 		}
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
@@ -400,7 +422,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/ripgrep":
 		s.handleRipgrep(w, r)
 	default:
-		writeError(w, http.StatusNotFound, "not found")
+		writeError(w, http.StatusNotFound, "not found", "")
 	}
 }
 
@@ -433,12 +455,12 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 	case http.MethodPut:
 		if vaultPath == "" {
-			writeError(w, http.StatusBadRequest, "file path is required")
+			writeError(w, http.StatusBadRequest, "file path is required", "Use /api/notes/<vault-relative-file-path> for PUT.")
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024*1024))
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "read request body")
+			writeError(w, http.StatusBadRequest, "read request body", "Send the raw file bytes as the request body; the maximum accepted size is 64 MiB.")
 			return
 		}
 		etag, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, r.Header.Get("If-Match"))
@@ -454,7 +476,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodDelete:
 		if vaultPath == "" {
-			writeError(w, http.StatusBadRequest, "file path is required")
+			writeError(w, http.StatusBadRequest, "file path is required", "Use /api/notes/<vault-relative-file-path> for DELETE.")
 			return
 		}
 		if err := s.manager.ConditionalDelete(r.Context(), vaultPath, r.Header.Get("If-Match")); err != nil {
@@ -463,13 +485,13 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
 	}
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
 		return
 	}
 
@@ -478,7 +500,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if rawPattern != "" {
 		compiled, err := regexp.Compile(rawPattern)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid regexp")
+			writeError(w, http.StatusBadRequest, "invalid regexp", "Use Go regexp syntax, or omit the regexp parameter and filter the JSON response locally.")
 			return
 		}
 		pattern = compiled
@@ -494,14 +516,14 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
 		return
 	}
 
 	query := r.URL.Query()
 	q := query.Get("q")
 	if q == "" {
-		writeError(w, http.StatusBadRequest, "q is required")
+		writeError(w, http.StatusBadRequest, "q is required", "Pass the search text in q. Do not pass ripgrep flags there; use the documented query parameters instead.")
 		return
 	}
 
@@ -518,7 +540,7 @@ func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 	if value := strings.TrimSpace(query.Get("context")); value != "" {
 		n, ok := boundedInt(value, 0, 5)
 		if !ok {
-			writeError(w, http.StatusBadRequest, "context must be between 0 and 5")
+			writeError(w, http.StatusBadRequest, "context must be between 0 and 5", "Retry with context set to an integer from 0 through 5.")
 			return
 		}
 		args = append(args, "--context", strconv.Itoa(n))
@@ -526,7 +548,7 @@ func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 	if value := strings.TrimSpace(query.Get("max_count")); value != "" {
 		n, ok := boundedInt(value, 1, 1000)
 		if !ok {
-			writeError(w, http.StatusBadRequest, "max_count must be between 1 and 1000")
+			writeError(w, http.StatusBadRequest, "max_count must be between 1 and 1000", "Retry with max_count set to an integer from 1 through 1000.")
 			return
 		}
 		args = append(args, "--max-count", strconv.Itoa(n))
@@ -548,47 +570,67 @@ func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 		if message == "" {
 			message = err.Error()
 		}
-		writeError(w, http.StatusInternalServerError, message)
+		writeError(w, http.StatusInternalServerError, message, "The cached search failed. Retry after the API has had time to resync; if it repeats, inspect the server logs.")
 		return
 	}
 
 	matches, err := parseRipgrepJSON(out)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "parse ripgrep output")
+		writeError(w, http.StatusInternalServerError, "parse ripgrep output", "Retry the search. If it repeats, fall back to GET /api/list plus GET /api/notes for the relevant Markdown files.")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"matches": matches})
 }
 
 func (m *Manager) pollLoop(ctx context.Context) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	interval := durationOrDefault(m.pollInterval, defaultPollInterval)
+	attempt := 0
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if err := m.Refresh(ctx); err != nil && ctx.Err() == nil {
+		case <-timer.C:
+			nextDelay := interval
+			if err := m.Refresh(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				attempt++
 				m.logger.Warn("api cache refresh failed", "error", err)
+				nextDelay = retryDelay(attempt, m.retryMin, m.retryMax)
+			} else {
+				attempt = 0
 			}
+			resetTimer(timer, nextDelay)
 		}
 	}
 }
 
 func (m *Manager) watchLoop(ctx context.Context) {
+	attempt := 0
 	for ctx.Err() == nil {
 		baseline := m.snapshotForRemote()
+		started := time.Now()
 		err := remotelist.WatchEntries(ctx, m.logger, m.userToken, m.vaultState, &baseline, func(next remotelist.CacheState) error {
+			m.opMu.Lock()
+			defer m.opMu.Unlock()
 			return m.applySnapshot(ctx, next, nil)
 		})
 		if ctx.Err() != nil {
 			return
 		}
-		m.logger.Warn("api websocket watcher stopped", "error", err)
+		if time.Since(started) >= durationOrDefault(m.watchStableTime, defaultWatchStableTime) {
+			attempt = 0
+		}
+		attempt++
+		delay := retryDelay(attempt, m.retryMin, m.retryMax)
+		m.logger.Warn("api websocket watcher stopped", "error", err, "retry_in", delay)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(2 * time.Second):
+		case <-time.After(delay):
 		}
 	}
 }
@@ -783,20 +825,30 @@ func entriesByPath(entries []remotelist.Entry) map[string]remotelist.Entry {
 	return out
 }
 
+func parentFileConflict(entries map[string]remotelist.Entry, vaultPath string) (string, bool) {
+	for dir := path.Dir(vaultPath); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		entry, exists := entries[dir]
+		if exists && !entry.Folder {
+			return dir, true
+		}
+	}
+	return "", false
+}
+
 func apiPath(r *http.Request, prefix string, allowRoot bool) (string, error) {
 	escaped := r.URL.EscapedPath()
 	if escaped == prefix {
 		if allowRoot {
 			return "", nil
 		}
-		return "", errHTTP(http.StatusBadRequest, "path is required")
+		return "", errHTTP(http.StatusBadRequest, "path is required", "Use /api/notes/<vault-relative-file-path> for file operations.")
 	}
 	if !strings.HasPrefix(escaped, prefix+"/") {
-		return "", errHTTP(http.StatusNotFound, "not found")
+		return "", errHTTP(http.StatusNotFound, "not found", "")
 	}
 	raw, err := url.PathUnescape(strings.TrimPrefix(escaped, prefix+"/"))
 	if err != nil {
-		return "", errHTTP(http.StatusBadRequest, "invalid path encoding")
+		return "", errHTTP(http.StatusBadRequest, "invalid path encoding", "URL-encode only the path bytes that require escaping, and keep the vault path slash-separated.")
 	}
 	return validateVaultPath(raw, allowRoot)
 }
@@ -807,15 +859,15 @@ func validateVaultPath(raw string, allowRoot bool) (string, error) {
 		if allowRoot {
 			return "", nil
 		}
-		return "", errHTTP(http.StatusBadRequest, "path is required")
+		return "", errHTTP(http.StatusBadRequest, "path is required", "Use a vault-relative file path after /api/notes/.")
 	}
 	if strings.Contains(value, "\\") || strings.ContainsRune(value, 0) || path.IsAbs(value) {
-		return "", errHTTP(http.StatusBadRequest, "invalid path")
+		return "", errHTTP(http.StatusBadRequest, "invalid path", "Use a slash-separated vault-relative path; absolute paths, backslashes, and NUL bytes are not allowed.")
 	}
 	parts := strings.Split(value, "/")
 	for _, part := range parts {
 		if part == "" || part == "." || part == ".." {
-			return "", errHTTP(http.StatusBadRequest, "invalid path")
+			return "", errHTTP(http.StatusBadRequest, "invalid path", "Remove empty, '.', and '..' path segments and retry with a normal vault-relative path.")
 		}
 	}
 	return strings.Join(parts, "/"), nil
@@ -950,8 +1002,12 @@ func parseRipgrepJSON(body []byte) ([]RipgrepMatch, error) {
 	return matches, nil
 }
 
-func errHTTP(status int, message string) error {
-	return httpError{status: status, message: message}
+func errHTTP(status int, message string, hint ...string) error {
+	httpErr := httpError{status: status, message: message}
+	if len(hint) != 0 {
+		httpErr.hint = strings.TrimSpace(hint[0])
+	}
+	return httpErr
 }
 
 func (e httpError) Error() string {
@@ -961,20 +1017,79 @@ func (e httpError) Error() string {
 func writeHTTPError(w http.ResponseWriter, err error) {
 	var httpErr httpError
 	if errors.As(err, &httpErr) {
-		writeError(w, httpErr.status, httpErr.message)
+		writeError(w, httpErr.status, httpErr.message, httpErr.hint)
 		return
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		writeError(w, http.StatusNotFound, "not found")
+		writeError(w, http.StatusNotFound, "not found", "Call GET /api/list to verify the path, or create the file with PUT if that was your intent.")
 		return
 	}
-	writeError(w, http.StatusInternalServerError, err.Error())
+	writeError(w, http.StatusInternalServerError, err.Error(), "The API could not complete the remote sync operation. Wait briefly and retry; if it repeats, refetch the file before changing it.")
 }
 
-func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]any{
+func writeError(w http.ResponseWriter, status int, message string, hint string) {
+	payload := map[string]any{
 		"error": strings.TrimSpace(message),
-	})
+	}
+	if strings.TrimSpace(hint) != "" {
+		payload["hint"] = strings.TrimSpace(hint)
+	} else if defaultHint := defaultErrorHint(status); defaultHint != "" {
+		payload["hint"] = defaultHint
+	}
+	writeJSON(w, status, payload)
+}
+
+func defaultErrorHint(status int) string {
+	switch status {
+	case http.StatusUnauthorized:
+		return "Read the bearer token from .ob1/api-auth.json and send Authorization: Bearer <token> on every /api request."
+	case http.StatusMethodNotAllowed:
+		return "Use GET for /api, /api/notes, /api/list, and /api/ripgrep; use PUT or DELETE only with /api/notes/<path>."
+	case http.StatusNotFound:
+		return "Call GET /api/list to discover valid vault paths."
+	default:
+		return ""
+	}
+}
+
+func durationOrDefault(value time.Duration, fallback time.Duration) time.Duration {
+	if value > 0 {
+		return value
+	}
+	return fallback
+}
+
+func retryDelay(attempt int, minDelay time.Duration, maxDelay time.Duration) time.Duration {
+	minDelay = durationOrDefault(minDelay, defaultRetryMin)
+	maxDelay = durationOrDefault(maxDelay, defaultRetryMax)
+	if maxDelay < minDelay {
+		maxDelay = minDelay
+	}
+	if attempt <= 1 {
+		return minDelay
+	}
+
+	delay := minDelay
+	for i := 1; i < attempt; i++ {
+		if delay >= maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	if delay > maxDelay {
+		return maxDelay
+	}
+	return delay
+}
+
+func resetTimer(timer *time.Timer, delay time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(delay)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
