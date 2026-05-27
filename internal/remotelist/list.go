@@ -243,8 +243,26 @@ func ReadFiles(ctx context.Context, logger *slog.Logger, token string, state vau
 }
 
 func ReadFilesWithProgress(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, targetPaths []string, cached *CacheState, useCache bool, onPulled func(path string, pulled int, total int)) ([]File, CacheState, error) {
+	files := make([]File, 0, len(targetPaths))
+	snapshot, err := ReadFilesStreaming(ctx, logger, token, state, targetPaths, cached, useCache, func(file File, pulled int, total int) error {
+		files = append(files, file)
+		if onPulled != nil {
+			onPulled(file.Entry.Path, pulled, total)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, CacheState{}, err
+	}
+	return files, snapshot, nil
+}
+
+func ReadFilesStreaming(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, targetPaths []string, cached *CacheState, useCache bool, onFile func(file File, pulled int, total int) error) (CacheState, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, CacheState{}, errors.New("missing auth token")
+		return CacheState{}, errors.New("missing auth token")
+	}
+	if onFile == nil {
+		return CacheState{}, errors.New("missing file callback")
 	}
 
 	startVersion := int64(0)
@@ -258,13 +276,13 @@ func ReadFilesWithProgress(ctx context.Context, logger *slog.Logger, token strin
 
 	rawKey, conn, err := dialAndInit(ctx, logger, token, state, startVersion, initial)
 	if err != nil {
-		return nil, CacheState{}, err
+		return CacheState{}, err
 	}
 	defer conn.Close()
 
 	entries, version, err := snapshotEntries(logger, conn, rawKey, state, baselineEntries)
 	if err != nil {
-		return nil, CacheState{}, err
+		return CacheState{}, err
 	}
 
 	entriesByPath := make(map[string]Entry, len(entries))
@@ -272,31 +290,30 @@ func ReadFilesWithProgress(ctx context.Context, logger *slog.Logger, token strin
 		entriesByPath[entry.Path] = entry
 	}
 
-	files := make([]File, 0, len(targetPaths))
-	for _, targetPath := range targetPaths {
+	for i, targetPath := range targetPaths {
 		entry, ok := entriesByPath[targetPath]
 		if !ok {
-			return nil, CacheState{}, fmt.Errorf("remote file %q not found", targetPath)
+			return CacheState{}, fmt.Errorf("remote file %q not found", targetPath)
 		}
 		if entry.Folder {
-			return nil, CacheState{}, fmt.Errorf("%q is a folder", targetPath)
+			return CacheState{}, fmt.Errorf("%q is a folder", targetPath)
 		}
 
 		body, err := pullFile(logger, conn, rawKey, state, targetPath, entry.UID)
 		if err != nil {
-			return nil, CacheState{}, err
+			return CacheState{}, err
 		}
 
-		files = append(files, File{
+		file := File{
 			Entry: entry,
 			Body:  body,
-		})
-		if onPulled != nil {
-			onPulled(targetPath, len(files), len(targetPaths))
+		}
+		if err := onFile(file, i+1, len(targetPaths)); err != nil {
+			return CacheState{}, err
 		}
 	}
 
-	return files, CacheState{
+	return CacheState{
 		Version: version,
 		Entries: entries,
 		SavedAt: time.Now().UTC(),

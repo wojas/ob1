@@ -257,6 +257,16 @@ func (s *Server) SetFileBody(filePath string, body []byte) error {
 	return s.putFile(filePath, body, now, now)
 }
 
+func (s *Server) DeleteFile(filePath string) error {
+	normalized := normalizePath(filePath)
+	if normalized == "" {
+		return errors.New("invalid path")
+	}
+
+	s.deletePath(normalized)
+	return nil
+}
+
 func (s *Server) handleSignIn(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodOptions:

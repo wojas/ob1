@@ -45,6 +45,13 @@ contents under
 
 - File bodies live under `.ob1/api-cache/files/`.
 - API metadata/index state lives outside `files/` under `.ob1/api-cache/`.
+- Private operator diagnostics live under `.ob1/api-cache/logs/` as JSON lines.
+  They should include paths, counts, sync decisions, and errors, but never
+  bearer tokens or file bodies.
+- `.ob1/api-cache/index.json` stores the last synced remote version and listing.
+  Startup must load it, verify referenced local files still exist, prune
+  untracked partial cache files, and perform a full remote reconciliation so
+  files deleted upstream are deleted locally.
 - The cache is populated at startup and refreshed while the server is running.
 - Remote update detection is driven by the sync websocket, with implementation
   allowed to use a conservative resync fallback to recover from missed updates.

@@ -138,3 +138,10 @@ Reads and searches use the synchronized local mirror. Writes and deletes refresh
 remote metadata before checking ETags. If a write or delete fails because sync
 is temporarily unavailable, wait briefly, refetch the file, and retry only after
 checking the latest body and ETag.
+
+On startup, the API reconciles its stored sync version and file listing against
+the remote vault so upstream deletes are removed from the local mirror.
+
+The API writes private operator diagnostics under `.ob1/api-cache/logs/`. Agents
+must not read or modify those logs directly; ask the user or operator for any
+diagnostic excerpts needed to troubleshoot API behavior.

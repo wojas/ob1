@@ -3,6 +3,7 @@ package apiserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -26,6 +27,9 @@ type apiHarness struct {
 	t          *testing.T
 	remote     *testserver.Server
 	root       string
+	logger     *slog.Logger
+	userToken  string
+	vaultState vaultstore.VaultState
 	manager    *Manager
 	httpServer *httptest.Server
 	ctxCancel  context.CancelFunc
@@ -174,6 +178,15 @@ func TestListRegexpPathSafetyAndCache(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(h.root, ".ob1", "api-cache", "files", "notes", "a.md")); err != nil {
 		t.Fatalf("api cache was not materialized: %v", err)
 	}
+	logBody := readOnlyActionLog(t, h.root)
+	for _, want := range []string{"manager_start", "refresh_start", "apply_snapshot_start", "write_cache_file", "write_index"} {
+		if !strings.Contains(logBody, want) {
+			t.Fatalf("api action log missing %q:\n%s", want, logBody)
+		}
+	}
+	if strings.Contains(logBody, testAPIToken) || strings.Contains(logBody, "alpha\n") {
+		t.Fatalf("api action log leaked token or file body:\n%s", logBody)
+	}
 
 	resp := h.request(http.MethodGet, "/api/list?regexp=notes/a", nil, testAPIToken)
 	if resp.status != http.StatusOK || !strings.Contains(resp.body, "notes/a.md") || strings.Contains(resp.body, "notes/b.md") {
@@ -248,6 +261,46 @@ func TestPollRefreshRecoversRemoteUpdates(t *testing.T) {
 		resp := h.request(http.MethodGet, "/api/notes/notes/a.md", nil, testAPIToken)
 		return resp.status == http.StatusOK && resp.body == "second\n"
 	})
+}
+
+func TestStartupLoadsIndexAndRemovesRemoteDeletes(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{
+		"notes/a.md": []byte("alpha\n"),
+		"notes/b.md": []byte("beta\n"),
+	})
+
+	stalePath := filepath.Join(h.root, ".ob1", "api-cache", "files", "notes", "b.md")
+	if _, err := os.Stat(stalePath); err != nil {
+		t.Fatalf("expected cached file before restart: %v", err)
+	}
+
+	h.ctxCancel()
+	if err := h.manager.Close(); err != nil {
+		t.Fatalf("close first manager: %v", err)
+	}
+	h.httpServer.Close()
+
+	if err := h.remote.DeleteFile("notes/b.md"); err != nil {
+		t.Fatalf("delete remote file: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	manager := NewManager(h.root, h.logger, h.userToken, h.vaultState)
+	if err := manager.Start(ctx); err != nil {
+		cancel()
+		t.Fatalf("restart manager: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = manager.Close()
+	})
+
+	if _, err := os.Stat(stalePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale cached file should be removed after restart refresh, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.root, ".ob1", "api-cache", "files", "notes", "a.md")); err != nil {
+		t.Fatalf("unchanged cached file should remain after restart: %v", err)
+	}
 }
 
 func TestRetryDelayBacksOffAndCaps(t *testing.T) {
@@ -403,6 +456,9 @@ func newAPIHarnessWithConfig(t *testing.T, initialFiles map[string][]byte, confi
 		t:          t,
 		remote:     remote,
 		root:       root,
+		logger:     logger,
+		userToken:  session.Token,
+		vaultState: state,
 		manager:    manager,
 		httpServer: httpServer,
 		ctxCancel:  cancel,
@@ -430,4 +486,28 @@ func waitFor(t *testing.T, timeout time.Duration, ready func() bool) {
 		return
 	}
 	t.Fatalf("condition was not met within %s", timeout)
+}
+
+func readOnlyActionLog(t *testing.T, root string) string {
+	t.Helper()
+
+	matches, err := filepath.Glob(filepath.Join(root, ".ob1", "api-cache", "logs", "actions-*.jsonl"))
+	if err != nil {
+		t.Fatalf("glob action logs: %v", err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("expected one action log, found %d: %v", len(matches), matches)
+	}
+	info, err := os.Stat(matches[0])
+	if err != nil {
+		t.Fatalf("stat action log: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("action log mode=%o want 600", got)
+	}
+	body, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatalf("read action log: %v", err)
+	}
+	return string(body)
 }

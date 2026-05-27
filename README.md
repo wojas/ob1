@@ -83,6 +83,10 @@ a complete local mirror synchronized while running and serves reads/searches
 from that mirror. Agents should receive the bearer token from their operator or
 environment and must never read or modify `.ob1/` state directly. See
 `doc/safe-notes-api-agent-guide.md` for agent usage and recovery instructions.
+Operator diagnostics are written as JSON lines under `.ob1/api-cache/logs/`.
+The API records its last synced version and listing in `.ob1/api-cache/index.json`
+and reconciles that state on startup, including local removal of files deleted
+upstream.
 
 Useful endpoints:
 
@@ -123,6 +127,7 @@ ob1 rm old/path.md
 | `.ob1/cache.json` | Cached remote file listing for faster `list` and `status` |
 | `.ob1/api-auth.json` | Local REST API bearer token |
 | `.ob1/api-cache/` | Materialized cache used by `ob1 api` |
+| `.ob1/api-cache/logs/` | Private API action logs for operator debugging |
 | `.ob1/base/` | Merge bases used by `get --merge` and `pull --merge` |
 | `.ob1/backup/` | Backups created by `pull` before overwriting or deleting local files |
 
