@@ -88,12 +88,13 @@ and `.ob1/api-cache/`.
 
 `ob1 api --listen 127.0.0.1:27123` starts a long-running local server for AI agents and
 other automation. **Agents use its MCP server**, at `/mcp`: tools of the Model Context Protocol
-such as `search_notes`, `read_note` and `edit_note`. [`doc/mcp.md`](doc/mcp.md) has the list,
+such as `search_notes`, `read_note` and `edit_note`. For PDFs, photos and other files that are not text,
+they give the agent a `curl` command with a URL that works for 10 minutes. [`doc/mcp.md`](doc/mcp.md) has the list,
 and says how to connect Hermes Agent, Claude Code and others.
 
 The REST API below `/api`, the Safe Notes API, is for scripts and for agents without MCP, and
 so is the command line `contrib/note`, see `contrib/README.md`. Both have the same token and the
-same checks. Every request requires:
+same checks. Every request requires this header, except for the URLs of single transfers below `/transfer/`:
 
 ```http
 Authorization: Bearer <token>
@@ -193,6 +194,7 @@ Useful endpoints:
 | Endpoint | Description |
 |---|---|
 | `POST /mcp` | MCP server for agents (Streamable HTTP), see `doc/mcp.md`. |
+| `GET`, `PUT /transfer/<token>/<name>` | Transfer of files with a URL from the tools `get_download_url` and `get_upload_url`. |
 | `GET /api` | Agent instructions with examples and constraints. |
 | `GET /api/status` | State of the synchronization and the mirror, as JSON. |
 | `GET /api/notes/<path>` | Return a file body with `ETag` and `X-Ob1-ETag`, or list a folder. |

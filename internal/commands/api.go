@@ -42,7 +42,7 @@ func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 Run a local MCP server for AI agents, and a REST API for scripts and for agents without
 MCP, for safer access to vault files.
 
-Every request requires Authorization: Bearer <token>. The token is stored
+Every request requires Authorization: Bearer <token>, except below /transfer/. The token is stored
 in .ob1/api-auth.json and generated once when missing. Agents should receive
 the token from their operator or environment and must never read or modify
 .ob1/ state directly.
@@ -111,13 +111,28 @@ no stdio transport. The token is the same, and so are all rules below. Tools:
   create_note                 never replaces a note
   replace_note, rename_note   need the version that read_note returned
   delete_note                 the same, or without a version for an empty folder
+  get_download_url, get_upload_url   transfer files that are not text, see below
 No tool leaves a note empty or with nothing but whitespace, and there is no way to allow it.
 read_note shows PNG, JPEG, GIF and WebP images of up to 2 MiB; of other files that are not
-text, only type, size and version. Results do not say where the files are on the disk.
+text, only type, size and version. find_notes shows the size of files other than .md. Results do not say where the files are on the disk.
 Paths are given as in the vault, without encoding. With --read-only, the tools that
 change something do not exist. A request with an Origin header that is not from a
 loopback address gets 403, and so does one that arrives at a loopback address with
 another name in its Host header. doc/mcp.md in the repository says how to connect.
+
+get_download_url and get_upload_url return a curl command for the shell of the agent, with a
+URL below /transfer/ of the same address. The random token in it is the only credential there. It
+works for 10 minutes and until a restart, and is never logged. At most 100 URLs work at a time:
+  download  GET or HEAD, repeatable. One file in the version that the tool named, or several,
+            by paths or by folder with an optional glob, as a tar archive of at most 1000
+            files and 256 MiB. With separate, a URL for each of at most 20 files. No ranges.
+            If a file differs from what was announced, the connection is broken off.
+  upload    PUT of one file of at most 64 MiB, not empty. It creates the file, or replaces
+            the version given to the tool, with the same checks as other changes, and works
+            until one is stored or has an unknown outcome. Not with --read-only.
+Two transfers can run at the same time; others wait 5 seconds and then get 503. The URL has the
+IP address and port that the MCP request arrived at. If the Host header of that request has
+another port or IP address, as with some tunnels, these two tools refuse.
 
 The API answers as soon as it has checked the files of an earlier run, without
 waiting for the network. Before the first sync has delivered the list of files,
@@ -199,7 +214,7 @@ limits the API: whoever can run ob1 or read .ob1 here can still change everythin
 
 Operator diagnostics are written as JSON lines under .ob1/api-cache/logs/.
 These logs include paths, counts, sync decisions, and errors, but not bearer
-tokens or file bodies. They are limited by --log-max-mib per file, --log-max-files
+tokens, tokens of transfers or file bodies. They are limited by --log-max-mib per file, --log-max-files
 and --log-max-age.
 
 --dry-run is not supported: the command fails before it writes anything.

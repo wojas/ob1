@@ -974,14 +974,44 @@ them. It is a second front of the same functions, not of the REST API:
   errors are replaced. The REST API still has them, for operators and scripts.
 - `read_note` returns a PNG, JPEG, GIF or WebP file of up to 2 MiB as image content, recognized
   by its first bytes. For a larger one, and any other file that is not UTF-8, it returns the type
-  and size, and says that the content is not available.
+  and size, and names `get_download_url`.
 - `read_note` decides from the size in the index and the extension whether it returns content at
   all. If not, the file is not opened, and the version is the one in the index. Otherwise the
   whole file is read once, at most 8 MiB, because its hash has to be that of the version. A larger
-  note is never returned in part: the result has its size and version, and says that it is too large.
+  note is never returned in part: the result has its size and version, says that it is too large, and names `get_download_url`.
 - Results are smaller than those of REST, because they fill the context of an agent: 200 paths,
   48 KiB of matches, 2000 lines or 64 KiB of a note. Each says when it is not complete.
-- The list of tools and the instructions together stay below 6 KiB. A test checks that.
+- The list of tools and the instructions together stay below 7 KiB. A test checks that.
+
+### Transfers
+
+`get_download_url` and `get_upload_url` return a `curl` command with a URL
+`/transfer/<token>/<name>`, for files that are not text.
+
+- The route is the only one without the bearer token. A test walks the table of routes. The token
+  has at least 128 random bits. Only its hash is kept, in memory, and compared in constant time. It
+  lives 10 minutes. Of at most 100 URLs, expired and used ones make place, oldest first; if there
+  is not enough, no URL of the call is issued.
+- The token is in no log, error or status: the request log only has `/transfer`, and `(unknown)`
+  for a path that is no endpoint. A second line has the path in the vault and the outcome.
+- The base of a URL is the local address of the connection that the MCP request came in on. The port
+  in `Host` has to be the same, and so does an IP address in it, except that all loopback
+  addresses are equal. Otherwise there is no URL. A name cannot be checked, so it is not used.
+- A download of one file is for one version: `409` if it has changed or is gone. The copy in the
+  mirror is hashed before the first byte, and again while it is sent. The last piece is held back
+  until the hash is right, else the connection is broken off. `Range` gets `416`, because a part cannot be compared.
+- Several files are a tar archive, in the versions of the moment. All are looked up before the
+  first byte (`409` or `503`). If one is wrong later, the archive ends within a file, because GNU tar takes one
+  that ends between two files for complete. The command does not use a pipe, whose status
+  is that of `tar`: some versions accept an empty archive.
+- An upload is a `PUT` that goes through the same function as `PUT /api/notes`. The write
+  limit is checked when the URL is issued, before the body is read, and by the engine. After `200`, `502` and `504`
+  the URL is used up, and says so with `410`. `502` and `504` have the version of what was sent in
+  `uploaded_version`.
+- Unknown URLs get `404`, expired ones `410`, wrong methods `405`. All errors have the words of
+  the MCP tools, because the agent has those.
+- Two transfers run at a time, from the first byte of the body until the file is stored. A connection on which nothing moves for 30 seconds is
+  closed.
 
 ## Out Of Scope
 
