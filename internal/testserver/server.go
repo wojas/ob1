@@ -111,8 +111,6 @@ type pushEnvelope struct {
 	Device  string `json:"device"`
 	Folder  bool   `json:"folder"`
 	Deleted bool   `json:"deleted"`
-
-	RelatedPath string `json:"relatedpath,omitempty"`
 }
 
 type pullRequest struct {
@@ -377,8 +375,8 @@ func (s *Server) SetFileBody(filePath string, body []byte) error {
 	return s.putFile(nil, filePath, body, now, now, "")
 }
 
-// RenameFile renames a file as another device would: a push for the new path
-// that names the old one, then a tombstone for the old path.
+// RenameFile renames a file as another device would: a push for the new path, then a
+// tombstone for the old one.
 func (s *Server) RenameFile(from string, to string) error {
 	source, target := normalizePath(from), normalizePath(to)
 	if source == "" || target == "" {
@@ -788,8 +786,12 @@ func (s *Server) handleHistory(c *client, filePath string) error {
 			Folder:  push.Folder,
 			Deleted: push.Deleted,
 		}
-		if push.RelatedPath != "" {
-			item.RelatedPath = &push.RelatedPath
+		if revision.RelatedPath != "" {
+			related, err := vaultcrypto.EncodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, revision.RelatedPath)
+			if err != nil {
+				return err
+			}
+			item.RelatedPath = &related
 		}
 		if !push.Deleted {
 			item.Size = &push.Size
@@ -964,6 +966,8 @@ func (s *Server) commitLocked(from *client, next *entry) error {
 	return nil
 }
 
+// encodePush makes the event for a revision. That of a rename does not name the old path,
+// only the history does.
 func (s *Server) encodePush(current *entry) (pushEnvelope, error) {
 	encodedPath, err := vaultcrypto.EncodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, current.Path)
 	if err != nil {
@@ -983,12 +987,6 @@ func (s *Server) encodePush(current *entry) (pushEnvelope, error) {
 		Device:  current.Device,
 		Folder:  current.Folder,
 		Deleted: current.Deleted,
-	}
-	if current.RelatedPath != "" {
-		payload.RelatedPath, err = vaultcrypto.EncodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, current.RelatedPath)
-		if err != nil {
-			return pushEnvelope{}, err
-		}
 	}
 	if current.Folder || current.Deleted {
 		return payload, nil

@@ -23,12 +23,12 @@ func TestReplayResumesFromCursorWithTombstones(t *testing.T) {
 	must(t, s.RenameFile("c.md", "d.md"))
 
 	c := dial(t, s, cursor, false)
-	c.want(c.replay, "a.md", "-b.md", "d.md<c.md", "-c.md")
+	c.want(c.replay, "a.md", "-b.md", "d.md", "-c.md")
 	c = dial(t, s, s.Version(), false)
 	c.want(c.replay)
 	// A new client gets the current files only.
 	c = dial(t, s, 0, true)
-	c.want(c.replay, "a.md", "d.md<c.md")
+	c.want(c.replay, "a.md", "d.md")
 	if c.version != s.Version() {
 		t.Fatalf("ready version=%d want %d", c.version, s.Version())
 	}
@@ -121,7 +121,7 @@ func TestUploadReplies(t *testing.T) {
 
 	// A rename needs no body and leaves the old path alone.
 	c.sendJSON(map[string]any{"op": "push", "path": c.encode("new.md"), "relatedpath": c.encode("old.md"), "size": 31, "pieces": 1})
-	c.want([]string{c.event()}, "new.md<old.md")
+	c.want([]string{c.event()}, "new.md")
 	c.wantRaw(`{"res":"ok"}`)
 	if body, ok := s.FileBody("old.md"); !ok || string(body) != "old" {
 		t.Fatalf("old path after the rename: %q, %v", body, ok)
@@ -290,8 +290,8 @@ func newServer(t *testing.T, opts Options) *Server {
 	return s
 }
 
-// testClient speaks the raw protocol. Events are written as "path",
-// "path<related" or "-path" for a tombstone.
+// testClient speaks the raw protocol. Events are written as "path", or "-path" for a
+// tombstone.
 type testClient struct {
 	t          *testing.T
 	s          *Server
@@ -400,13 +400,14 @@ func (c *testClient) event() string {
 		must(c.t, err)
 		return decoded
 	}
+	if strings.Contains(raw, "relatedpath") {
+		c.t.Fatalf("an event has a relatedpath, which the real server does not send: %s", raw)
+	}
 	name := decode(msg.Path)
 	c.uids[name] = msg.UID
 	switch {
 	case msg.Deleted:
 		return "-" + name
-	case msg.RelatedPath != "":
-		return name + "<" + decode(msg.RelatedPath)
 	default:
 		return name
 	}
