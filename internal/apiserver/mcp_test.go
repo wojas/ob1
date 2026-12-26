@@ -140,7 +140,7 @@ func TestMCPTools(t *testing.T) {
 				t.Fatalf("found %q", got)
 			}
 			c.ok("find_notes", args{"folder": "inbox"}, "inbox/idea.md")
-			c.ok("find_notes", args{}, "inbox/\nprojects/\n", "pic.png")
+			c.ok("find_notes", args{}, "inbox/\nprojects/\n", "pic.png  3 B", "projects/My plan.md")
 			c.ok("find_notes", args{"regexp": "nowhere"}, "Nothing found")
 			c.refused("find_notes", args{"regexp": "("}, "invalid regexp")
 			c.refused("find_notes", args{"folder": "nowhere"}, "folder does not exist")
@@ -1110,7 +1110,7 @@ func TestMCPContextBudget(t *testing.T) {
 	}
 	instructions := c.session.InitializeResult().Instructions
 	t.Logf("tools/list %d bytes, instructions %d bytes", len(tools), len(instructions))
-	if size := len(tools) + len(instructions); size > 6<<10 {
+	if size := len(tools) + len(instructions); size > 7<<10 {
 		t.Errorf("%d bytes; shorten the descriptions", size)
 	}
 	if lines := strings.Count(instructions, "\n") + 1; lines > 15 {

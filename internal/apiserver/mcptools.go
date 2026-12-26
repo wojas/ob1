@@ -31,6 +31,7 @@ const (
 type findInput struct {
 	Regexp string `json:"regexp,omitempty" jsonschema:"Go regular expression for the path, ignoring letter case"`
 	Folder string `json:"folder,omitempty"`
+	Glob   string `json:"glob,omitempty" jsonschema:"such as *.pdf or photos/**"`
 }
 
 type searchInput struct {
@@ -86,7 +87,7 @@ type deleteInput struct {
 
 func (s *Server) addTools(server *mcp.Server) {
 	m := s.manager
-	addTool(s, server, reads("find_notes", "Find notes, other files and folders by name. Without regexp, lists everything in folder. Folders end with a slash."), m.toolFind)
+	addTool(s, server, reads("find_notes", "Find notes, other files and folders by name. Without regexp and glob, lists everything in folder. Folders end with a slash. Files other than .md show their size."), m.toolFind)
 	addTool(s, server, reads("search_notes", "Search in the text of Markdown notes, line by line. query is a Rust regular expression, unless fixed is set. Letter case matters: start query with (?i) to ignore it."), m.toolSearch)
 	addTool(s, server, reads("read_note", "Read a note. Also returns its version, which other tools need, and says if there is more to read with offset. Shows PNG, JPEG, GIF and WebP images of up to 2 MiB. For other files that are not text: only type, size and version."), m.toolRead)
 	addTool(s, server, changes("append_to_note", "Add text at the end of a note, on a new line. Creates the note if needed. A repeated call adds the text again, unless both have the same idempotency_key (any unique text).", false, false, ""), m.toolAppend)
@@ -102,7 +103,7 @@ func (s *Server) addTools(server *mcp.Server) {
 }
 
 func (m *Manager) toolFind(_ context.Context, in findInput) (answer, error) {
-	entries, err := m.Find(in.Folder, strings.TrimSpace(in.Regexp), true)
+	entries, err := m.findFiles(in.Folder, strings.TrimSpace(in.Regexp), in.Glob)
 	if err != nil {
 		return answer{}, err
 	}
@@ -117,6 +118,8 @@ func (m *Manager) toolFind(_ context.Context, in findInput) (answer, error) {
 	for _, entry := range entries {
 		if entry.Type == "folder" {
 			entry.Path += "/"
+		} else if !strings.EqualFold(path.Ext(entry.Path), ".md") {
+			entry.Path += "  " + shortSize(entry.Size)
 		}
 		lines = append(lines, entry.Path)
 	}
