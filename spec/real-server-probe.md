@@ -1,7 +1,7 @@
 # Probe run against the real sync server
 
-Proposal for phase 6 of `spec/daemon-plan.md`. Nothing here has been run. It
-needs the owner's approval before the first connection.
+Phase 6 of `spec/daemon-plan.md`. It was run once, on 2026-12-26, see the results at the
+end. Another run needs the owner's approval before the first connection.
 
 ## Scope and limits
 
@@ -78,3 +78,23 @@ go build -o ob1-probe ./cmd/ob1-probe
 - Then run `ob1 api` itself against the test vault for an hour, with a handful
   of API writes and a few edits made in the Obsidian app, and compare the
   mirror with a fresh `ob1 pull`.
+
+## Results of the run of 2026-12-26
+
+The run went through all steps and left the vault as it was: 6 connections, 50 messages
+sent, 112 received, 7.3 MB uploaded, 186 seconds. Details are in `spec/open-questions.md`.
+
+- Upload: `{"res":"next"}` to the metadata, `{"op":"next"}` to each piece but the last,
+  `{"op":"ok"}` to the last. `ob1` did not accept these; that is fixed.
+- Empty files, folders, renames and deletes: `{"res":"ok"}`, without a body.
+- The sender gets an echo of every change, before the final reply.
+- Every revision has a new `uid`, events come in `uid` order, and `ready` has the highest.
+- A listing has no tombstones; a replay has the newest event of each path, with tombstones.
+- `size` in events and in the history counts encrypted bytes, 28 more than the file has.
+- A superseded `uid` can still be pulled. An unknown one gives `{"deleted":true}`.
+- An upload that is broken off after the first piece is not stored.
+- A rename leaves the old path in place until the client deletes it.
+- The history of the new path has only the rename, with a reference to the old path. The
+  earlier versions stay in the history of the old path, also after it is deleted.
+- The server closes a connection about 120 seconds after the last message of the client.
+- Inconclusive: whether an event can come between two pieces of a pull.

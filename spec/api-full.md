@@ -497,6 +497,13 @@ Observed server reply:
 
 - `{"op":"pong"}` is treated as a keepalive and otherwise ignored
 
+Observed server behavior (probe of 2026-12-26):
+
+- Without a message from the client, the server sends a websocket-level ping after about
+  40 seconds and then every 20 seconds.
+- About 120 seconds after the last message of the client it closes the connection without
+  a status code. Websocket-level pongs do not prevent that; an `{"op":"ping"}` does.
+
 ## `init` Request
 
 First message sent after websocket open:
@@ -601,7 +608,11 @@ Client behavior:
 
 Notes:
 
-- `relatedpath` is present in the observed schema, likely for rename or history-related semantics
+- `relatedpath` is present in the observed schema, but the event of a rename did not have it (probe of 2026-12-26)
+- `size` is the size of the encrypted body
+- The sender gets an event for its own change too, before the final reply to it
+- A listing with `initial: true` has no tombstones. A replay after a cursor has one event per path, the newest, tombstones included. Both are in `uid` order.
+- A tombstone has `deleted: true`, an empty `hash` and `size` 0
 - The current listing command in the Go port does not use `relatedpath`
 
 ### `ready`
@@ -622,7 +633,7 @@ Observed payload:
 Client behavior:
 
 - Set local `initial = false`
-- Advance stored sync version to at least `version`
+- Advance stored sync version to at least `version`, which is the highest `uid`
 
 ### `pong`
 
@@ -691,6 +702,12 @@ Inferred constraints:
 - `pieces` is authoritative for frame count
 - `size` is the total encrypted size, not necessarily plaintext size
 
+Observed replies in special cases (probe of 2026-12-26):
+
+- A `uid` that does not exist: `{"deleted":true}`. This is not an error, and the connection stays usable.
+- A superseded `uid`: the old body
+- An empty file: `pieces` 0 and `size` 0
+
 ## `push`
 
 Purpose:
@@ -745,6 +762,7 @@ For file delete:
 Observed behavior:
 
 - No binary frames follow
+- The reply is `{"res":"ok"}`
 
 ### File Upload
 
@@ -788,7 +806,20 @@ Important inferred behavior:
 
 - The metadata response is a server-side short-circuit check. The server may already have the same content and can accept the metadata immediately with `res == "ok"`.
 - Any non-`ok` metadata response is treated by the observed client as “continue with binary upload.”
-- The exact non-`ok` success code used by the server for “send pieces now” was not directly confirmed by the current client code.
+
+Observed replies (probe of 2026-12-26):
+
+| Reply to | Reply |
+|---|---|
+| metadata, body wanted | `{"res":"next"}` |
+| metadata of an empty file or a rename | `{"res":"ok"}`, no pieces |
+| each piece but the last | `{"op":"next"}` |
+| the last piece | `{"op":"ok"}` |
+
+- The replies to pieces have an `op`, like events, but they are replies.
+- The sender gets the `push` event of its own upload before the reply to the last piece.
+- An upload that ends before the last piece is not stored.
+- A `push` with `relatedpath` copies the file to the new path. The old path stays until the client deletes it.
 
 ## `deleted`
 
@@ -839,25 +870,37 @@ Observed request:
 }
 ```
 
-Observed response shape:
+The meaning of `last` is not known. The highest known `uid` plus one returned all revisions.
+
+Observed response shape (probe of 2026-12-26):
 
 ```json
 {
   "items": [
     {
+      "uid": 123,
+      "ts": 1700000001000,
       "path": "hex",
-      "relatedpath": "hex-or-null"
+      "relatedpath": null,
+      "size": 1052,
+      "device": "Laptop",
+      "folder": false,
+      "deleted": false
     }
-  ]
+  ],
+  "more": false
 }
 ```
+
+- The newest revision comes first.
+- `size` is that of the encrypted body, and null for a tombstone.
+- `relatedpath` is the encrypted old path on the item that a rename created, otherwise null.
+- After a rename, the history of the new path starts with the rename. The earlier revisions stay in the history of the old path, which can still be requested after that path is deleted.
 
 Observed client behavior:
 
 - Deterministically decode `path`
 - If present, deterministically decode `relatedpath`
-
-Other history fields likely exist, but only those fields are explicitly used in the observed client method.
 
 ## `restore`
 
@@ -986,16 +1029,15 @@ For upload support:
 2. Deterministically encode path and hash
 3. Encrypt the body
 4. Send metadata `push`
-5. If the server does not short-circuit with `res == "ok"`, stream binary pieces with per-piece ACK handling
+5. If the reply is `{"res":"next"}`, send the binary pieces. Wait for `{"op":"next"}` after each and for `{"op":"ok"}` after the last
 
 ## Known Uncertainties
 
 The following behaviors are strongly inferred from the observed client, but not fully confirmed from server documentation:
 
-1. The exact JSON response payload used by the server to request binary upload after a metadata `push`
-2. The full field set returned by `deleted`, `history`, `usernames`, `purge`, and `size`
-3. Whether version `2` and version `3` differ on the server beyond both using the same client-side crypto handling in the current implementation
-4. The precise semantics of `relatedpath` across all server operations
+1. The full field set returned by `deleted`, `usernames`, `purge`, and `size`
+2. Whether version `2` and version `3` differ on the server beyond both using the same client-side crypto handling in the current implementation
+3. The precise semantics of `relatedpath` across all server operations
 
 These are implementation risks, but they do not block a working minimal client for login, vault access, snapshot replay, metadata decode, and `pull(uid)`.
 

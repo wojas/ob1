@@ -182,8 +182,8 @@ func (e *Engine) send(ctx context.Context, path string, want version, body []byt
 }
 
 // push sends the registered change, and makes it part of the state when the
-// server has acknowledged it. A file with a renamedFrom continues the history of
-// that path, if the server supports that. encrypted is the body of a file.
+// server has acknowledged it. The server links the history of a file with a
+// renamedFrom to that path. encrypted is the body of a file.
 //
 // The error of ctx means that nothing was sent, because nobody waits for the
 // result any more. A push that was sent is not given up, because its outcome would

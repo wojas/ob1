@@ -106,9 +106,9 @@ api -X POST -H "If-Match: $etag" -d '{"from": "inbox/idea.md", "to": "projects/i
   its files one by one.
 - Links such as `[[idea]]` or `[x](inbox/idea.md)` in other notes are not changed. Search for
   them and fix them if the name or a linked path changes.
-- It is not known whether the version history in Obsidian follows to the new path. Assume
-  that it does not, and rename only when asked. Do not copy and delete instead: then it
-  certainly does not.
+- Obsidian Sync records the rename, but keeps the earlier versions under the old name. So
+  rename only when asked. Do not copy and delete instead: then nothing links the new note to
+  its earlier versions.
 - If it fails halfway, `paths` in the error says which of the two exist. Nothing is lost.
   Send the same request again with `"resume": true` in the JSON to complete it. That deletes
   the source if the target has the same text, so never send it for any other reason.

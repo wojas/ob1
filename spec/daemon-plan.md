@@ -115,8 +115,8 @@ as a service.
 8. **Rename is always offered** (owner, 2026-12-26: without it agents improvise
    one). It sends a `relatedpath` push followed by a delete of the source, as
    the CLI `mv` does, checks the source ETag and refuses an existing target.
-   Whether the server keeps the history that way is a phase 6 question and is
-   stated as unknown in the agent guide until then.
+   The server records the rename and keeps the earlier versions under the old
+   name (probe of 2026-12-26).
 9. **`--dry-run` keeps refusing `ob1 api`.** There is no per-request dry run.
 10. **The mirror keeps real file names**, and `--mirror DIR` puts it in a
     visible folder that agents may read directly (owner, 2026-12-26). Files

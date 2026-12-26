@@ -25,6 +25,8 @@ documentation and observed traffic.
 - Unclear: Is `relatedpath` intended to atomically move entries, or to copy metadata/body to a new path while requiring a separate delete of the old path?
 - Current client behavior: after rename push, sends an explicit delete push for the source path.
 - Why this matters: without explicit source deletion, clients can appear to rename successfully but revert after sync.
+- Answer (probe of 2026-12-26): it is a copy. The server stores the new path without asking for
+  the body and leaves the old path as it is, until the client deletes it.
 
 ## 2026-04-24
 
@@ -54,13 +56,20 @@ documentation and observed traffic.
   The official client waits for it but ignores its contents.
 - Unclear: what the server sends for an accepted piece, whether the reply to
   the last piece differs from the others, and what a rejected piece looks like.
-- Current client behavior: only `{"res":"ok"}` counts as accepted, and not if the
-  reply also has `err` or `error`, or `err` as its `status`. The same goes for the
-  replies to folder creations, renames and deletes. Any other reply fails the
-  upload, and the error contains the reply.
+- Current client behavior: only `{"op":"next"}` counts as accepted for a piece that is
+  not the last, and only `{"op":"ok"}` for the last. For the metadata, `{"res":"ok"}`
+  means done and `{"res":"next"}` that the body is wanted. None of them counts if the
+  reply also has `err` or `error`, or `err` as its `status`. Any other reply fails the
+  upload, nothing more is sent, and the error contains the reply.
 - Why this matters: if the real server acknowledges in another form, `put` and
   API writes report a failure although the file was stored. The reverse, a
   rejected upload reported as stored, would lose the new text.
+- Answer (probe of 2026-12-26): `{"res":"next"}` to the metadata, `{"op":"next"}` to each piece
+  but the last, `{"op":"ok"}` to the last. An empty file, a folder, a delete and a
+  rename get `{"res":"ok"}` to the metadata. Before this run the client accepted only
+  `{"res":"ok"}`, so it reported every upload with a body as failed.
+- Still open: what a rejected piece looks like, and whether a file whose hash the
+  server already has is answered with `{"res":"ok"}` when it is not a rename.
 
 2. Replies to a failed `pull`
 - Context: the official client treats only a reply with `err` as an error.
@@ -75,6 +84,11 @@ documentation and observed traffic.
   `pull` fail as a whole. The API skips the file and tries it again later. If the
   server closes the connection after such an error, or does send the remaining
   pieces, each attempt costs a connection.
+- Answer (probe of 2026-12-26): a `uid` that does not exist is answered with
+  `{"deleted":true}`, which is not an error reply, and the connection stays usable. A
+  superseded `uid` still returns its old body. `size` was equal to the bytes sent.
+- Still open: the reply for a body that is missing or purged, and an error between two
+  pieces.
 
 3. Empty files and files without a hash
 - Context: for an empty file the official client sends `size` 0, `pieces` 0 and
@@ -87,6 +101,9 @@ documentation and observed traffic.
   body for this `uid`.
 - Why this matters: without a hash a download can only be verified by its
   decryption, and until then an ETag check has nothing to compare with.
+- Answer (probe of 2026-12-26): the event of an empty file has `size` 0 and the hash of the empty
+  file. A pull of it is answered with `pieces` 0 and `size` 0.
+- Still open: whether older clients left files without a hash.
 
 4. Replay and echo behavior assumed by `internal/testserver`
 - Context: the official client matches a push against its own last upload until
@@ -98,10 +115,16 @@ documentation and observed traffic.
 - Current test server behavior: echo before the final reply (can be switched
   off), newest revision per path in `uid` order, all tombstones unless `initial`
   is set, and old uids stay downloadable. `history` returns all revisions of exactly
-  the requested path, newest first, with the fields of a push event; this is assumed
-  too.
+  the requested path, newest first.
 - Why this matters: tests that pass against these assumptions prove nothing
   about a server that behaves differently.
+- Answer (probe of 2026-12-26): all of this is right. The echo came before the final reply every
+  time, also for folders, renames and deletes. A replay had one event per path, the
+  newest, with tombstones, in `uid` order; a listing with `initial` had no tombstones.
+- Found on the way: `size` in an event and in the history is the size of the encrypted
+  body, 28 bytes more than the file. The event of a rename has no `relatedpath`. The test
+  server still sends the plain size and the `relatedpath`. The API therefore shows a size
+  that is 28 bytes too large for a file that it has not downloaded itself.
 
 5. Order of the echo, the acknowledgement and changes of other devices
 - Context: the API applies events in the order in which they arrive, and an echo
@@ -117,6 +140,11 @@ documentation and observed traffic.
 - Why this matters: if a `pong` can overtake events, the ETag check misses remote
   changes. If the server sends no echo and delivers an event late, the mirror shows
   the wrong one of two versions until the next full listing, at most a day later.
+- Answer (probe of 2026-12-26): all events came in `uid` order, and the echo always before the
+  acknowledgement.
+- Still open: whether an event of another device can arrive between two pieces of a pull
+  (in this run it came after the last piece, which proves nothing), and whether a `pong`
+  can overtake an event.
 
 6. The sync cursor
 - Context: the API resumes with the highest cursor it has seen, which is the `uid`
@@ -127,6 +155,10 @@ documentation and observed traffic.
   interrupted replay starts again. A full listing at startup and once a day repairs
   what a resume missed.
 - Why this matters: a change that is skipped stays invisible until that listing.
+- Answer (probe of 2026-12-26): every revision gets a new, higher `uid`, and the `version` of
+  `ready` is the highest `uid`. A resume from a cursor replayed every path that had
+  changed since, deletes included.
+- Still open: how old a cursor may be. The oldest one in this run was half a minute old.
 
 7. Refused connections
 - Context: the official client reports every error reply to `init` as a failed
@@ -143,6 +175,15 @@ documentation and observed traffic.
   `auth_rejected` then sends the operator to `ob1 login` for nothing; the reverse
   could get the account blocked. A real token rejection has not been observed, so
   the text and shape of one are still to be recorded.
+- Answer (probe of 2026-12-26): a successful reply is `{"perFileMax":…,"res":"ok","userId":…}`. A
+  connection without a message of the client gets a websocket ping after about 40 seconds
+  and then every 20, and is closed without a status about 120 seconds after the last
+  message, although the websocket pongs were sent. Only messages such as `{"op":"ping"}`
+  keep it open.
+- Consequence for the API: it sends a ping only if it has *received* nothing for 10
+  seconds. If other devices keep sending changes for two minutes, and the API has nothing
+  to download or upload, the server closes the connection and the API has to connect again.
+- Still open: token rejection, and limits on rate and connections.
 
 8. Upload limit
 - Context: the official client compares `perFileMax` with the size of the plain
@@ -152,6 +193,8 @@ documentation and observed traffic.
   limit.
 - Why this matters: a file within 28 bytes of the limit is refused although the
   official client uploads it.
+- Answer (probe of 2026-12-26): `perFileMax` was 208666624, which is 199 MiB.
+- Still open: uploads near the limit were not tried.
 
 9. Cancelling an upload
 - Context: the protocol has no message to cancel an upload.
@@ -161,6 +204,8 @@ documentation and observed traffic.
   changes the file during the upload, and reports that nothing was stored.
 - Why this matters: if the server stored it anyway, the change of the other device
   would be overwritten. The mirror would show that after the reconnect.
+- Answer (probe of 2026-12-26): an upload that was broken off after the first of three pieces was
+  not stored. Another device got no event, and a new listing did not have the file.
 
 10. Entries that cannot be decoded
 - Context: a push event has a path that is encrypted with the vault key. The official
@@ -183,9 +228,17 @@ documentation and observed traffic.
   what other devices do between the two messages; and whether a case-only rename works on
   devices with a filesystem that ignores letter case.
 - Current client behavior: the API works with either answer to the second question. The
-  specification, the agent guide and `GET /api` say that the history may stay behind.
+  specification, the agent guide and `GET /api` say that the earlier versions stay under
+  the old name.
 - Why this matters: an agent that tidies up a vault could cut many notes off from their
   history. To be tested with a separate vault before agents may rename in a real one.
+- Answer (probe of 2026-12-26): the history of the new path has one item, the rename, with the old
+  path in `relatedpath`. The earlier versions stay in the history of the old path, which
+  the server still returns after the old path is deleted. The server does not delete the
+  old path by itself. Another device gets an event for the new path, and one for the
+  delete.
+- Still open: how the apps show the history of a renamed note, what they do between the
+  two messages, and case-only renames.
 
 12. An append with an unknown outcome
 - Context: after a lost connection, the API finds out from the contents of the file
@@ -194,6 +247,8 @@ documentation and observed traffic.
   has answered on a new one.
 - Current client behavior: it assumes that it cannot. The same goes for a `PUT`.
 - Why this matters: otherwise a repeated append could put the text into the file twice.
+- Answer (probe of 2026-12-26): an incomplete upload was not stored, see 9.
+- Still open: the same for a connection that breaks right after the last piece.
 
 13. The `last` field of `history`
 - Context: the official headless client has a method that sends `history` with a path and
@@ -204,3 +259,8 @@ documentation and observed traffic.
   `uid` plus one, which asks for all revisions with either meaning.
 - Why this matters: with the wrong value the history of a renamed note looks empty
   although it is there.
+- Answer (probe of 2026-12-26): with that value the server returned all revisions, newest first, as
+  `{"items":[…],"more":false}`. An item has `deleted`, `device`, `folder`, `path`,
+  `relatedpath` (null unless a rename created it), `size` (null for a delete), `ts` and
+  `uid`.
+- Still open: what `last` means, whether it may be left out, and when `more` is true.

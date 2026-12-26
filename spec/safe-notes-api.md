@@ -555,8 +555,8 @@ The sync protocol has no atomic rename. The API sends a `push` for the target, w
 hash of the body and with the source as `relatedpath`, uploads the body if the server asks
 for it, and then deletes the source. This is what the official client sends. Before the
 deletion it waits for a pong again, and checks that both files are still the same.
-**Whether the server continues the version history of the source under the new path is
-not known.** The worst case is that the history stays with the deleted source.
+**The earlier versions stay under the old name.** The server records the rename, but the
+version history of the new path starts with it. How the Obsidian apps show that is not known.
 
 If the rename stops after the first change, the error has the state of both paths:
 

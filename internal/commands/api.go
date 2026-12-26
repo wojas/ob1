@@ -71,8 +71,8 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               file. An existing target is refused. To complete a
                               rename that was interrupted, add "resume": true: if the
                               target has the same contents, only the source is
-                              deleted. Links in other notes are not changed. It is not known whether the version
-                              history follows to the new path.
+                              deleted. Links in other notes are not changed. Obsidian
+                              Sync keeps the earlier versions under the old name.
   DELETE /api/notes/<path>    delete a file
   GET    /api/status          state of the synchronization
 Folders cannot be created, renamed or deleted by themselves.
