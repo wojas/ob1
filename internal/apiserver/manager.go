@@ -131,14 +131,20 @@ func (m *Manager) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close stops synchronizing, within bounded time, and gives up the lock.
+// Close stops synchronizing, within bounded time, and gives up the lock. If that
+// time was not enough, the lock stays until the process ends, because something
+// can still write to the cache directory.
 func (m *Manager) Close() error {
 	var err error
 	if m.engine != nil {
 		err = m.engine.Close()
 	}
 	m.logAction("manager_close")
-	return errors.Join(err, m.closeActionLog(), m.lock.Unlock())
+	err = errors.Join(err, m.closeActionLog())
+	if errors.Is(err, syncengine.ErrStillRunning) {
+		return err
+	}
+	return errors.Join(err, m.lock.Unlock())
 }
 
 // Status describes the synchronization. Call it after Start.

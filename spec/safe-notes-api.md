@@ -38,7 +38,8 @@ access to the configured vault.
 `SIGINT` and `SIGTERM` end the context of every command. The API then takes no new
 requests, waits at most 10 seconds for those in progress, closes the sync engine, which
 lets a write finish and saves the index (at most 15 seconds), and exits with 0. A
-second signal ends the process at once.
+second signal ends the process at once. The lock is given up last. If the engine does not
+stop in time, it is kept until the process ends.
 
 ## Authentication
 

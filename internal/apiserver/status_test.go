@@ -3,8 +3,11 @@ package apiserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -191,5 +194,87 @@ func TestSecondManagerIsRefused(t *testing.T) {
 	}
 	if err := other.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The lock comes before everything that a start does with the files of another
+// daemon: setting the index aside, pruning, and hashing.
+func TestSecondManagerTouchesNothing(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
+	cacheDir := filepath.Join(h.root, ".ob1", "api-cache")
+	index, stray := filepath.Join(cacheDir, "index.json"), filepath.Join(cacheDir, "collisions", "stray")
+	for _, name := range []string{index, stray, h.mirrorPath("newer.md")} {
+		if err := os.WriteFile(name, []byte("not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := newTestManager(h.root, h.logger, h.userToken, h.vaultState)
+	if err := other.Start(context.Background()); err == nil {
+		t.Fatal("two managers run")
+	}
+	for _, name := range []string{index, stray, h.mirrorPath("newer.md")} {
+		if body, err := os.ReadFile(name); err != nil || string(body) != "not json" {
+			t.Fatalf("%s: %q, %v", name, body, err)
+		}
+	}
+	if h.get("a.md").body != "alpha" {
+		t.Fatal("a.md is gone")
+	}
+	h.stop()
+	if err := h.start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stray); !os.IsNotExist(err) || h.mirrorHas("newer.md") {
+		t.Fatalf("a start leaves these files alone, so this test checks nothing: %v", err)
+	}
+}
+
+func TestLockIsHeldUntilTheEnd(t *testing.T) {
+	for _, inTime := range []bool{true, false} {
+		h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
+		h.stop()
+		blocked, release := make(chan struct{}), make(chan struct{})
+		h.configure = func(cfg *syncengine.Config) {
+			if !inTime {
+				cfg.CloseGrace = 20 * time.Millisecond
+			}
+			cfg.Observer = func([]syncengine.Change) {
+				close(blocked)
+				<-release
+			}
+		}
+		if err := h.start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.remote.SetFileBody("a.md", []byte("beta")); err != nil {
+			t.Fatal(err)
+		}
+		<-blocked
+
+		other := newTestManager(h.root, h.logger, h.userToken, h.vaultState)
+		closed := make(chan error, 1)
+		go func() { closed <- h.manager.Close() }()
+		if !inTime {
+			if err := <-closed; !errors.Is(err, syncengine.ErrStillRunning) {
+				t.Fatalf("Close: %v", err)
+			}
+		}
+		for range 20 {
+			if err := other.Lock(); err == nil {
+				t.Fatal("the lock is free while the engine still runs")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(release)
+		if !inTime {
+			continue
+		}
+		waitFor(t, 5*time.Second, func() bool { return other.Lock() == nil })
+		if body, err := os.ReadFile(filepath.Join(h.root, ".ob1", "api-cache", "index.json")); err != nil || !strings.Contains(string(body), `"clean": true`) {
+			t.Fatalf("the index was not final when the lock was free: %v", err)
+		}
+		if err := errors.Join(<-closed, other.Close()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

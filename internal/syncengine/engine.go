@@ -95,6 +95,10 @@ type Engine struct {
 	resync     chan struct{}
 }
 
+// ErrStillRunning is returned by Close if something did not end in time, and can
+// still change the files of the engine.
+var ErrStillRunning = errors.New("sync engine did not stop in time")
+
 // errResync ends a connection to get the full listing on a new one.
 var errResync = errors.New("full listing needed")
 
@@ -211,7 +215,7 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 	err := e.saveIndex(idle && !e.unclean)
 	if !idle {
-		return errors.Join(err, errors.New("sync engine did not stop in time"))
+		return errors.Join(err, ErrStillRunning)
 	}
 	return errors.Join(err, e.mirror.close())
 }
