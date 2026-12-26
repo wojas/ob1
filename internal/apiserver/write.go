@@ -268,6 +268,8 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, resume boo
 		err = errHTTP(http.StatusConflict, "the target exists with other contents", "Nothing was changed. Choose another target. To replace the existing file, PUT the text there with its ETag and then DELETE the source.")
 	case errors.Is(err, syncengine.ErrTargetSame):
 		err = errHTTP(http.StatusConflict, err.Error(), "Nothing was changed. If the source is a copy that is not needed, DELETE it with its ETag. If an earlier rename of these two paths was interrupted, send the request again with \"resume\": true in the JSON, which deletes the source. Otherwise choose another target.")
+	case errors.Is(err, syncengine.ErrSourceGone):
+		err = errHTTP(http.StatusNotFound, "the source does not exist (any more), but the target does, with the same contents", "Nothing was changed, and the API does not know of a rename that made the target: it can be another note with the same text. GET the target to see whether it is the note that you want. Only if you know that an earlier request for this rename was interrupted, send it again with \"resume\": true, which accepts the target.")
 	case errors.Is(err, syncengine.ErrSamePath):
 		err = errHTTP(http.StatusConflict, "source and target are the same path", "Nothing was changed. Accented letters in new names are always composed (NFC), so a rename to the decomposed form is not possible.")
 	}

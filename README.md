@@ -170,11 +170,12 @@ full remote listing.
 - A rename sends what the official client sends: the file under its new path with a
   reference to the old one, then the deletion of the old path. If it is interrupted, the
   same request with `"resume": true` completes it. Without that, a target that exists is
-  refused, also if it has the same contents. Obsidian Sync records the rename, but keeps the
+  refused, also if it has the same contents, unless the API knows that it started the rename.
+  Obsidian Sync records the rename, but keeps the
   earlier versions under the old name. Links in other notes are not changed.
 - An append or edit with an `Idempotency-Key` can be repeated after an unknown outcome
-  without making the change twice. The last 256 keys are remembered for 24 hours, also when
-  the API restarts.
+  without making the change twice. The last 256 keys and renames are remembered for 24 hours,
+  also when the API restarts.
 - Search needs [ripgrep](https://github.com/BurntSushi/ripgrep) in the `PATH` of the API.
   Command-line flags are never passed on.
 

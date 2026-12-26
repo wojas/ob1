@@ -166,6 +166,14 @@ func TestRenameEndpoint(t *testing.T) {
 	h.post("/api/rename", `{"from":"new/a.md","to":"copy.md","resume":true}`, "If-Match", etagOf("a")).require(t, http.StatusOK, `"resumed": true`)
 	delete(want, "new/a.md")
 	h.requireContents(want)
+
+	// Another device deletes the source, and there is an unrelated note with its text.
+	requireNoError(t, h.remote.SetFileBody("mine.md", []byte("a")))
+	h.sync()
+	requireNoError(t, h.remote.DeleteFile("mine.md"))
+	h.rename("mine.md", "copy.md", etagOf("a")).require(t, http.StatusNotFound, "source does not exist", "same contents", "Nothing was changed", "resume")
+	h.post("/api/rename", `{"from":"mine.md","to":"copy.md","resume":true}`, "If-Match", etagOf("a")).require(t, http.StatusOK, `"resumed": true`)
+	h.requireContents(want)
 }
 
 func TestInterruptedRenameSaysWhatExists(t *testing.T) {

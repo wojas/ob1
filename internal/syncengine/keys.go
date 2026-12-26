@@ -35,7 +35,7 @@ var (
 // the change is sent, so that a repeated request can find out after a restart whether that
 // was stored. It has no text of a note, only hashes.
 type KeyRecord struct {
-	Operation string    `json:"operation"` // "append" or "edit"
+	Operation string    `json:"operation"` // "append", "edit" or "rename"
 	Request   string    `json:"request"`   // hash of all arguments
 	Path      string    `json:"path"`
 	Base      string    `json:"base"` // hash of the file before; empty if there was none
@@ -89,7 +89,7 @@ func (s Snapshot) Same(now Snapshot) bool {
 }
 
 // Keys has the records of the last changes with a key, also in a file. Appends and edits
-// share it.
+// share it, and renames, which make up their own keys.
 type Keys struct {
 	name string
 

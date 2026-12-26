@@ -105,7 +105,8 @@ contents under
   reconciliation so files deleted upstream are deleted locally. A file that is
   missing or does not match its hash is downloaded again. After a crash this and
   the replay of changes since the saved cursor cover what the index misses.
-- `.ob1/api-cache/keys.json` has the last appends and edits with an `Idempotency-Key`:
+- `.ob1/api-cache/keys.json` has the last renames, and the last appends and edits with an
+  `Idempotency-Key`, 256 together, for 24 hours:
   hashes of the key, of the request, and of the file before and after it, the path, and
   the time, but no text. It is written before the upload and again after it, with mode
   `0600`. A corrupt one is renamed to `keys.json.corrupt-<timestamp>`, with a warning in
@@ -651,7 +652,7 @@ request can be sent again after `502`, `504` or a lost reply, and the text appea
   deleted files.
 - The same key with another path or text, or for an edit, returns `409`, and nothing is done.
 - A key is remembered for 24 hours after its last use, also across restarts, but only the
-  last 256 of appends and edits together. After that, a repeated request appends the text
+  last 256 of appends, edits and renames together. After that, a repeated request appends the text
   again. After a restart, a file that did not exist before the first request and does not
   exist now returns `409` too.
 - If the key cannot be recorded, because `.ob1/api-cache/` cannot be written, the reply is
@@ -751,11 +752,15 @@ If the rename stops after the first change, the error has the state of both path
   request with `"resume": true` completes the rename: if the target has the contents of the
   source, only the source is deleted. If the source is gone
   already and the target matches `If-Match`, nothing is left to do. Both replies have
-  `"resumed": true`.
+  `"resumed": true`. With `resume`, the client says that it started the rename: the API does
+  not check that.
 - Two notes can have the same contents without any rename, such as two empty ones. So
   without `resume`, a target with the contents of the source returns `409`, and nothing is
-  deleted. The only exception is a rename with the same paths and contents that the API
-  remembers as interrupted, which it does until it stops, for the last 256.
+  deleted. If the source does not exist, and the target matches `If-Match`, the reply is `404`
+  and says so: another device can have deleted the source of an unrelated note. The only
+  exception is a rename with the same paths and contents that the API has started itself. It
+  records that in `keys.json` before the first change, so this works after a restart too. A
+  completed rename can be repeated until the API restarts or something happens to the source.
 - `409`: another device changed one of the files in between. Both are kept.
 
 ### `GET /api/ripgrep?q=...`

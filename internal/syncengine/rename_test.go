@@ -244,6 +244,71 @@ func TestRenameOntoANoteWithTheSameContents(t *testing.T) {
 	}
 }
 
+// A target with the same contents is no proof of a rename. Only what the engine has done
+// itself is, or what the caller says.
+func TestRenameWithoutASource(t *testing.T) {
+	h := newHarness(t, map[string]string{"a.md": "text", "b.md": "text", "c.md": "other"}, nil)
+	sent := h.countOps("push")
+	refused := func(from string, to string) {
+		t.Helper()
+		result, err := h.engine.Rename(h.ctx, from, to, false, ifHash("text"))
+		if !errors.Is(err, ErrSourceGone) || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rename: %+v, %v", result, err)
+		}
+	}
+	_ = h.server.DeleteFile("a.md")
+	h.sync()
+	refused("a.md", "b.md")
+	refused("never.md", "b.md")
+	if _, err := h.engine.Rename(h.ctx, "a.md", "c.md", true, ifHash("text")); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrSourceGone) {
+		t.Fatalf("resume with other contents: %v", err)
+	}
+	if result, err := h.engine.Rename(h.ctx, "a.md", "b.md", true, ifHash("text")); err != nil || !result.Resumed {
+		t.Fatalf("resume: %+v, %v", result, err)
+	}
+	if sent() != 0 {
+		t.Fatal("something was sent")
+	}
+
+	// A completed one can be repeated, until there was another source.
+	h.rename("b.md", "d.md")
+	if again := h.rename("b.md", "d.md"); !again.Resumed {
+		t.Fatalf("%+v", again)
+	}
+	h.setRemote("b.md", "text")
+	h.sync()
+	_ = h.server.DeleteFile("b.md")
+	h.sync()
+	refused("b.md", "d.md")
+	h.requireEqual()
+}
+
+func TestInterruptedRenameAfterARestart(t *testing.T) {
+	for _, tc := range []struct {
+		fault testserver.Fault
+		left  int
+	}{{testserver.Fault{Drop: true}, 2}, {testserver.Fault{LoseReply: true}, 1}} {
+		h := newHarness(t, map[string]string{"a.md": "text"}, nil)
+		h.server.SetHook(on("push", "a.md", tc.fault))
+		if _, err := h.engine.Rename(h.ctx, "a.md", "b.md", false, ifHash("text")); err == nil {
+			t.Fatal("the rename was not interrupted")
+		}
+		h.server.SetHook(nil)
+		if got := h.server.Contents(); len(got) != tc.left {
+			t.Fatalf("the server has %v", got)
+		}
+		h.restart()
+		if result, err := h.engine.Rename(h.ctx, "a.md", "b.md", false, ifHash("text")); err != nil || !result.Resumed {
+			t.Fatalf("again: %+v, %v", result, err)
+		}
+		h.sync()
+		h.requireEqual()
+		if got := h.server.Contents(); len(got) != 1 || got["b.md"] != "text" {
+			t.Fatalf("the server has %v", got)
+		}
+	}
+}
+
 // Another device can change both files between the two changes of a rename.
 func TestRemoteEditDuringARename(t *testing.T) {
 	for _, tc := range []struct {

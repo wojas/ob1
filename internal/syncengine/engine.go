@@ -66,8 +66,7 @@ type Engine struct {
 	lastScan     time.Time
 	scanErr      string
 
-	keys    Keys
-	renames interruptedRenames // only used by the holder of writing
+	keys Keys
 
 	overwrites     []Overwrite // the last ones
 	overwriteCount int
