@@ -51,11 +51,31 @@ second signal ends it at once. doc/running-as-a-service.md in the repository has
 examples for launchd and systemd.
 
 The API keeps a complete local mirror synchronized with the remote vault while
-running. Existing-file PUT and all DELETE requests require If-Match. The HTTP
+running. Existing-file PUT, DELETE and rename requests require If-Match. The HTTP
 ETag header is quoted as required by the RFC; JSON etag fields and X-Ob1-ETag
 use the bare hash, and If-Match accepts either form. A PUT with If-Match on a
 note that was deleted or renamed returns 412 instead of recreating it. A PUT with
 "If-None-Match: *" only creates a file and returns 412 if it exists.
+
+Requests, with paths as in the vault; GET /api explains them for agents:
+  GET    /api/notes/<path>    read a file, or list a folder
+  GET    /api/list?regexp=    list all files and folders, filtered by path
+  GET    /api/ripgrep?q=      search in the text of notes
+  PUT    /api/notes/<path>    create or replace a file
+  POST   /api/append/<path>   add text at the end of a file, or create it; no ETag
+                              needed. Text files only. ?newline=none adds no line
+                              break before the text, ?must_exist=true creates nothing.
+                              A repeated Idempotency-Key does not add the text again,
+                              until the API restarts.
+  POST   /api/rename          {"from": "a.md", "to": "b.md"}: rename or move one
+                              file. An existing target is refused, unless it has the
+                              same contents: then only the source is deleted, which
+                              completes an interrupted rename. Links in other notes
+                              are not changed. It is not known whether the version
+                              history follows to the new path.
+  DELETE /api/notes/<path>    delete a file
+  GET    /api/status          state of the synchronization
+Folders cannot be created, renamed or deleted by themselves.
 
 The API answers as soon as it has checked the files of an earlier run, without
 waiting for the network. Before the first sync has delivered the list of files,
@@ -74,8 +94,8 @@ the last sync. GET /api/status has the same state and all details:
   auth_rejected  the sync server refuses the account token: run "ob1 login" and
                  restart the API; it retries after 1 minute, doubling to 1 hour
 
-Without a connection, reads and searches continue from the mirror, while PUT and
-DELETE return 503 with a Retry-After header. A file larger than the limit of the
+Without a connection, reads and searches continue from the mirror, while changes
+return 503 with a Retry-After header. A file larger than the limit of the
 sync server is refused with 413. If the connection breaks during an upload, the
 result is 502 or 504 and the file may or may not be stored: GET it after the
 reconnect before writing again.
@@ -103,11 +123,21 @@ Path constraints: paths are vault-relative slash paths. Absolute paths, "." and
 ".." segments, backslashes, empty interior segments, and NUL bytes are rejected.
 Paths with a ".ob1" segment, in any letter case, are always rejected, also when
 the remote vault contains them. Other dot paths such as .obsidian/plugins/ can
-be read and written.
+be read and written. Changing a file needs its exact path: if only a path exists that
+differs in letter case or in the Unicode form of accents, the result is 409.
 
-Ripgrep is exposed only as /api/ripgrep?q=... against the synchronized Markdown
-mirror. Only safe query parameters are accepted; arbitrary command-line flags
-are not. It needs rg in the PATH of the API.
+Search runs ripgrep, which has to be in the PATH of the API; if it is not, searches
+return 503 and GET /api/status says so. These query parameters are accepted, and
+never command-line flags:
+  q                the pattern, a Rust regular expression (required)
+  path             search in this folder or file only
+  glob             only matching files, or with a leading "!" all others; repeatable
+  files_only=true  return paths instead of lines
+  all=true         all text files instead of only .md
+  hidden=true      also files and folders that start with a dot, like .obsidian
+  ignore_case, fixed, word, multiline (=true), context=0..5, max_count=1..1000
+Ignore files in the vault have no effect. A search returns at most 1000 matches or
+10000 files, and stops after 30 seconds; the reply then has "truncated": true.
 `),
 		Example: strings.TrimSpace(`
   ob1 api --listen 127.0.0.1:27123
@@ -115,6 +145,9 @@ are not. It needs rg in the PATH of the API.
   ob1 api --listen 127.0.0.1:27123 --mirror /data/notes-mirror --mirror-moved
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api/status
+  curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -G http://127.0.0.1:27123/api/ripgrep --data-urlencode 'q=status: *done' -d path=projects -d context=1
+  curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" --data-binary '- new entry' http://127.0.0.1:27123/api/append/log.md
+  curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -H "If-Match: $ETAG" -d '{"from": "a.md", "to": "archive/a.md"}' http://127.0.0.1:27123/api/rename
 `),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if rt.IsDryRun() {

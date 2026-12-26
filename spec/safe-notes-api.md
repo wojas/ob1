@@ -352,9 +352,10 @@ unavailable.
 
 ### `GET /api`
 
-Returns `text/markdown` agent instructions. The instructions must explain auth,
-ETags, conflict handling, allowed methods, path constraints, and ripgrep
-constraints with examples.
+Returns `text/markdown` agent instructions, the same text as
+`doc/safe-notes-api-agent-guide.md`. An agent that reads only this must be able to use the
+API correctly, so it explains auth, freshness, ETags, append, rename, search with
+examples, recovery per status code, path constraints, and what is not possible.
 
 ### `GET /api/notes`
 
@@ -565,7 +566,7 @@ Other parameters, a repeated one except `glob`, and wrong values return `400`.
     {"path": "b.md", "line": 7, "end_line": 9, "column": 1, "text": "three\nlines\nof text"}
   ],
   "truncated": false,
-  "warnings": ["1 files were not searched, because ...: A.md"]
+  "warnings": ["not searched, because ...: A.md"]
 }
 ```
 

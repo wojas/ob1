@@ -115,7 +115,7 @@ it waits 1 minute, doubling to 1 hour. Once a day it compares the mirror with th
 full remote listing.
 
 - The API starts without waiting for the network. Reads, listings and searches keep
-  working from the mirror without a connection. `PUT` and `DELETE` return `503` with
+  working from the mirror without a connection. Changes return `503` with
   `Retry-After` until it is back. Before the very first sync, reads return `503` too.
 - `GET /api/status` and the headers `X-Ob1-Sync-State` and `X-Ob1-Last-Sync` on every
   reply tell how current the mirror is: `live`, `syncing`, `offline`, `stale` (no sync
@@ -141,10 +141,18 @@ full remote listing.
 - When two file names differ only in letter case or Unicode form and the local
   filesystem cannot keep both, one keeps its name in the mirror. The other is
   kept in `.ob1/api-cache/collisions/`: `GET`, `PUT` and `DELETE` work as usual,
-  but search does not find it.
-- Writing needs the exact path of a note. `PUT` and `DELETE` return `409` if only a
+  but search does not find it and says so.
+- Writing needs the exact path of a note. Changes return `409` if only a
   note exists whose name differs in letter case or Unicode form. Reads accept any
   Unicode form and return the exact path in `X-Ob1-Path`.
+- A rename sends what the official client sends: the file under its new path with a
+  reference to the old one, then the deletion of the old path. If it is interrupted, the
+  same request completes it. Whether Obsidian Sync keeps the version history under the
+  new path is not known, and links in other notes are not changed.
+- An append with an `Idempotency-Key` can be repeated after an unknown outcome without
+  adding the text twice. The keys are lost when the API restarts.
+- Search needs [ripgrep](https://github.com/BurntSushi/ripgrep) in the `PATH` of the API.
+  Command-line flags are never passed on.
 
 Useful endpoints:
 
@@ -155,8 +163,10 @@ Useful endpoints:
 | `GET /api/notes/<path>` | Return a file body with `ETag` and `X-Ob1-ETag`, or list a folder. |
 | `GET /api/list?regexp=<re>` | List the whole vault, optionally filtered by Go regexp. |
 | `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`; `If-None-Match: *` creates only. |
+| `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. |
+| `POST /api/rename` | Rename or move a file: `{"from": "a.md", "to": "b.md"}`. Requires `If-Match` with the ETag of the source. |
 | `DELETE /api/notes/<path>` | Delete a file. Requires `If-Match`. |
-| `GET /api/ripgrep?q=<text>` | Search the synchronized Markdown mirror with constrained ripgrep options. |
+| `GET /api/ripgrep?q=<regexp>` | Search with ripgrep. Options: `path`, `glob`, `files_only`, `all`, `hidden`, `ignore_case`, `fixed`, `word`, `multiline`, `context`, `max_count`. |
 
 The HTTP `ETag` header is quoted as required by the HTTP spec. For easier agent
 use, JSON `etag` fields and `X-Ob1-ETag` contain the bare hash, and `If-Match`
@@ -165,7 +175,7 @@ accepts either the quoted ETag or the bare hash.
 Paths are vault-relative slash paths. Absolute paths, `.` or `..` segments,
 backslashes, empty interior segments, and NUL bytes are rejected, and so is any
 path with a `.ob1` segment in any letter case. Other dot paths such as
-`.obsidian/plugins/` can be read and written. The API does not expose rename/move, folder creation, or folder deletion.
+`.obsidian/plugins/` can be read and written. The API does not expose creating, renaming or deleting folders.
 
 ## Experimental Commands
 

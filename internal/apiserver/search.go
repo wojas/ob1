@@ -259,10 +259,10 @@ func (m *Manager) warnUnsearched(query *search, result *SearchResult) {
 		}
 		slices.Sort(paths)
 		names := strings.Join(paths[:min(len(paths), 5)], ", ")
-		if len(paths) > 5 {
-			names += ", ..."
+		if more := len(paths) - 5; more > 0 {
+			names += fmt.Sprintf(" and %d more", more)
 		}
-		result.Warnings = append(result.Warnings, fmt.Sprintf("%d files were %s: %s", len(paths), group.why, names))
+		result.Warnings = append(result.Warnings, group.why+": "+names)
 	}
 }
 
