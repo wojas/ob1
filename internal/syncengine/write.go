@@ -42,7 +42,7 @@ func (own *ownWrite) matches(v version) bool {
 // only replaced under its exact path, see OtherNameError. If ctx ends before the
 // upload starts, Put returns its error and has written nothing.
 func (e *Engine) Put(ctx context.Context, path string, body []byte, check Check) (PutResult, error) {
-	if err := e.beginWrite(ctx); err != nil {
+	if err := e.beginWrite(ctx, path); err != nil {
 		return PutResult{}, err
 	}
 	defer e.endWrite()
@@ -68,7 +68,7 @@ func (e *Engine) keep(path string, body []byte) bool {
 
 // Delete deletes a file. It fails with os.ErrNotExist if there is none.
 func (e *Engine) Delete(ctx context.Context, path string, check Check) error {
-	if err := e.beginWrite(ctx); err != nil {
+	if err := e.beginWrite(ctx, path); err != nil {
 		return err
 	}
 	defer e.endWrite()
@@ -84,8 +84,14 @@ func (e *Engine) Delete(ctx context.Context, path string, check Check) error {
 	return nil
 }
 
-// beginWrite waits for the write before this one.
-func (e *Engine) beginWrite(ctx context.Context) error {
+// beginWrite checks that the paths may be changed, and waits for the write before this
+// one. Every write starts here.
+func (e *Engine) beginWrite(ctx context.Context, path string, more ...string) error {
+	if e.cfg.AllowWrite != nil {
+		if err := e.cfg.AllowWrite(append([]string{path}, more...)...); err != nil {
+			return err
+		}
+	}
 	timer := time.NewTimer(e.cfg.WriteWait)
 	defer timer.Stop()
 	select {

@@ -198,6 +198,9 @@ func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opt
 
 // Rename moves a file, see syncengine.Engine.Rename. ifMatch is for the source.
 func (m *Manager) Rename(ctx context.Context, from string, to string, resume bool, ifMatch string) (syncengine.RenameResult, error) {
+	if err := m.writes.Check(from, to); err != nil {
+		return syncengine.RenameResult{}, err // rather than ask for an ETag first
+	}
 	if strings.TrimSpace(ifMatch) == "" {
 		return syncengine.RenameResult{}, errHTTP(http.StatusPreconditionRequired, "If-Match is required for a rename", "GET the source first, then retry with its ETag in If-Match.")
 	}

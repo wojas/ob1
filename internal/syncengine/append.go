@@ -120,7 +120,7 @@ func (r *appendRecords) add(key string, record *appendRecord) {
 // their version, at most appendAttempts times. The errors are those of Put, and
 // ErrNotText, NotMirroredError, ContendedError and those above.
 func (e *Engine) Append(ctx context.Context, path string, text []byte, opts AppendOptions, check Check) (AppendResult, error) {
-	if err := e.beginWrite(ctx); err != nil {
+	if err := e.beginWrite(ctx, path); err != nil {
 		return AppendResult{}, err
 	}
 	defer e.endWrite()

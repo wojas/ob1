@@ -32,6 +32,8 @@ func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 	var allowNonLoopback bool
 	var opts apiserver.Options
 	var logMaxMiB int64
+	var readOnly bool
+	var writePaths []string
 
 	cmd := &cobra.Command{
 		Use:   "api --listen HOST:PORT",
@@ -123,6 +125,14 @@ folder was restored or copied, or is empty and is to be filled again, start once
 --mirror-moved. Do not keep that flag: it would also confirm the empty folder of a
 disk that is not mounted.
 
+With --read-only, every request that would change something is refused with 403. With
+--write-path FOLDER, which can be repeated, changes are only possible inside of these
+folders of the vault; others get 403, and for a rename both paths must be inside. FOLDER
+is a path in the vault such as projects/agent, with exact letter case; it does not have
+to exist yet. A .ob1 folder is not possible, and neither are both flags together. GET
+/api/status shows the limit as "writes": "all", "none" or the list of folders. This only
+limits the API: whoever can run ob1 or read .ob1 here can still change everything.
+
 Operator diagnostics are written as JSON lines under .ob1/api-cache/logs/.
 These logs include paths, counts, sync decisions, and errors, but not bearer
 tokens or file bodies. They are limited by --log-max-mib per file, --log-max-files
@@ -153,6 +163,8 @@ Ignore files in the vault have no effect. A search returns at most 1000 matches 
 		Example: strings.TrimSpace(`
   ob1 api --listen 127.0.0.1:27123
   ob1 api --listen 127.0.0.1:27123 --mirror ~/notes-mirror
+  ob1 api --listen 127.0.0.1:27123 --read-only
+  ob1 api --listen 127.0.0.1:27123 --write-path inbox --write-path projects/agent
   ob1 api --listen 127.0.0.1:27123 --mirror /data/notes-mirror --mirror-moved
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api/status
@@ -180,6 +192,11 @@ Ignore files in the vault have no effect. A search returns at most 1000 matches 
 				return errors.New("--log-max-mib (at most 1048576), --log-max-files and --log-max-age must be positive")
 			}
 			opts.Log.MaxBytes = logMaxMiB << 20
+			writes, err := apiserver.NewWriteLimit(readOnly, writePaths)
+			if err != nil {
+				return err
+			}
+			opts.Writes = writes
 
 			logger := rt.NewLogger(*debug)
 			userState, err := rt.Store.Load()
@@ -231,6 +248,8 @@ Ignore files in the vault have no effect. A search returns at most 1000 matches 
 	cmd.Flags().DurationVar(&opts.StaleAfter, "stale-after", 2*time.Minute, "report the state \"stale\" when the last sync is longer ago than this")
 	cmd.Flags().StringVar(&opts.MirrorDir, "mirror", "", "keep the mirror in this folder, where agents may read it, instead of in .ob1; must be empty or not exist the first time")
 	cmd.Flags().BoolVar(&opts.MirrorMoved, "mirror-moved", false, "confirm for one start that the mirror is another folder than before: moved, restored, or empty to download everything again")
+	cmd.Flags().BoolVar(&readOnly, "read-only", false, "refuse every change of the vault")
+	cmd.Flags().StringArrayVar(&writePaths, "write-path", nil, "allow changes only inside this folder of the vault; can be repeated")
 	cmd.Flags().DurationVar(&opts.ScanInterval, "scan-interval", 5*time.Minute, "check this often whether something else changed files in the mirror")
 	cmd.Flags().Int64Var(&logMaxMiB, "log-max-mib", 10, "start a new action log file at this size in MiB")
 	cmd.Flags().IntVar(&opts.Log.MaxFiles, "log-max-files", 10, "keep at most this many action log files")

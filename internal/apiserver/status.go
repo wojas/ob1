@@ -14,9 +14,11 @@ type StatusReport struct {
 	Version       string           `json:"version"`
 	StartedAt     time.Time        `json:"started_at"`
 	UptimeSeconds int64            `json:"uptime_seconds"`
-	Sync          SyncReport       `json:"sync"`
-	Mirror        MirrorReport     `json:"mirror"`
-	Search        SearchReport     `json:"search"`
+	// Writes is "all", "none", or the list of folders in which files may be changed.
+	Writes any          `json:"writes"`
+	Sync   SyncReport   `json:"sync"`
+	Mirror MirrorReport `json:"mirror"`
+	Search SearchReport `json:"search"`
 	// Journal is for what keeps a history of the mirror, see SetJournalStatus.
 	Journal any `json:"journal,omitempty"`
 }
@@ -107,6 +109,7 @@ func (m *Manager) Report() StatusReport {
 		Version:       clientmeta.Version(),
 		StartedAt:     m.started.UTC(),
 		UptimeSeconds: int64(time.Since(m.started).Seconds()),
+		Writes:        m.writes,
 		Sync: SyncReport{
 			Connected:         status.Connected,
 			CaughtUp:          status.CaughtUp,

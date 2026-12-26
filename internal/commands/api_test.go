@@ -1,6 +1,28 @@
 package commands
 
-import "testing"
+import (
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+)
+
+func TestWriteLimitIsCheckedAtStartup(t *testing.T) {
+	for _, args := range [][]string{
+		{"--read-only", "--write-path", "a"}, {"--write-path", ""}, {"--write-path", "/a"}, {"--write-path", "."},
+		{"--write-path", "ok", "--write-path", ".OB1/x"}, {"--write-path", ".ob1"}, {"--write-path", "a/.ob1/b/"}, {"--write-path", "a/../b"},
+	} {
+		debug := false
+		cmd := NewAPICommand(Runtime{NewLogger: func(bool) *slog.Logger { return slog.New(slog.DiscardHandler) }}, &debug)
+		cmd.SetArgs(append([]string{"--listen", "127.0.0.1:0"}, args...))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		// Without the check, it would crash on the missing Store.
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--write-path") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+}
 
 func TestValidateListenAddressRequiresExplicitLoopback(t *testing.T) {
 	tests := []struct {

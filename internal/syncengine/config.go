@@ -24,6 +24,10 @@ type Config struct {
 	// nothing but its next batch, and Close waits for it for CloseGrace.
 	Observer func([]Change)
 
+	// AllowWrite is asked before every change, with all paths that it is about, and
+	// can refuse it with an error. Nil allows everything.
+	AllowWrite func(paths ...string) error
+
 	// MirrorDir is a folder for the mirror outside of Dir, where others may read
 	// it. It must be empty or not exist the first time. MirrorMoved confirms that
 	// the mirror is another folder than before: either it was moved or restored, or

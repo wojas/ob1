@@ -24,6 +24,7 @@ type Manager struct {
 	logsDir string
 	logger  *slog.Logger
 	config  syncengine.Config // for changes before Start
+	writes  WriteLimit
 	engine  *syncengine.Engine
 	lock    *filelock.Lock
 	started time.Time
@@ -46,6 +47,8 @@ type Options struct {
 	// MirrorDir the mirror is private to the API.
 	MirrorDir   string
 	MirrorMoved bool
+	// Writes says which files may be changed.
+	Writes WriteLimit
 	// ScanInterval is how often the mirror is checked for foreign changes.
 	ScanInterval time.Duration
 }
@@ -59,6 +62,7 @@ func NewManager(root string, logger *slog.Logger, userToken string, vaultState v
 	m := &Manager{
 		logsDir: filepath.Join(cacheDir, logsDirName),
 		logger:  logger,
+		writes:  opts.Writes,
 
 		logLimits:     opts.Log,
 		searchTimeout: searchTimeout,
@@ -70,6 +74,7 @@ func NewManager(root string, logger *slog.Logger, userToken string, vaultState v
 		Logger:     logger,
 		Action:     m.logAction,
 		StaleAfter: opts.StaleAfter,
+		AllowWrite: opts.Writes.Check,
 
 		MirrorDir:    opts.MirrorDir,
 		MirrorMoved:  opts.MirrorMoved,
@@ -155,6 +160,11 @@ func (m *Manager) Close() error {
 // Status describes the synchronization. Call it after Start.
 func (m *Manager) Status() syncengine.Status {
 	return m.engine.Status()
+}
+
+// WriteLimit says which files the API may change.
+func (m *Manager) WriteLimit() WriteLimit {
+	return m.writes
 }
 
 // State returns the state of the mirror and the time of the last sync.

@@ -18,6 +18,8 @@ access to the configured vault.
 | `--mirror DIR` | `.ob1/api-cache/files/` | Folder of the mirror, see "Mirror folder" |
 | `--mirror-moved` | off | Confirms for this start that the mirror is another folder than before |
 | `--scan-interval D` | `5m` | How often foreign changes of the mirror are looked for |
+| `--read-only` | off | Refuse every change, see "Write limit" |
+| `--write-path FOLDER` | all | Allow changes only inside this folder; can be repeated |
 | `--stale-after D` | `2m` | Age of the last sync that makes the state `stale` |
 | `--log-max-mib N` | `10` | Size of an action log file |
 | `--log-max-files N` | `10` | Number of action log files |
@@ -291,6 +293,21 @@ deletes, or folder renames.
 
 ## Endpoints
 
+### Write limit
+
+With `--read-only`, every request that would change something returns `403 Forbidden`,
+before anything else in it is looked at. With `--write-path`, the same goes for every path
+that is not inside one of the folders; for a rename, for either of the two paths.
+
+- A path matches if it starts with the folder and a slash, in any Unicode form. Letter case
+  counts. A file with the path of the folder itself is not inside.
+- A folder with a `.ob1` segment, an absolute path, an empty one, and one with `.` or `..`
+  is refused at startup, and so are both flags together. The folder does not have to exist.
+  It is created with the first file, and so are the folders around it.
+- The check is made for each request, and again by the sync engine for every write, so that
+  an endpoint cannot forget it.
+- The hint says that the API is read-only, or names the folders.
+
 ### Sync state
 
 Every authenticated reply has the header `X-Ob1-Sync-State`, and `X-Ob1-Last-Sync` with
@@ -321,6 +338,7 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
   "version": "v0.5.0 (commit 0123456789ab)",
   "started_at": "2026-12-26T10:00:00Z",
   "uptime_seconds": 86400,
+  "writes": "all",
   "sync": {
     "connected": true,
     "caught_up": true,
@@ -368,6 +386,7 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
 }
 ```
 
+- `writes` is `"all"`, `"none"` with `--read-only`, or the list of the `--write-path` folders.
 - `initial_sync` is true until everything was downloaded once. Until then `files` minus
   `pending.count` is the progress.
 - `last_error` and `next_attempt` are there while there is no connection.

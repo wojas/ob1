@@ -360,6 +360,7 @@ func (h *apiHarness) start() error {
 func (h *apiHarness) startOffline() error {
 	h.t.Helper()
 	manager := newTestManager(h.root, h.logger, h.userToken, h.vaultState)
+	manager.writes, manager.config.AllowWrite = h.limit, h.limit.Check
 	if h.configure != nil {
 		h.configure(&manager.config)
 	}

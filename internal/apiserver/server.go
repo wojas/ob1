@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -129,33 +130,68 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Ob1-Last-Sync", lastSync.UTC().Format(time.RFC3339))
 	}
 
-	switch {
-	case r.URL.Path == "/api":
-		if r.Method != http.MethodGet {
+	for _, route := range routes {
+		if !route.matches(r.URL.Path) {
+			continue
+		}
+		if !slices.Contains(route.methods, r.Method) {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
 			return
 		}
-		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-		_, _ = io.WriteString(w, agentInstructions)
-	case r.URL.Path == "/api/notes" || strings.HasPrefix(r.URL.Path, "/api/notes/"):
-		s.handleNotes(w, r)
-	case r.URL.Path == "/api/status":
-		if r.Method != http.MethodGet {
-			writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
+		if err := s.checkWrite(route, r); err != nil {
+			writeHTTPError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, s.manager.Report())
-	case r.URL.Path == "/api/list":
-		s.handleList(w, r)
-	case r.URL.Path == "/api/ripgrep":
-		s.handleRipgrep(w, r)
-	case strings.HasPrefix(r.URL.Path, "/api/append/"):
-		s.handleAppend(w, r)
-	case r.URL.Path == "/api/rename":
-		s.handleRename(w, r)
-	default:
-		writeError(w, http.StatusNotFound, "not found", "")
+		route.handle(s, w, r)
+		return
 	}
+	writeError(w, http.StatusNotFound, "not found", "")
+}
+
+// route is an endpoint. Every method but GET changes the vault.
+type route struct {
+	path    string
+	below   bool // also for path followed by a slash and a vault path
+	methods []string
+	handle  func(*Server, http.ResponseWriter, *http.Request)
+}
+
+var routes = []route{
+	{"/api", false, []string{http.MethodGet}, (*Server).handleInstructions},
+	{"/api/notes", true, []string{http.MethodGet, http.MethodPut, http.MethodDelete}, (*Server).handleNotes},
+	{"/api/status", false, []string{http.MethodGet}, (*Server).handleStatus},
+	{"/api/list", false, []string{http.MethodGet}, (*Server).handleList},
+	{"/api/ripgrep", false, []string{http.MethodGet}, (*Server).handleRipgrep},
+	{"/api/append", true, []string{http.MethodPost}, (*Server).handleAppend},
+	{"/api/rename", false, []string{http.MethodPost}, (*Server).handleRename},
+}
+
+func (route route) matches(path string) bool {
+	return path == route.path || route.below && strings.HasPrefix(path, route.path+"/")
+}
+
+// checkWrite refuses changes that the operator does not allow, before anything else is
+// looked at. The engine asks for every change again, see syncengine.Config.AllowWrite,
+// which also covers paths that are not in the URL.
+func (s *Server) checkWrite(route route, r *http.Request) error {
+	if r.Method == http.MethodGet {
+		return nil
+	}
+	if route.below {
+		if vaultPath, err := apiPath(r, route.path, false); err == nil {
+			return s.manager.writes.Check(vaultPath)
+		}
+	}
+	return s.manager.writes.Check()
+}
+
+func (s *Server) handleInstructions(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	_, _ = io.WriteString(w, agentInstructions)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.manager.Report())
 }
 
 func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {

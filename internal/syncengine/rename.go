@@ -93,7 +93,7 @@ func (r *interruptedRenames) remove(from string, to string) {
 // the source is deleted. The engine remembers that until it is closed; resume says
 // that the caller knows it. Without a source, there is nothing left to do.
 func (e *Engine) Rename(ctx context.Context, from string, to string, resume bool, check Check) (RenameResult, error) {
-	if err := e.beginWrite(ctx); err != nil {
+	if err := e.beginWrite(ctx, from, to); err != nil {
 		return RenameResult{}, err
 	}
 	defer e.endWrite()

@@ -37,6 +37,7 @@ type apiHarness struct {
 	httpServer *httptest.Server
 	ctxCancel  context.CancelFunc
 	configure  func(*syncengine.Config) // for the next start
+	limit      WriteLimit               // the same
 }
 
 func TestNotesAPIRequiresAuthAndEnforcesETags(t *testing.T) {
