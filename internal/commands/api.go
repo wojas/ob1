@@ -73,6 +73,12 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               break before the text, ?must_exist=true creates nothing.
                               A repeated Idempotency-Key does not add the text again,
                               until the API restarts.
+  POST   /api/edit/<path>     {"old": "text", "new": "other text"}: replace old by new,
+                              if the current text has old exactly once; otherwise 409
+                              and nothing changes. No ETag needed, If-Match is
+                              optional. Text files only, exact match, no patterns.
+                              "new": "" deletes the text; ?empty=true allows an empty
+                              file as the result. An Idempotency-Key works as for append.
   POST   /api/rename          {"from": "a.md", "to": "b.md"}: rename or move one
                               file. An existing target is refused. To complete a
                               rename that was interrupted, add "resume": true: if the
@@ -185,6 +191,7 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api/status
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -G http://127.0.0.1:27123/api/ripgrep --data-urlencode 'q=status: *done' -d path=projects -d context=1
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" --data-binary '- new entry' http://127.0.0.1:27123/api/append/log.md
+  curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -d '{"old": "- [ ] call Ann", "new": "- [x] call Ann"}' http://127.0.0.1:27123/api/edit/todo.md
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -H "If-Match: $ETAG" -d '{"from": "a.md", "to": "archive/a.md"}' http://127.0.0.1:27123/api/rename
 `),
 		RunE: func(cmd *cobra.Command, _ []string) error {

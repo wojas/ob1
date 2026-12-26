@@ -69,7 +69,7 @@ func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	params := newParams(r, "newline", "must_exist")
-	opts := syncengine.AppendOptions{MustExist: params.bool("must_exist"), Key: r.Header.Get("Idempotency-Key")}
+	opts := syncengine.AppendOptions{MustExist: params.bool("must_exist")}
 	switch params.one("newline") {
 	case "", "auto":
 	case "none":
@@ -81,8 +81,8 @@ func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, params.err)
 		return
 	}
-	if len(opts.Key) > maxKeySize || strings.ContainsFunc(opts.Key, func(c rune) bool { return c < 0x20 || c > 0x7e }) {
-		writeError(w, http.StatusBadRequest, "invalid Idempotency-Key", "Send at most 200 printable ASCII characters, for example a UUID.")
+	if opts.Key, err = idempotencyKey(r); err != nil {
+		writeHTTPError(w, err)
 		return
 	}
 	text, err := readBody(w, r)
@@ -108,6 +108,15 @@ func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		payload["repeated"] = true
 	}
 	writeStored(w, result.PutResult, payload)
+}
+
+// idempotencyKey returns the key that makes a repeated request safe, if there is one.
+func idempotencyKey(r *http.Request) (string, error) {
+	key := r.Header.Get("Idempotency-Key")
+	if len(key) > maxKeySize || strings.ContainsFunc(key, func(c rune) bool { return c < 0x20 || c > 0x7e }) {
+		return "", errHTTP(http.StatusBadRequest, "invalid Idempotency-Key", "Send at most 200 printable ASCII characters, for example a UUID.")
+	}
+	return key, nil
 }
 
 func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {

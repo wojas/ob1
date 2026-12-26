@@ -594,6 +594,50 @@ request can be sent again after `502`, `504` or a lost reply, and the text appea
 - The last 256 keys are kept in memory only. After a restart, a repeated request appends
   the text again.
 
+### `POST /api/edit/{path}`
+
+Replaces a piece of text in a file.
+
+```json
+{"old": "- [ ] call Ann", "new": "- [x] call Ann"}
+```
+
+- `old` must be exactly once in the version that the server has at that moment. The bytes are
+  compared: no regular expression, no whitespace normalization, and letter case, Unicode form
+  and line endings count. In a note with `\r\n` line endings, `old` and `new` need `\r\n` too.
+- `409 Conflict` with `occurrences` in the JSON if `old` is there 0 times, or more than once.
+  Places that overlap count separately, and counting ends at 100. Nothing is changed then.
+- Both fields are required. `new` may be empty, which deletes the text. `400`: `old` is empty
+  or equal to `new`, a field is missing or unknown, the JSON is not valid UTF-8, or has half
+  of a surrogate pair as a `\u` escape. A request that would leave an empty file returns
+  `400` too, unless `?empty=true` is given.
+- Only UTF-8 text files, else `409`. The file must exist, else `404`. The request body may have
+  64 MiB, as for an append.
+- `If-Match` is optional. If it is there, it works as for `PUT`.
+- If another device changes the file at the same time, the edit starts again from the new
+  version, at most 5 times. After that it returns `503` with `Retry-After`. So an edit of
+  another place is kept, and one of the same place gives `409`.
+- The API reads the current version from the mirror. If that is behind, the edit waits up to
+  30 seconds for the download, then returns `503`. Edits are made one after the other, and
+  one that has to wait longer than 30 seconds for its turn returns `503`.
+- The reply has the `ETag` of the new version and
+
+  ```json
+  {"ok": true, "path": "todo.md", "etag": "abc123...", "size": 123}
+  ```
+
+`Idempotency-Key` works as for an append, with the same rules for `"repeated": true` and
+`409`, and also only for the last 256 keys since the start. After an unknown outcome:
+
+- The file has the result of the edit: it was stored.
+- The file has the contents and the modification time of before: it was not, and the edit is
+  made now.
+- Something else changed the file: if `new` is in it and was not before, the edit counts as
+  stored. Otherwise the reply is `409`.
+
+The keys of appends and edits are kept apart, so a key that was used for an append is not
+recognized for an edit.
+
 ### `POST /api/rename`
 
 Renames or moves a file.
@@ -762,7 +806,8 @@ A write goes over the connection that also delivers the changes of other devices
 5. It reports success only after the acknowledgement of every piece.
 
 An append adds the text to the newest version, uses the same steps with that version in
-place of `If-Match`, and starts again if it is not the newest any more.
+place of `If-Match`, and starts again if it is not the newest any more. An edit does the same
+with the text replaced.
 
 If the client goes away while the write waits for its turn, for the connection or for the
 pong, nothing is sent, except for parent folders that were created already. From the

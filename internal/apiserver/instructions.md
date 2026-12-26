@@ -25,6 +25,7 @@ base=http://127.0.0.1:27123   # from the operator
 | `GET /api/ripgrep?q=<re>` | Search in the text, see below. |
 | `PUT /api/notes/<path>` | Create or replace a file with the request body. |
 | `POST /api/append/<path>` | Add text at the end of a file. |
+| `POST /api/edit/<path>` | Replace a piece of text in a file: `{"old": "...", "new": "..."}`. |
 | `POST /api/rename` | Rename or move a file. |
 | `DELETE /api/notes/<path>` | Delete a file. |
 | `GET /api/status` | Details of the synchronization. |

@@ -35,6 +35,8 @@ type Manager struct {
 
 	journalStatus func() any
 	searchTimeout time.Duration
+	edits         *editor
+	editWait      time.Duration
 
 	logLimits LogLimits
 	logMu     sync.Mutex
@@ -70,6 +72,8 @@ func NewManager(root string, logger *slog.Logger, userToken string, vaultState v
 
 		logLimits:     opts.Log,
 		searchTimeout: searchTimeout,
+		edits:         newEditor(),
+		editWait:      editWait,
 	}
 	m.config = syncengine.Config{
 		Dir:        cacheDir,
