@@ -37,6 +37,9 @@ the full destination path, for example "archive/note.md".
 
 Folder moves are not supported. Absolute paths, paths that leave the current
 directory, and paths with a ".ob1" segment in any letter case are rejected.
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Make changes through the API then; GET /api explains how.
 		`),
 		Example: strings.TrimSpace(`
   ob1 experimental mv note.md archive/note.md
@@ -45,6 +48,9 @@ directory, and paths with a ".ob1" segment in any letter case are rejected.
 `),
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := refuseWhileAPIRuns("experimental mv", wouldChange); err != nil {
+				return err
+			}
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)
 

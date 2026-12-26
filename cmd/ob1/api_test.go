@@ -239,3 +239,51 @@ func TestAPIWithAVisibleMirror(t *testing.T) {
 		t.Fatal(result.stderr)
 	}
 }
+
+func TestCommandsThatWouldWorkBehindTheAPI(t *testing.T) {
+	server, cli := newAPITest(t, map[string]string{"a.md": "a", "b.md": "b"})
+	cli.run("get", "a.md").requireSuccess(t)
+	cli.write("a.md", "changed")
+	api := cli.startAPI()
+	api.waitForState("live")
+	before, _ := server.Connections()
+	for _, args := range [][]string{
+		{"put", "a.md"}, {"rm", "a.md"}, {"experimental", "mv", "b.md", "c.md"}, {"get", "b.md"}, {"pull"},
+	} {
+		for _, args := range [][]string{args, append([]string{"--dry-run"}, args...)} {
+			result := cli.run(args...)
+			result.requireFailure(t)
+			if !strings.Contains(result.stderr, "ob1 api") || !strings.Contains(result.stderr, "GET /api") {
+				t.Fatalf("%q: %s", args, result.stderr)
+			}
+		}
+		help := cli.run(append(args[:len(args):len(args)], "--help")...)
+		if !strings.Contains(help.stdout, `while "ob1 api" runs in this directory`) {
+			t.Fatalf("help of %q:\n%s", args, help.stdout)
+		}
+	}
+	if after, _ := server.Connections(); after != before {
+		t.Fatal("a refused command connected to the server")
+	}
+	if cli.exists("b.md") || cli.read("a.md") != "changed" {
+		t.Fatal("a refused command changed the local files")
+	}
+	for path, want := range map[string]string{"a.md": "a", "b.md": "b"} {
+		if body, _ := server.FileBody(path); string(body) != want {
+			t.Fatalf("%s is %q on the server", path, body)
+		}
+	}
+	for _, args := range [][]string{{"list"}, {"status"}, {"cat", "b.md"}} {
+		cli.run(args...).requireSuccess(t)
+	}
+	if status, _, err := api.do(http.MethodPut, "/api/notes/new.md", "new"); err != nil || status != http.StatusOK {
+		t.Fatalf("PUT through the API: %d %v", status, err)
+	}
+
+	api.signal(syscall.SIGTERM)
+	api.wait()
+	cli.run("put", "a.md").requireSuccess(t)
+	if body, _ := server.FileBody("a.md"); string(body) != "changed" {
+		t.Fatalf("a.md is %q on the server", body)
+	}
+}

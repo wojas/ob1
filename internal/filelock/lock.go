@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 )
 
 // ErrLocked means that another process, or another part of this one, has the lock.
@@ -22,6 +23,11 @@ type Lock struct {
 // however that happens, except where lock_other.go applies. The file stays.
 func File(name string) (*Lock, error) {
 	lock, err := lockFile(name)
+	// Held in another process can have the lock for a moment.
+	for attempt := 0; attempt < 5 && errors.Is(err, ErrLocked); attempt++ {
+		time.Sleep(20 * time.Millisecond)
+		lock, err = lockFile(name)
+	}
 	if errors.Is(err, ErrLocked) {
 		if body, readErr := os.ReadFile(name); readErr == nil && len(body) != 0 {
 			return nil, fmt.Errorf("%w, id %.20s", err, strings.TrimSpace(string(body)))

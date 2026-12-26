@@ -30,9 +30,15 @@ supported.
 Paths must stay inside the current directory. Absolute paths, paths that leave
 it, and paths with a ".ob1" segment in any letter case are skipped with a
 warning. Other dot paths such as .obsidian/snippets/a.css are allowed.
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Make changes through the API then; GET /api explains how.
 `),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := refuseWhileAPIRuns("rm", wouldChange); err != nil {
+				return err
+			}
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)
 

@@ -30,6 +30,9 @@ warning. So are symbolic links and paths through one. Other dot paths such as
 
 Every uploaded piece must be acknowledged by the server. If it is not, the
 command fails; the file may or may not be stored, so check with "ob1 status".
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Make changes through the API then; GET /api explains how.
 `),
 		Example: strings.TrimSpace(`
   ob1 put note.md
@@ -37,6 +40,9 @@ command fails; the file may or may not be stored, so check with "ob1 status".
 `),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := refuseWhileAPIRuns("put", wouldChange); err != nil {
+				return err
+			}
 			if err := rt.requireWritable("put"); err != nil {
 				return err
 			}

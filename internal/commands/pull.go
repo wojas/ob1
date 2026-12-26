@@ -37,8 +37,14 @@ Remote paths that would leave the current directory, and remote paths with a
 ".ob1" segment in any letter case, are skipped with a warning. So are paths that
 are a symbolic link here, or go through one. Other dot paths such as .obsidian/
 are fetched.
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Read files through the API then; GET /api explains how.
 `),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := refuseWhileAPIRuns("pull", wouldWrite); err != nil {
+				return err
+			}
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)
 

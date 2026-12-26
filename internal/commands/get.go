@@ -29,9 +29,15 @@ Paths must stay inside the current directory. Absolute paths, paths that leave
 it, and paths with a ".ob1" segment in any letter case are skipped with a
 warning. So are paths that are a symbolic link here, or go through one. Other dot
 paths such as .obsidian/snippets/a.css are allowed.
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Read files through the API then; GET /api explains how.
 `),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := refuseWhileAPIRuns("get", wouldWrite); err != nil {
+				return err
+			}
 			logger := rt.NewLogger(*debug)
 
 			userState, err := rt.Store.Load()

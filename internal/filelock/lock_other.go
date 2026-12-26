@@ -21,5 +21,14 @@ func lockFile(name string) (*Lock, error) {
 	return &Lock{file: file, remove: true}, nil
 }
 
+// Held reports whether somebody has the lock on a file.
+func Held(name string) (bool, error) {
+	_, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Dir is not supported here.
 func Dir(string) (*Lock, error) { return nil, nil }

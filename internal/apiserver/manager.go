@@ -116,6 +116,12 @@ func (m *Manager) Lock() error {
 	return nil
 }
 
+// Running reports whether an API uses the directory that has its .ob1 in root. It does
+// not wait, changes nothing, and never gets in the way of that API.
+func Running(root string) (bool, error) {
+	return filelock.Held(filepath.Join(root, configDirName, cacheDirName, lockFileName))
+}
+
 // Start opens the mirror and synchronizes it in the background. It does not wait
 // for the network: when it returns, everything that is in the mirror from an
 // earlier run can be read. Close ends it; the end of ctx does not.

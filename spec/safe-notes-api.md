@@ -25,6 +25,12 @@ access to the configured vault.
 | `--log-max-files N` | `10` | Number of action log files |
 | `--log-max-age D` | `720h` | Age of the last line in an action log file |
 
+While the API runs, `ob1 put`, `rm`, `experimental mv`, `get` and `pull` fail in the same
+directory, also with `--dry-run`. The first three would change the vault without a version
+check, the others would write files that nobody keeps current. They look at the lock file
+and neither wait nor keep an API from starting. A command that began before the API started
+is not stopped.
+
 ### Start
 
 1. Take an exclusive lock on `.ob1/api-cache/lock`. A second API in the directory
