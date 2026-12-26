@@ -77,6 +77,9 @@ type Server struct {
 	other      string          // see SetDevice
 	garbled    map[string]bool // see SetGarbled
 	fullRename bool            // see SetRenameNeedsBody
+	refusal    int             // see SetRefusal
+	retryAfter string
+	traffic    Traffic
 	accepted   int
 	clients    map[*client]bool // open connections; true once subscribed to live events
 
@@ -522,6 +525,18 @@ func (s *Server) handleVaultAccess(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.traffic.Attempts++
+	refusal, retryAfter := s.refusal, s.retryAfter
+	s.mu.Unlock()
+	if refusal != 0 {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(refusal)
+		return
+	}
+
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(_ *http.Request) bool {
 			return true
@@ -570,7 +585,7 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 	}
 	c.device = withDefault(initReq.Device, defaultDevice)
 
-	fault, handle := s.runHook(c, Event{Conn: c.number, Op: "init"})
+	fault, handle := s.runHook(c, Event{Conn: c.number, Op: "init", Initial: initReq.Initial})
 	if fault.Reply != "" || fault.LoseReply {
 		return
 	}
@@ -578,7 +593,7 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 		if err := c.sendJSON(map[string]any{"res": "ok", "perFileMax": s.perFileMax, "userId": 1}); err != nil {
 			return
 		}
-		if fault, handle = s.runHook(c, Event{Conn: c.number, Op: "replay"}); handle {
+		if fault, handle = s.runHook(c, Event{Conn: c.number, Op: "replay", Initial: initReq.Initial}); handle {
 			if err := s.replay(c, initReq.Version, initReq.Initial); err != nil {
 				return
 			}

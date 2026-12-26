@@ -69,6 +69,8 @@ type Event struct {
 	Size int64
 	// Chunk counts the pieces of one upload, starting at 1.
 	Chunk int
+	// Initial is set for an init and replay that ask for the full listing.
+	Initial bool
 }
 
 // Fault says what should go wrong. The zero value means nothing does. Before
@@ -155,6 +157,51 @@ func (s *Server) RelatedPath(filePath string) string {
 	return ""
 }
 
+// Traffic counts what clients have sent, whatever a hook made of it.
+type Traffic struct {
+	Attempts     int // requests for a websocket, also those that SetRefusal refused
+	FullListings int // valid init requests with initial set
+	Resumes      int // the others
+	Pings        int
+	Pulls        int
+	Pushes       int // upload announcements, folder creates, renames and deletes
+	Chunks       int // pieces of uploads
+}
+
+// Traffic returns the numbers since the server was started.
+func (s *Server) Traffic() Traffic {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.traffic
+}
+
+func (s *Server) countLocked(ev Event) {
+	switch ev.Op {
+	case "init":
+		if ev.Initial {
+			s.traffic.FullListings++
+		} else {
+			s.traffic.Resumes++
+		}
+	case "ping":
+		s.traffic.Pings++
+	case "pull":
+		s.traffic.Pulls++
+	case "push":
+		s.traffic.Pushes++
+	case "chunk":
+		s.traffic.Chunks++
+	}
+}
+
+// SetRefusal makes the server answer the requests for a websocket that follow with an HTTP
+// status, and with a Retry-After header unless that is empty. Status 0 accepts them again.
+func (s *Server) SetRefusal(status int, retryAfter string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refusal, s.retryAfter = status, retryAfter
+}
+
 // Connections returns how many websocket connections were accepted so far, and
 // how many are subscribed to live events now.
 func (s *Server) Connections() (accepted int, live int) {
@@ -188,6 +235,7 @@ func (s *Server) Version() int64 {
 // handled.
 func (s *Server) runHook(c *client, ev Event) (Fault, bool) {
 	s.mu.Lock()
+	s.countLocked(ev)
 	hook := s.hook
 	s.mu.Unlock()
 	if hook == nil {
