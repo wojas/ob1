@@ -231,33 +231,52 @@ func (e *Engine) Read(path string) (File, error) {
 // reports false for its exact path and its size. It can be called more than once, because
 // the file can change.
 func (e *Engine) ReadIf(path string, want func(path string, size int64) bool) (File, error) {
+	var file File
+	err := e.withCopy(path, func(ent *entry, has localCopy) error {
+		file = File{Path: ent.path, Hash: has.hash, Size: has.size}
+		if !want(ent.path, has.size) {
+			return nil
+		}
+		body, err := e.mirror.readUpTo(ent.path, has.side, has.size)
+		if err == nil && vaultcrypto.PlaintextHash(body) != has.hash {
+			err = ErrDamaged
+		}
+		file.Body = body
+		return err
+	})
+	if err != nil {
+		return File{}, err
+	}
+	return file, nil
+}
+
+// withCopy calls use for the copy of a file in the mirror. An error of use means that the
+// copy is not what it should be: that is tried again, and then repaired. The errors are
+// those of Read.
+func (e *Engine) withCopy(path string, use func(ent *entry, has localCopy) error) error {
 	for attempt := 1; ; attempt++ {
 		e.mu.Lock()
 		ent := e.state.find(path)
 		if ent == nil || !ent.remote.isFile() {
 			e.mu.Unlock()
 			if err := e.Available(false); err != nil {
-				return File{}, err
+				return err
 			}
-			return File{}, os.ErrNotExist
+			return os.ErrNotExist
 		}
 		has := ent.copy
 		missing := &NotMirroredError{Path: ent.path, Problem: ent.problem, RetryAt: ent.retryAt}
 		e.mu.Unlock()
 		if has.hash == "" {
-			return File{}, missing
+			return missing
 		}
 
-		if !want(ent.path, has.size) {
-			return File{Path: ent.path, Hash: has.hash, Size: has.size}, nil
-		}
-		body, err := e.mirror.readUpTo(ent.path, has.side, has.size)
-		if err == nil && vaultcrypto.PlaintextHash(body) == has.hash {
-			return File{Path: ent.path, Hash: has.hash, Size: has.size, Body: body}, nil
+		if use(ent, has) == nil {
+			return nil
 		}
 		if attempt == 3 {
 			if err := e.repair(ent); err != nil {
-				return File{}, err
+				return err
 			}
 			attempt = 1
 		}
