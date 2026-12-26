@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -238,6 +240,84 @@ func TestAPIWithAVisibleMirror(t *testing.T) {
 	if !strings.Contains(result.stderr, "--mirror-moved") {
 		t.Fatal(result.stderr)
 	}
+}
+
+func TestAPIDoesNotStartDuringACommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("only the start of a command is protected there")
+	}
+	server, cli := newAPITest(t, map[string]string{"a.md": "a", "b.md": "b", "c.md": "c"})
+	lock := filepath.Join(".ob1", "api-cache", "lock")
+	cli.run("--dry-run", "pull").requireSuccess(t)
+	if cli.exists(filepath.Dir(lock)) {
+		t.Fatal("a dry run has created the cache directory of the API")
+	}
+	cli.run("get", "c.md").requireSuccess(t)
+	cli.write("new.md", "new")
+
+	for _, tc := range []struct {
+		op   string
+		args []string
+	}{
+		{"pull", []string{"get", "a.md"}},
+		{"pull", []string{"pull"}},
+		{"push", []string{"put", "new.md"}},
+		{"push", []string{"experimental", "mv", "new.md", "moved.md"}},
+		{"push", []string{"rm", "moved.md"}},
+	} {
+		started, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		server.SetHook(func(ev testserver.Event) testserver.Fault {
+			if ev.Op == tc.op {
+				once.Do(func() {
+					close(started)
+					<-release
+				})
+			}
+			return testserver.Fault{}
+		})
+		command := cli.start(tc.args...)
+		select {
+		case <-started:
+		case <-command.done:
+			t.Fatalf("%q ended:\n%s", tc.args, command.output.String())
+		}
+		api := cli.start("api", "--listen", "127.0.0.1:0")
+		code := api.wait()
+		close(release)
+		if output := api.output.String(); code != 1 || !strings.Contains(output, "such as put or pull, is running in this directory") {
+			t.Fatalf("api during %q: exit code %d:\n%s", tc.args, code, output)
+		}
+		if names, _ := os.ReadDir(filepath.Dir(lock)); len(names) != 1 {
+			t.Fatalf("the refused API has left something: %v", names)
+		}
+		if code := command.wait(); code != 0 {
+			t.Fatalf("%q: exit code %d:\n%s", tc.args, code, command.output.String())
+		}
+	}
+
+	// Two commands do not get in each other's way, and a killed one leaves nothing.
+	pulling := make(chan struct{}, 10)
+	server.SetHook(func(ev testserver.Event) testserver.Fault {
+		if ev.Op == "pull" && ev.Path == "b.md" {
+			pulling <- struct{}{}
+			return testserver.Fault{Silent: true}
+		}
+		return testserver.Fault{}
+	})
+	if err := os.Remove("b.md"); err != nil {
+		t.Fatal(err)
+	}
+	waiting := cli.start("get", "b.md")
+	<-pulling
+	if err := os.Remove("a.md"); err != nil {
+		t.Fatal(err)
+	}
+	cli.run("get", "a.md").requireSuccess(t)
+	waiting.signal(os.Kill)
+	waiting.wait()
+	server.SetHook(nil)
+	cli.startAPI().waitForState("live")
 }
 
 func TestCommandsThatWouldWorkBehindTheAPI(t *testing.T) {

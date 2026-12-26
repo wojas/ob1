@@ -21,13 +21,18 @@ func lockFile(name string) (*Lock, error) {
 	return &Lock{file: file, remove: true}, nil
 }
 
-// Held reports whether somebody has the lock on a file.
-func Held(name string) (bool, error) {
+// Shared only looks here whether somebody has the lock on a file: the result is nil, and
+// File is possible right after it. A file of its own would keep File from working after a
+// crash, until somebody deletes it.
+func Shared(name string, _ bool) (*Lock, error) {
 	_, err := os.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return nil, nil
 	}
-	return err == nil, err
+	if err == nil {
+		err = ErrLocked
+	}
+	return nil, err
 }
 
 // Dir is not supported here.

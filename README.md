@@ -75,7 +75,7 @@ that is a symbolic link in the local directory or goes through one, because it c
 lead there or outside of the directory. Other dot paths such as `.obsidian/` are
 synchronized like any other file.
 
-`put`, `rm`, `experimental mv`, `get` and `pull` are refused, also with `--dry-run`, while `ob1 api` runs in the same directory. `list`, `status` and `cat` keep working.
+`put`, `rm`, `experimental mv`, `get` and `pull` are refused, also with `--dry-run`, while `ob1 api` runs in the same directory, and `ob1 api` does not start while one of them runs (on Windows, that is not checked). `list`, `status` and `cat` keep working.
 
 A failed, incomplete or corrupt download makes `cat`, `get` and `pull` fail
 before anything is written, and `put` fails if the server does not acknowledge

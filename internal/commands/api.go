@@ -172,6 +172,10 @@ and --log-max-age.
 
 --dry-run is not supported: the command fails before it writes anything.
 
+Only one API can run in a directory. It also does not start, and exits with status 1,
+while ob1 put, rm, experimental mv, get or pull runs there; start it again after that.
+On Windows, the API does not notice these commands, so wait for them yourself.
+
 Path constraints: paths are vault-relative slash paths. Absolute paths, "." and
 ".." segments, backslashes, empty interior segments, and NUL bytes are rejected.
 Paths with a ".ob1" segment, in any letter case, are always rejected, also when

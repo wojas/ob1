@@ -33,12 +33,15 @@ warning. Other dot paths such as .obsidian/snippets/a.css are allowed.
 
 The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
 Make changes through the API then; GET /api explains how.
+The API cannot start until the command is done, except on Windows.
 `),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := refuseWhileAPIRuns("rm", wouldChange); err != nil {
+			letAPIStart, err := keepAPIOut("rm", wouldChange, rt.IsDryRun())
+			if err != nil {
 				return err
 			}
+			defer letAPIStart()
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)
 

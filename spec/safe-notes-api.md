@@ -27,9 +27,16 @@ access to the configured vault.
 
 While the API runs, `ob1 put`, `rm`, `experimental mv`, `get` and `pull` fail in the same
 directory, also with `--dry-run`. The first three would change the vault without a version
-check, the others would write files that nobody keeps current. They look at the lock file
-and neither wait nor keep an API from starting. A command that began before the API started
-is not stopped.
+check, the others would write files that nobody keeps current. They have a shared lock on
+the lock file from their start to their end, so several of them can run at once, but an API
+that is started meanwhile ends with an error and a status that is not zero. A service manager
+then starts it again. They do not wait for the lock.
+
+- They create `.ob1/api-cache/lock` if it is missing, but not without `.ob1`, and not with
+  `--dry-run`. So a dry run, which changes nothing, does not keep the very first API out.
+- Without file locks that end with a process (anything but macOS, Linux and the BSDs, so also
+  on Windows), and on a filesystem without locks, a command only looks at its start whether an
+  API runs. Do not start the API during such a command there.
 
 ### Start
 

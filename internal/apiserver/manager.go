@@ -115,6 +115,9 @@ func (m *Manager) Lock() error {
 		return fmt.Errorf("create api cache directory: %w", err)
 	}
 	lock, err := filelock.File(filepath.Join(m.config.Dir, lockFileName))
+	if errors.Is(err, filelock.ErrShared) {
+		return errors.New("an ob1 command that must not run together with `ob1 api`, such as put or pull, is running in this directory; start the API again when it is done")
+	}
 	if errors.Is(err, filelock.ErrLocked) {
 		return fmt.Errorf("another `ob1 api` runs in this directory; stop it first: %s is %w", m.config.Dir, err)
 	}
@@ -125,10 +128,23 @@ func (m *Manager) Lock() error {
 	return nil
 }
 
-// Running reports whether an API uses the directory that has its .ob1 in root. It does
-// not wait, changes nothing, and never gets in the way of that API.
-func Running(root string) (bool, error) {
-	return filelock.Held(filepath.Join(root, configDirName, cacheDirName, lockFileName))
+// KeepOut keeps an API from starting in the directory that has its .ob1 in root, until the
+// returned lock is released. Others can do the same meanwhile. It does not wait: the error
+// is filelock.ErrLocked if an API runs there. With readOnly, it creates nothing, so it only
+// keeps the API out if one has run there before. Without .ob1, there is nothing to do. On
+// systems that lock_other.go in filelock is for, it only looks whether an API runs.
+func KeepOut(root string, readOnly bool) (*filelock.Lock, error) {
+	config := filepath.Join(root, configDirName)
+	if _, err := os.Stat(config); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	dir := filepath.Join(config, cacheDirName)
+	if !readOnly {
+		if err := os.MkdirAll(dir, dirPerm); err != nil {
+			return nil, fmt.Errorf("create api cache directory: %w", err)
+		}
+	}
+	return filelock.Shared(filepath.Join(dir, lockFileName), !readOnly)
 }
 
 // Start opens the mirror and synchronizes it in the background. It does not wait

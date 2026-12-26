@@ -1,24 +1,27 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/wojas/ob1/internal/apiserver"
+	"github.com/wojas/ob1/internal/filelock"
 )
 
-// refuseWhileAPIRuns keeps a command from working behind the back of an `ob1 api` in the
-// current directory. would says what the command would do.
-func refuseWhileAPIRuns(command string, would string) error {
-	running, err := apiserver.Running(".")
+// keepAPIOut keeps a command from working behind the back of an `ob1 api` in the current
+// directory. It fails if one runs, and none can start until the returned function is
+// called. would says what the command would do. A dry run creates no lock file.
+func keepAPIOut(command string, would string, dryRun bool) (func(), error) {
+	lock, err := apiserver.KeepOut(".", dryRun)
+	if errors.Is(err, filelock.ErrLocked) {
+		return nil, fmt.Errorf("`ob1 api` is running in this directory, so `ob1 %s` is refused: it would %s. "+
+			"Make changes through the API instead, which also serves the current files; GET /api explains how. "+
+			"The operator can stop the API to use this command", command, would)
+	}
 	if err != nil {
-		return fmt.Errorf("cannot find out whether `ob1 api` runs in this directory: %w", err)
+		return nil, fmt.Errorf("cannot make sure that no `ob1 api` runs in this directory: %w", err)
 	}
-	if !running {
-		return nil
-	}
-	return fmt.Errorf("`ob1 api` is running in this directory, so `ob1 %s` is refused: it would %s. "+
-		"Make changes through the API instead, which also serves the current files; GET /api explains how. "+
-		"The operator can stop the API to use this command", command, would)
+	return func() { _ = lock.Unlock() }, nil
 }
 
 const (

@@ -273,4 +273,6 @@ the system has no file locks that end with a process (anything but macOS, Linux 
 BSDs), delete `.ob1/api-cache/lock` after a crash.
 
 While the service runs, `ob1 put`, `rm`, `experimental mv`, `get` and `pull` are refused in its
-directory. Stop it first, or use another directory.
+directory. Stop it first, or use another directory. While one of these commands runs, the
+service cannot start: it ends with an error, and systemd or launchd tries again. On Windows,
+that is not checked, so wait for the command yourself.

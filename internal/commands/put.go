@@ -33,6 +33,7 @@ command fails; the file may or may not be stored, so check with "ob1 status".
 
 The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
 Make changes through the API then; GET /api explains how.
+The API cannot start until the command is done, except on Windows.
 `),
 		Example: strings.TrimSpace(`
   ob1 put note.md
@@ -40,9 +41,11 @@ Make changes through the API then; GET /api explains how.
 `),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := refuseWhileAPIRuns("put", wouldChange); err != nil {
+			letAPIStart, err := keepAPIOut("put", wouldChange, rt.IsDryRun())
+			if err != nil {
 				return err
 			}
+			defer letAPIStart()
 			if err := rt.requireWritable("put"); err != nil {
 				return err
 			}

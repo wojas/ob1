@@ -44,11 +44,14 @@ are fetched.
 
 The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
 Read files through the API then; GET /api explains how.
+The API cannot start until the command is done, except on Windows.
 `),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := refuseWhileAPIRuns("pull", wouldWrite); err != nil {
+			letAPIStart, err := keepAPIOut("pull", wouldWrite, rt.IsDryRun())
+			if err != nil {
 				return err
 			}
+			defer letAPIStart()
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)
 

@@ -13,32 +13,30 @@ func lockFile(name string) (*Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	return flock(file)
+	return flock(file, syscall.LOCK_EX)
 }
 
-// Held reports whether somebody has the lock on a file. It returns at once and does not
-// create the file. The system can only tell by trying, so if nobody has the lock, this
-// takes a shared one for a moment, which File waits for.
-func Held(name string) (bool, error) {
-	file, err := os.Open(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+// Shared takes a lock that others can have at the same time, but not together with one of
+// File. It returns ErrLocked at once if somebody has that. The file is created if create is
+// set. The result is nil if there is no file, or if the filesystem has no locks: File fails
+// there too.
+func Shared(name string, create bool) (*Lock, error) {
+	flags := os.O_RDONLY
+	if create {
+		flags |= os.O_CREATE
+	}
+	file, err := os.OpenFile(name, flags, 0o600)
+	if errors.Is(err, os.ErrNotExist) && !create {
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	defer file.Close() // also gives up the lock
-	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
-		switch {
-		case err == nil, errors.Is(err, syscall.ENOTSUP):
-			return false, nil // without support for locks, File fails too
-		case errors.Is(err, syscall.EWOULDBLOCK):
-			return true, nil
-		case !errors.Is(err, syscall.EINTR):
-			return false, err
-		}
+	lock, err := flock(file, syscall.LOCK_SH)
+	if errors.Is(err, syscall.ENOTSUP) {
+		return nil, nil
 	}
+	return lock, err
 }
 
 // Dir takes an exclusive lock on a directory without putting anything in it. The
@@ -48,16 +46,16 @@ func Dir(name string) (*Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	lock, err := flock(file)
+	lock, err := flock(file, syscall.LOCK_EX)
 	if err != nil && !errors.Is(err, ErrLocked) {
 		return nil, nil // some network filesystems
 	}
 	return lock, err
 }
 
-func flock(file *os.File) (*Lock, error) {
+func flock(file *os.File, how int) (*Lock, error) {
 	for {
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(int(file.Fd()), how|syscall.LOCK_NB)
 		switch {
 		case err == nil:
 			return &Lock{file: file}, nil
