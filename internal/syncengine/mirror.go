@@ -339,7 +339,7 @@ func (m *mirror) removeEmpty(folder string) bool {
 
 // setAside moves a file or folder that is not a copy to the directory for
 // rejected files, and returns where it is now.
-func (m *mirror) setAside(name string, at time.Time) (string, error) {
+func (m *mirror) setAside(name string, at time.Time) (kept string, err error) {
 	root := m.files.Load()
 	info, err := root.Lstat(name)
 	if err != nil {
@@ -349,6 +349,11 @@ func (m *mirror) setAside(name string, at time.Time) (string, error) {
 		if err := root.Chmod(name, info.Mode().Perm()|0o700); err != nil {
 			return "", err
 		}
+		defer func() {
+			if err != nil {
+				_ = root.Chmod(name, info.Mode())
+			}
+		}()
 	}
 
 	target := ""
@@ -379,18 +384,52 @@ func (m *mirror) setAside(name string, at time.Time) (string, error) {
 			_ = os.RemoveAll(source) // the next scan finds what remains
 			return target, nil
 		}
-		_ = os.RemoveAll(target)
+		removeTree(target)
 	}
 	if err != nil {
+		for dir := filepath.Dir(target); dir != m.rejected && os.Remove(dir) == nil; dir = filepath.Dir(dir) {
+		}
 		return "", errors.Join(err, root.Rename(temp, name))
 	}
 	return target, nil
 }
 
-// copyAll copies a file or a folder with everything in it to another filesystem.
-// Special files have no contents and are left out.
+// removeTree removes what copyAll has made, in which folders can be read-only.
+func removeTree(target string) {
+	_ = filepath.WalkDir(target, func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			_ = os.Chmod(name, dirPerm)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(target)
+}
+
+// copyAll copies a file or a folder with everything in it to another filesystem,
+// with modes and modification times. It fails if there is something that is not a
+// file, folder or symbolic link, because that cannot be copied. After an error the
+// source is as it was.
 func copyAll(source string, target string) error {
-	return filepath.WalkDir(source, func(name string, entry fs.DirEntry, err error) error {
+	// Before copying anything, because a scan tries it again every time.
+	err := filepath.WalkDir(source, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // see below
+		}
+		if kind := entry.Type(); !kind.IsDir() && !kind.IsRegular() && kind != fs.ModeSymlink {
+			return notCopied(source, name, kind)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	type folder struct {
+		from, to string
+		info     os.FileInfo
+	}
+	var folders []folder
+	err = filepath.WalkDir(source, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -401,8 +440,9 @@ func copyAll(source string, target string) error {
 		}
 		switch {
 		case entry.IsDir():
+			folders = append(folders, folder{name, to, info})
 			// To be able to read it now and to delete its contents after that.
-			if err := os.Chmod(name, info.Mode().Perm()|0o700); err != nil {
+			if err := os.Chmod(name, info.Mode()|0o700); err != nil {
 				return err
 			}
 			return os.Mkdir(to, dirPerm)
@@ -415,8 +455,31 @@ func copyAll(source string, target string) error {
 		case info.Mode().IsRegular():
 			return copyFile(name, to, info)
 		}
-		return nil
+		return notCopied(source, name, info.Mode())
 	})
+	// Now, because a mode can prevent changes in a folder, and a change sets its time.
+	for _, f := range slices.Backward(folders) {
+		if err == nil {
+			err = os.Chtimes(f.to, time.Time{}, f.info.ModTime())
+		}
+		if err == nil {
+			err = os.Chmod(f.to, f.info.Mode())
+		}
+	}
+	if err != nil {
+		for _, f := range slices.Backward(folders) {
+			_ = os.Chmod(f.from, f.info.Mode())
+		}
+	}
+	return err
+}
+
+func notCopied(source string, name string, mode fs.FileMode) error {
+	what := "it is a special file"
+	if rel, err := filepath.Rel(source, name); err == nil && rel != "." {
+		what = fmt.Sprintf("%q in it is a special file", filepath.ToSlash(rel))
+	}
+	return fmt.Errorf("%s (%s), which cannot be copied to another filesystem; it stays where it is", what, mode.Type())
 }
 
 func copyFile(source string, target string, info os.FileInfo) error {
@@ -430,6 +493,9 @@ func copyFile(source string, target string, info os.FileInfo) error {
 		return err
 	}
 	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Chmod(info.Mode())
+	}
 	if err == nil {
 		err = out.Sync()
 	}

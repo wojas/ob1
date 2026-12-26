@@ -119,6 +119,10 @@ change. The API never uploads and never deletes it, but moves it to
   again (`removed`). Symbolic links count as files and are never followed.
 - Before the API writes to a name in the mirror or removes it, it compares the hash of
   what is there, so that a foreign change between two scans is moved aside too.
+- If `rejected/` is on another filesystem than the mirror, the files are copied with their
+  modes and modification times, and then deleted from the mirror. Owners and extended
+  attributes are not kept. A named pipe, socket or device cannot be copied: it, or the
+  folder with it, stays where it is, and `scan_error` in the status names it.
 - An untracked `.DS_Store` stays where it is. Folders with nothing else in them, and
   temporary files of the API itself, are deleted.
 - A changed file with its old size and modification time is only found when it is read

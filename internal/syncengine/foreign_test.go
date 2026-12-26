@@ -323,6 +323,74 @@ func TestCorruptIndexKeepsTheMirror(t *testing.T) {
 	h.requireRejected(map[string]string{})
 }
 
+// Moving to another filesystem means copying and deleting.
+func TestMoveAsideToAnotherFilesystem(t *testing.T) {
+	h := newVisibleHarness(t, map[string]string{"a.md": "a"}, func(cfg *Config) { cfg.ScanInterval = time.Hour })
+	h.engine.mirrorMu.Lock()
+	h.engine.mirror.rename = func(string, string) error { return syscall.EXDEV }
+	h.engine.mirrorMu.Unlock()
+	at := time.Date(2020, 1, 2, 3, 4, 5, 6000, time.UTC)
+	modes := map[string]os.FileMode{"run.sh": 0o755, "secret": 0o400, "tree": 0o750, "tree/deep": 0o500, "tree/deep/x": 0o711}
+	for _, name := range []string{"run.sh", "secret", "tree/deep/x", "special/file"} {
+		h.tamper(name, name)
+	}
+	must(t, os.Symlink("nowhere", h.file("tree/link")))
+	must(t, os.Chmod(h.file("special"), 0o750))
+	for _, name := range []string{"tree/deep/x", "tree/deep", "tree", "run.sh", "secret"} {
+		must(t, os.Chtimes(h.file(name), at, at))
+		must(t, os.Chmod(h.file(name), modes[name]))
+	}
+	makeFIFO(t, h.file("pipe"))
+	makeFIFO(t, h.file("special/pipe"))
+
+	for range 2 {
+		h.engine.scan()
+		status := h.engine.Status()
+		if !strings.Contains(status.ScanError, "special file") {
+			t.Fatalf("scan error %q", status.ScanError)
+		}
+	}
+	kept := make(map[string]string)
+	for _, change := range h.engine.Status().Foreign {
+		kept[change.Path] = change.KeptAs
+	}
+	if len(kept) != 3 {
+		t.Fatalf("moved aside: %v", kept)
+	}
+	for name, mode := range modes {
+		copied := kept[name]
+		if inside, ok := strings.CutPrefix(name, "tree"); ok {
+			copied = kept["tree"] + inside
+		}
+		info, err := os.Stat(copied)
+		if err != nil || info.Mode().Perm() != mode || !info.ModTime().Equal(at) {
+			t.Errorf("%s: %v, %v", name, info, err)
+		}
+		if _, err := os.Lstat(h.file(name)); !os.IsNotExist(err) {
+			t.Errorf("%s is still there: %v", name, err)
+		}
+	}
+	if link, err := os.Readlink(kept["tree"] + "/link"); err != nil || link != "nowhere" {
+		t.Errorf("link %q, %v", link, err)
+	}
+	for _, name := range []string{"pipe", "special/pipe"} {
+		if info, err := os.Lstat(h.file(name)); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
+			t.Errorf("%s: %v, %v", name, info, err)
+		}
+	}
+	if info, err := os.Stat(h.file("special")); err != nil || info.Mode().Perm() != 0o750 {
+		t.Errorf("special: %v, %v", info, err)
+	}
+	if body, err := os.ReadFile(h.file("special/file")); err != nil || string(body) != "special/file" {
+		t.Errorf("file next to a special file: %q, %v", body, err)
+	}
+	// Failed attempts leave nothing behind.
+	if stamps, err := os.ReadDir(filepath.Join(h.cfg.Dir, rejectedDirName)); err != nil || len(stamps) != 1 {
+		t.Errorf("%d folders for rejected files, %v", len(stamps), err)
+	}
+	must(t, os.Chmod(kept["tree"]+"/deep", 0o700)) // so that the test can clean up
+}
+
 func TestFailedMoveAsideKeepsTheFile(t *testing.T) {
 	h := newVisibleHarness(t, map[string]string{"a.md": "a"}, nil)
 	h.engine.mirrorMu.Lock()

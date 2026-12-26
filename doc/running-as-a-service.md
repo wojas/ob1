@@ -106,6 +106,8 @@ them there. Nobody may change them:
   did not make. A changed or added file is moved to
   `.ob1/api-cache/rejected/<time>/`, and the version of the vault is restored. Nothing
   there is ever uploaded, and ob1 never deletes it: do that yourself after a look.
+  What cannot be moved, such as a named pipe if `DIR` is on another disk, stays, and
+  `mirror.scan_error` in the status names it.
 - A change that keeps the size and the modification time of a file is only found when
   the API reads the file or starts again.
 
