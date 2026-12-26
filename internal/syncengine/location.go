@@ -236,6 +236,10 @@ func within(name string, dir string) bool {
 	}
 }
 
+// Within is for others who have to keep folders apart. Give it absolute paths
+// without symbolic links.
+func Within(name string, dir string) bool { return within(name, dir) }
+
 func sameFile(a string, b string) bool {
 	if a == b {
 		return true
