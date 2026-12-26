@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -365,5 +366,103 @@ func TestCommandsThatWouldWorkBehindTheAPI(t *testing.T) {
 	cli.run("put", "a.md").requireSuccess(t)
 	if body, _ := server.FileBody("a.md"); string(body) != "changed" {
 		t.Fatalf("a.md is %q on the server", body)
+	}
+}
+
+func TestAPIWithAGitJournal(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	server, cli := newAPITest(t, map[string]string{"a.md": "a", "image.png": "\x89PNG\x00"})
+	outside := filepath.Dir(cli.workDir)
+	remote := filepath.Join(outside, "remote.git")
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"--git-dir", remote}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	git("init", "-q", "--bare")
+
+	api := cli.startAPI("--git-repo", ".ob1/journal.git", "--git-branch", "ob1/here", "--git-push", remote, "--git-push-interval", "1h")
+	api.waitForState("live")
+	eventually(t, "the first commit", api.output.String, func() bool {
+		_, body, _ := api.do(http.MethodGet, "/api/status", "")
+		return strings.Contains(body, `"reconcile_pending": false`) && strings.Contains(body, `"branch": "ob1/here"`)
+	})
+	if status, body, err := api.do(http.MethodPut, "/api/notes/new.md", "new"); err != nil || status != http.StatusOK {
+		t.Fatalf("PUT: %d %s %v", status, body, err)
+	}
+	// The end of the API records and pushes that at once.
+	api.signal(syscall.SIGTERM)
+	if code := api.wait(); code != 0 {
+		t.Fatalf("exit code %d:\n%s", code, api.output.String())
+	}
+	if got := git("log", "--format=%an <%ae> %s", "ob1/here"); got != "ob1 <ob1@localhost> api: update new.md\nob1 <ob1@localhost> reconcile: update a.md\n" {
+		t.Fatalf("log on the remote:\n%s\noutput of the API:\n%s", got, api.output.String())
+	}
+	if got := git("ls-tree", "-r", "--name-only", "ob1/here"); got != "a.md\nnew.md\n" {
+		t.Fatalf("files on the remote:\n%s", got)
+	}
+	if body, _ := server.FileBody("new.md"); string(body) != "new" || len(server.Contents()) != 3 {
+		t.Fatalf("the vault has %q", server.Contents())
+	}
+}
+
+func TestAPIWithoutAGitJournal(t *testing.T) {
+	_, cli := newAPITest(t, map[string]string{"a.md": "a"})
+	api := cli.startAPI()
+	if _, body, err := api.do(http.MethodGet, "/api/status", ""); err != nil || !regexp.MustCompile(`"journal": \{\s*"enabled": false\s*\}`).MatchString(body) {
+		t.Fatalf("%v: %s", err, body)
+	}
+}
+
+func TestGitFlagsThatAreRefused(t *testing.T) {
+	server, cli := newAPITest(t, map[string]string{"a.md": "a"})
+	outside := filepath.Dir(cli.workDir)
+	if err := os.MkdirAll(filepath.Join(outside, "full", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := server.Connections()
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--git-repo", ""}, "must not be empty"},
+		{[]string{"--git-repo", "../new.git", "--git-push", ""}, "must not be empty"},
+		{[]string{"--git-all"}, "needs --git-repo"},
+		{[]string{"--git-push", "origin"}, "needs --git-repo"},
+		{[]string{"--git-repo", "../new.git", "--git-push-interval", "5m"}, "needs --git-push"},
+		{[]string{"--git-repo", "../new.git", "--git-push", "x", "--git-push-interval", "0s"}, "at least 1s"},
+		{[]string{"--git-repo", "."}, "contains the vault directory"},
+		{[]string{"--git-repo", "journal.git"}, "is in the vault directory"},
+		{[]string{"--git-repo", ".ob1/api-cache/files/journal.git"}, "is in the cache of the API"},
+		{[]string{"--mirror", "../mirror", "--git-repo", "../mirror/journal.git"}, "is in the mirror folder"},
+		{[]string{"--mirror", "../full/mirror", "--git-repo", "../full"}, "contains the mirror folder"},
+		{[]string{"--git-repo", "../full"}, "repository does not exist"},
+		{[]string{"--git-repo", "../new.git", "--git-branch", "a..b"}, "branch name"},
+		{[]string{"--git-repo", "../new.git", "--git-author-name", "<x>"}, "author"},
+		{[]string{"--dry-run", "--git-repo", "../new.git", "--git-branch", "x"}, "--dry-run is not supported"},
+	} {
+		result := cli.run(append([]string{"api", "--listen", "127.0.0.1:0"}, tc.args...)...)
+		result.requireFailure(t)
+		if !strings.Contains(result.stderr, tc.want) {
+			t.Errorf("%q: %s, want %q", tc.args, result.stderr, tc.want)
+		}
+	}
+	if after, _ := server.Connections(); after != before {
+		t.Error("it connected to the sync server")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "new.git")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a repository was created: %v", err)
+	}
+
+	// Only the repository tells that this remote does not exist.
+	result := cli.run("api", "--listen", "127.0.0.1:0", "--git-repo", "../other.git", "--git-push", "origin")
+	result.requireFailure(t)
+	if !strings.Contains(result.stderr, "is not in the repository config") {
+		t.Error(result.stderr)
 	}
 }

@@ -14,13 +14,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/wojas/ob1/internal/apiserver"
+	"github.com/wojas/ob1/internal/mirrorjournal"
 	"github.com/wojas/ob1/internal/vaultstore"
 )
 
 const (
 	// shutdownLimit is how long requests in progress may take after a signal. The
-	// sync engine can need a few times five seconds more after that. The service
-	// files in doc/ allow for the sum.
+	// sync engine can need a few times five seconds more after that, and the git
+	// journal about eight. The service files in doc/ allow for the sum.
 	shutdownLimit = 10 * time.Second
 
 	headerTimeout = 10 * time.Second
@@ -34,6 +35,7 @@ func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 	var logMaxMiB int64
 	var readOnly bool
 	var writePaths []string
+	var git mirrorjournal.Options
 
 	cmd := &cobra.Command{
 		Use:   "api --listen HOST:PORT",
@@ -48,7 +50,8 @@ the token from their operator or environment and must never read or modify
 
 Start it in the directory where "ob1 vault setup" was run, after "ob1 login".
 Only one API can run per directory. It runs until SIGINT or SIGTERM: then it takes
-no new requests, gives those in progress 10 seconds, and closes the mirror. A
+no new requests, gives those in progress 10 seconds, and closes the mirror and the
+git journal, which commits and pushes what is left if that takes only seconds. A
 second signal ends it at once. doc/running-as-a-service.md in the repository has
 examples for launchd and systemd.
 
@@ -178,6 +181,42 @@ as projects/agent, with exact letter case; it does not have to exist yet. A .ob1
 /api/status shows the limit as "writes": "all", "none" or the list of folders. This only
 limits the API: whoever can run ob1 or read .ob1 here can still change everything.
 
+With --git-repo PATH, every change of the mirror is also committed to a local git
+repository, on a branch that belongs to this API. The git journal is a history for
+people; nothing is ever read back from it into the vault.
+  - PATH is created as a bare repository if it does not exist; its parent folder must
+    exist. An existing repository can be bare or not. Its worktrees, index, HEAD and
+    other branches are not touched. PATH must not be in the mirror folder or in
+    .ob1/api-cache, nor contain them or the working directory. In the working
+    directory it must be in .ob1, like .ob1/journal.git.
+  - --git-branch must be a new branch or that of an earlier run: the first commit of
+    each run makes it equal to the vault, whatever is in it. Nothing else may commit
+    to it, and two APIs need two branches. The default is ob1/<hostname>, without the
+    domain. If something else moves the branch, or it is checked out in a worktree,
+    the journal stops and says so in GET /api/status. It is never merged, rewritten
+    or overwritten.
+  - Only text is committed: valid UTF-8 without NUL bytes, of at most 5 MiB. A file
+    that is no longer text, or too large, is removed from the branch ("leave out" in
+    the commit message), and is back when it is text again. --git-all commits all
+    files.
+  - Changes are committed after 2 seconds without another one, at the latest after 30,
+    so a burst is one commit. The message starts with "sync:" for changes from other
+    devices, "api:" for those made through this API, and "reconcile:" for what a
+    comparison with the whole vault has found. That is made at startup, once
+    everything is synchronized, and after a failure.
+  - --git-push sends the branch to a remote of the repository, or to a URL or path,
+    at most once per --git-push-interval and never forced. If the remote branch has
+    other commits, pushing stops until a restart. It does not run git or ssh: ssh
+    needs a key in a running ssh-agent (SSH_AUTH_SOCK) and the host in known_hosts,
+    and https needs the user name and token in the URL. Prefer the URL of a remote in
+    the repository config to one on the command line, which other users can see.
+    Only local paths and file:// need a git installation.
+  - Trouble with the repository never stops the API or a request. It is logged, is in
+    GET /api/status, and is tried again after 5 seconds, doubling to 5 minutes. Only
+    settings that can never work are refused at startup.
+  - The commits have the notes in plain text, and also what is in .obsidian/, where
+    plugins can keep passwords. Think of that before pushing them.
+
 Operator diagnostics are written as JSON lines under .ob1/api-cache/logs/.
 These logs include paths, counts, sync decisions, and errors, but not bearer
 tokens or file bodies. They are limited by --log-max-mib per file, --log-max-files
@@ -217,6 +256,9 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
   ob1 api --listen 127.0.0.1:27123 --read-only
   ob1 api --listen 127.0.0.1:27123 --write-path inbox --write-path projects/agent
   ob1 api --listen 127.0.0.1:27123 --mirror /data/notes-mirror --mirror-moved
+  ob1 api --listen 127.0.0.1:27123 --git-repo .ob1/journal.git
+  ob1 api --listen 127.0.0.1:27123 --git-repo ~/notes-history.git --git-branch ob1/mini --git-push ssh://git@nas.example/me/notes.git --git-push-interval 5m
+  git --git-dir .ob1/journal.git log --stat --branches='ob1/*'
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api/status
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -G http://127.0.0.1:27123/api/ripgrep --data-urlencode 'q=status: *done' -d path=projects -d context=1
@@ -249,6 +291,9 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
 				return err
 			}
 			opts.Writes = writes
+			if err := checkGitFlags(cmd, &git); err != nil {
+				return err
+			}
 
 			logger := rt.NewLogger(*debug)
 			userState, err := rt.Store.Load()
@@ -264,6 +309,14 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
 					return errors.New("no local vault config found; run `ob1 vault setup <id>` first")
 				}
 				return err
+			}
+
+			var journal *mirrorjournal.Worker
+			if git.Repo != "" {
+				git.VaultDir, git.MirrorDir, git.Logger = ".", opts.MirrorDir, logger
+				if journal, err = mirrorjournal.New(git); err != nil {
+					return err
+				}
 			}
 
 			// Everything that can be wrong with the setup is found out before
@@ -282,11 +335,27 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
 				return errors.Join(err, manager.Close())
 			}
 
+			manager.SetJournalStatus(func() any { return map[string]bool{"enabled": false} })
+			if journal != nil {
+				if err := journal.Open(); err != nil {
+					return errors.Join(err, manager.Close())
+				}
+				defer journal.Close()
+				manager.SetObserver(journal.Observe)
+				manager.SetJournalStatus(func() any { return journal.Status() })
+			}
+
 			if err := manager.Start(cmd.Context()); err != nil {
 				return err
 			}
+			if journal != nil {
+				journal.Start(manager.Engine())
+			}
 			logger.Info("api server listening", "addr", listener.Addr().String())
 			err = serve(cmd.Context(), listener, apiserver.NewServer(auth.Token, manager, logger).Handler(), logger)
+			if journal != nil {
+				journal.Stop() // before the mirror closes; the push is in Close
+			}
 			if err := errors.Join(err, manager.Close()); err != nil {
 				return err
 			}
@@ -306,9 +375,40 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
 	cmd.Flags().Int64Var(&logMaxMiB, "log-max-mib", 10, "start a new action log file at this size in MiB")
 	cmd.Flags().IntVar(&opts.Log.MaxFiles, "log-max-files", 10, "keep at most this many action log files")
 	cmd.Flags().DurationVar(&opts.Log.MaxAge, "log-max-age", 30*24*time.Hour, "delete action log files that were last written longer ago than this")
+	cmd.Flags().StringVar(&git.Repo, "git-repo", "", "commit every change of the mirror to this git repository; created as a bare one if it does not exist")
+	cmd.Flags().StringVar(&git.Branch, "git-branch", "", "the branch for these commits, which nothing else may write to (default \"ob1/<hostname>\")")
+	cmd.Flags().BoolVar(&git.All, "git-all", false, "commit all files, instead of only text")
+	cmd.Flags().StringVar(&git.PushRemote, "git-push", "", "push the branch to this remote of the repository, or to this URL")
+	cmd.Flags().DurationVar(&git.PushInterval, "git-push-interval", time.Minute, "push at most this often")
+	cmd.Flags().StringVar(&git.AuthorName, "git-author-name", "ob1", "author of the commits")
+	cmd.Flags().StringVar(&git.AuthorEmail, "git-author-email", "ob1@localhost", "email address of the author")
 	_ = cmd.MarkFlagRequired("listen")
 
 	return cmd
+}
+
+// checkGitFlags refuses flags without effect, and fills in the default branch.
+func checkGitFlags(cmd *cobra.Command, git *mirrorjournal.Options) error {
+	for _, name := range []string{"git-repo", "git-branch", "git-push", "git-author-name", "git-author-email"} {
+		if flag := cmd.Flags().Lookup(name); flag.Changed && strings.TrimSpace(flag.Value.String()) == "" {
+			return fmt.Errorf("--%s must not be empty", name)
+		}
+	}
+	for _, name := range []string{"git-branch", "git-all", "git-push", "git-push-interval", "git-author-name", "git-author-email"} {
+		if git.Repo == "" && cmd.Flags().Changed(name) {
+			return fmt.Errorf("--%s needs --git-repo", name)
+		}
+	}
+	if git.PushRemote == "" && cmd.Flags().Changed("git-push-interval") {
+		return errors.New("--git-push-interval needs --git-push")
+	}
+	if git.PushInterval < time.Second {
+		return errors.New("--git-push-interval must be at least 1s")
+	}
+	if git.Branch == "" {
+		git.Branch = mirrorjournal.DefaultBranch()
+	}
+	return nil
 }
 
 // serve answers requests until ctx ends. It then takes no new ones, and gives
