@@ -76,3 +76,16 @@ documentation and observed traffic.
   `etag` and refuses to change or delete it.
 - Why this matters: without a hash a download cannot be verified, and an ETag
   check has nothing to compare with.
+
+4. Replay and echo behavior assumed by `internal/testserver`
+- Context: the official client matches a push against its own last upload until
+  the final reply to that upload, so the server must echo changes to the sender,
+  and must send the echo of a file upload before the final reply.
+- Unclear: whether that echo always comes, whether a replay after a cursor sends
+  only the newest revision of each path, whether it includes every tombstone,
+  and whether a superseded `uid` can still be pulled.
+- Current test server behavior: echo before the final reply (can be switched
+  off), newest revision per path in `uid` order, all tombstones unless `initial`
+  is set, and old uids stay downloadable.
+- Why this matters: tests that pass against these assumptions prove nothing
+  about a server that behaves differently.
