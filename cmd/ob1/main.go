@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -72,8 +74,18 @@ func runWithArgs(args []string) int {
 	root.AddCommand(commands.NewVaultCommand(runtime, &apiBase, &debug))
 	root.SetArgs(args)
 
-	if err := root.ExecuteContext(context.Background()); err != nil {
-		newLogger(debug).Error(err.Error())
+	// The first signal lets the command stop in an orderly way. After it, signals
+	// have their default effect again, so a second one ends the process at once.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
+
+	if err := root.ExecuteContext(ctx); err != nil {
+		message := err.Error()
+		if ctx.Err() != nil {
+			message = "interrupted: " + message
+		}
+		newLogger(debug).Error(message)
 		return 1
 	}
 

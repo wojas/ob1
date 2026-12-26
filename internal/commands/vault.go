@@ -94,7 +94,7 @@ func newVaultSetupCommand(rt Runtime, apiBase *string, debug *bool) *cobra.Comma
 				return errors.New("vault does not expose a salt; managed-encryption vault setup is not implemented")
 			}
 
-			vaultPassword, err = readPasswordIfEmpty("Vault password: ", vaultPassword, "--vault-password")
+			vaultPassword, err = readPasswordIfEmpty(cmd.Context(), "Vault password: ", vaultPassword, "--vault-password")
 			if err != nil {
 				return err
 			}

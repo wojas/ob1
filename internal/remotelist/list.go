@@ -262,6 +262,8 @@ func dialAndInit(ctx context.Context, logger *slog.Logger, token string, state v
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect websocket: %w", err)
 	}
+	// Reads and writes on the connection know no context.
+	context.AfterFunc(ctx, func() { _ = conn.Close() })
 
 	if err := writeJSONMessage(logger, conn, codec.Init(token, version, initial)); err != nil {
 		conn.Close()

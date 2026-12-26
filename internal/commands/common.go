@@ -3,6 +3,7 @@ package commands
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,7 +74,32 @@ func currentAPIBase(state userstore.UserState, fallback string) string {
 	return baseURL
 }
 
-func readLineIfEmpty(prompt string, current string) (string, error) {
+// readTerminal runs read, which waits for input on stdin, and gives up when ctx
+// ends. The terminal then gets its settings back.
+func readTerminal(ctx context.Context, read func() ([]byte, error)) ([]byte, error) {
+	type result struct {
+		value []byte
+		err   error
+	}
+	fd := int(os.Stdin.Fd())
+	settings, settingsErr := term.GetState(fd)
+	done := make(chan result, 1)
+	go func() {
+		value, err := read()
+		done <- result{value, err}
+	}()
+	select {
+	case r := <-done:
+		return r.value, r.err
+	case <-ctx.Done():
+		if settingsErr == nil {
+			_ = term.Restore(fd, settings)
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func readLineIfEmpty(ctx context.Context, prompt string, current string) (string, error) {
 	if strings.TrimSpace(current) != "" {
 		return current, nil
 	}
@@ -83,13 +109,12 @@ func readLineIfEmpty(prompt string, current string) (string, error) {
 	}
 
 	fmt.Fprint(os.Stderr, prompt)
-	reader := bufio.NewReader(os.Stdin)
-	value, err := reader.ReadString('\n')
+	line, err := readTerminal(ctx, func() ([]byte, error) { return bufio.NewReader(os.Stdin).ReadBytes('\n') })
 	if err != nil {
 		return "", fmt.Errorf("read input: %w", err)
 	}
 
-	value = strings.TrimSpace(value)
+	value := strings.TrimSpace(string(line))
 	if value == "" {
 		return "", errors.New("value cannot be empty")
 	}
@@ -97,7 +122,7 @@ func readLineIfEmpty(prompt string, current string) (string, error) {
 	return value, nil
 }
 
-func readPasswordIfEmpty(prompt string, current string, flagName string) (string, error) {
+func readPasswordIfEmpty(ctx context.Context, prompt string, current string, flagName string) (string, error) {
 	if current != "" {
 		return current, nil
 	}
@@ -107,7 +132,7 @@ func readPasswordIfEmpty(prompt string, current string, flagName string) (string
 	}
 
 	fmt.Fprint(os.Stderr, prompt)
-	password, err := term.ReadPassword(int(os.Stdin.Fd()))
+	password, err := readTerminal(ctx, func() ([]byte, error) { return term.ReadPassword(int(os.Stdin.Fd())) })
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
 		return "", fmt.Errorf("read password: %w", err)

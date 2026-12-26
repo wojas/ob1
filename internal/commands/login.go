@@ -25,12 +25,12 @@ func NewLoginCommand(rt Runtime, apiBase *string, debug *bool) *cobra.Command {
 			logger := rt.NewLogger(*debug)
 
 			var err error
-			email, err = readLineIfEmpty("Email: ", email)
+			email, err = readLineIfEmpty(cmd.Context(), "Email: ", email)
 			if err != nil {
 				return err
 			}
 
-			password, err = readPasswordIfEmpty("Password: ", password, "--password")
+			password, err = readPasswordIfEmpty(cmd.Context(), "Password: ", password, "--password")
 			if err != nil {
 				return err
 			}
