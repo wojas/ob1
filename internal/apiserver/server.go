@@ -259,7 +259,11 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 		writeStored(w, result, map[string]any{"path": result.Path})
 	case http.MethodDelete:
 		if vaultPath == "" {
-			writeError(w, http.StatusBadRequest, "file path is required", "Use /api/notes/<vault-relative-file-path> for DELETE.")
+			writeError(w, http.StatusBadRequest, "file path is required", "Use /api/notes/<vault-relative-path> for DELETE.")
+			return
+		}
+		if params := newParams(r); params.err != nil {
+			writeHTTPError(w, params.err)
 			return
 		}
 		if err := s.manager.ConditionalDelete(r.Context(), vaultPath, r.Header.Get("If-Match")); err != nil {

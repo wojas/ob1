@@ -184,7 +184,7 @@ Useful endpoints:
 | `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. |
 | `POST /api/edit/<path>` | Replace a piece of text: `{"old": "a", "new": "b"}`. Refused unless `old` is in the current text exactly once. No `If-Match` needed. |
 | `POST /api/rename` | Rename or move a file: `{"from": "a.md", "to": "b.md"}`. Requires `If-Match` with the ETag of the source. |
-| `DELETE /api/notes/<path>` | Delete a file. Requires `If-Match`. |
+| `DELETE /api/notes/<path>` | Delete a file, which requires `If-Match`, or an empty folder. |
 | `GET /api/ripgrep?q=<regexp>` | Search with ripgrep. Options: `path`, `glob`, `files_only`, `all`, `hidden`, `ignore_case`, `fixed`, `word`, `multiline`, `context`, `max_count` per file, `limit` in total (default 100 matches). |
 
 The HTTP `ETag` header is quoted as required by the HTTP spec. For easier agent
@@ -194,7 +194,7 @@ accepts either the quoted ETag or the bare hash.
 Paths are vault-relative slash paths. Absolute paths, `.` or `..` segments,
 backslashes, empty interior segments, and NUL bytes are rejected, and so is any
 path with a `.ob1` segment in any letter case. Other dot paths such as
-`.obsidian/plugins/` can be read and written. The API does not expose creating, renaming or deleting folders.
+`.obsidian/plugins/` can be read and written. The API does not expose creating or renaming folders, or deleting one that is not empty.
 
 ## Experimental Commands
 

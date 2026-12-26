@@ -85,9 +85,11 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               target has the same contents, only the source is
                               deleted. Links in other notes are not changed. Obsidian
                               Sync keeps the earlier versions under the old name.
-  DELETE /api/notes/<path>    delete a file
+  DELETE /api/notes/<path>    delete a file, with If-Match, or an empty folder, without.
+                              A folder with anything in it is refused with 409; there
+                              is no recursive delete.
   GET    /api/status          state of the synchronization
-Folders cannot be created, renamed or deleted by themselves.
+Folders cannot be created or renamed by themselves.
 
 The API answers as soon as it has checked the files of an earlier run, without
 waiting for the network. Before the first sync has delivered the list of files,

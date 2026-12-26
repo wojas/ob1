@@ -27,10 +27,10 @@ base=http://127.0.0.1:27123   # from the operator
 | `POST /api/append/<path>` | Add text at the end of a file. |
 | `POST /api/edit/<path>` | Replace a piece of text in a file: `{"old": "...", "new": "..."}`. |
 | `POST /api/rename` | Rename or move a file. |
-| `DELETE /api/notes/<path>` | Delete a file. |
+| `DELETE /api/notes/<path>` | Delete a file, or an empty folder. |
 | `GET /api/status` | Details of the synchronization. |
 
-Not possible: creating, renaming or deleting folders (a file creates its folders), paths
+Not possible: creating or renaming folders (a file creates its folders), paths
 with `.ob1`, ripgrep flags, and shell commands. Do not work around that.
 
 ## Paths

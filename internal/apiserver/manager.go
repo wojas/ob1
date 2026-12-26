@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -310,6 +311,11 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 
 func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMatch string) error {
 	if strings.TrimSpace(ifMatch) == "" {
+		if m.isFolder(vaultPath) { // which has no ETag
+			if err := m.deleteFolder(ctx, vaultPath); !errors.Is(err, syncengine.ErrIsFile) {
+				return err
+			}
+		}
 		m.logAction("delete_rejected", "path", vaultPath, "reason", "missing_if_match")
 		return errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE", "GET the file first and look at it, then retry the DELETE with the returned ETag or X-Ob1-ETag in If-Match.")
 	}
@@ -322,7 +328,7 @@ func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMat
 		return nil
 	})
 	if errors.Is(err, syncengine.ErrIsFolder) {
-		err = errHTTP(http.StatusConflict, "folder deletes are not supported", "Delete individual files instead; this API intentionally does not support folder deletion.")
+		err = errHTTP(http.StatusConflict, "path is a folder", "Nothing was changed. A folder has no ETag. If you mean to delete the folder, which is only possible if it is empty, send the DELETE without If-Match.")
 	}
 	if err != nil {
 		m.logger.Warn("api delete failed", "path", vaultPath, "error", err)
@@ -331,6 +337,29 @@ func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMat
 	}
 	m.logger.Info("api delete completed", "path", vaultPath)
 	m.logAction("delete_complete", "path", vaultPath)
+	return nil
+}
+
+// deleteFolder deletes an empty folder, see syncengine.Engine.DeleteFolder.
+func (m *Manager) deleteFolder(ctx context.Context, vaultPath string) error {
+	m.logAction("delete_folder_start", "path", vaultPath)
+	err := m.engine.DeleteFolder(ctx, vaultPath)
+	var full *syncengine.FolderNotEmptyError
+	if errors.As(err, &full) {
+		err = httpError{
+			status:  http.StatusConflict,
+			message: full.Error(),
+			hint:    "Nothing was changed. Only an empty folder can be deleted, and there is no recursive delete. GET /api/list?path=" + url.QueryEscape(vaultPath) + " lists what is in it. Do not delete notes just to get rid of the folder.",
+			extra:   map[string]any{"entries": full.Entries},
+		}
+	}
+	if err != nil {
+		m.logger.Warn("api folder delete failed", "path", vaultPath, "error", err)
+		m.logAction("delete_folder_error", "path", vaultPath, "error", err.Error())
+		return err
+	}
+	m.logger.Info("api folder delete completed", "path", vaultPath)
+	m.logAction("delete_folder_complete", "path", vaultPath)
 	return nil
 }
 

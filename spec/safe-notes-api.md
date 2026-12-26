@@ -308,8 +308,8 @@ folders get the NFC form of the requested name, inside the folder that exists.
 Other dot paths, such as `.obsidian/plugins/x/main.js`, can be read and written:
 agents need them to inspect and fix plugins and styles.
 
-Folders may be listed, but this API does not support folder writes, folder
-deletes, or folder renames.
+Folders may be listed, and deleted if they are empty, but this API does not support folder
+writes, recursive deletes, or folder renames.
 
 ## Endpoints
 
@@ -544,14 +544,22 @@ updated body
 
 ### `DELETE /api/notes/{path}`
 
-Deletes a vault file.
+Deletes a vault file, or an empty folder.
 
-- Requires exact `If-Match`.
+- A file requires exact `If-Match`.
 - `If-Match` accepts either the quoted `ETag` header value or the bare hash.
 - Missing `If-Match` returns `428 Precondition Required`.
 - Non-matching `If-Match` returns `412 Precondition Failed`.
 - Missing files return `404`.
-- Folder deletes are rejected.
+- A folder is only deleted if nothing is in it once everything that the server sent before is
+  known. Otherwise the reply is `409 Conflict`, with the number of files and folders in it,
+  at any depth, as `entries`. There is no recursive delete. A folder has no ETag, so the
+  request has no `If-Match`; with one, it returns `409`.
+- If another device adds a file to the folder in the same moment, that file stays. The API
+  sends a `push` with `folder` and `deleted` for the folder alone, and the official client
+  keeps a folder that has something in it.
+- Entries that the API left out because of their path, see "Path Rules", or that it cannot
+  decode, are not counted.
 - Successful deletes return `204 No Content`.
 
 ### `POST /api/append/{path}`
@@ -659,7 +667,8 @@ If-Match: "abc123..."
   differs only in letter case or Unicode form from another existing file, or both are the
   same path. A rename that changes only the letter case of the source is possible, on
   every filesystem.
-- Missing parent folders of the target are created. Empty folders are not removed.
+- Missing parent folders of the target are created. A folder that is empty
+  after that is not removed; `DELETE` does that.
 - Links to the note in other notes are not changed.
 - The reply has the `ETag` of the file and
 
@@ -823,6 +832,6 @@ and cannot overwrite each other.
 
 - Renaming folders, and updating links after a rename.
 - Folder creation as a standalone API.
-- Folder deletion.
+- Deletion of folders that are not empty.
 - Agent-facing websocket or SSE update stream.
 - Unauthenticated localhost access.

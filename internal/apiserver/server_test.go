@@ -143,21 +143,39 @@ func TestNotesAPIRequiresAuthAndEnforcesETags(t *testing.T) {
 	}
 }
 
-func TestFolderDeleteRejectedWithRecoverableHint(t *testing.T) {
+func TestDeleteFolder(t *testing.T) {
 	h := newAPIHarness(t, map[string][]byte{
-		"docs/readme.md": []byte("remote note\n"),
+		"docs/sub/readme.md": []byte("text"),
+		"a.md":               []byte("text"),
 	})
+	remove := func(path string, headers ...string) apiResponse {
+		all := map[string]string{"Authorization": "Bearer " + testAPIToken}
+		for i := 0; i < len(headers); i += 2 {
+			all[headers[i]] = headers[i+1]
+		}
+		return h.requestWithHeaders(http.MethodDelete, "/api/notes/"+path, nil, all)
+	}
+	remove("docs", "If-Match", etagOf("text")).require(t, http.StatusConflict, "path is a folder", "without If-Match")
+	remove("docs").require(t, http.StatusConflict, `"entries": 2`, "/api/list?path=docs")
+	remove("docs?recursive=true").require(t, http.StatusBadRequest, "unknown parameter")
+	remove("a.md").require(t, http.StatusPreconditionRequired)
+	remove("missing").require(t, http.StatusPreconditionRequired)
+	h.requireContents(map[string]string{"docs/sub/readme.md": "text", "a.md": "text"})
 
-	resp := h.requestWithHeaders(http.MethodDelete, "/api/notes/docs", nil, map[string]string{
-		"Authorization": "Bearer " + testAPIToken,
-		"If-Match":      "anything",
-	})
-	if resp.status != http.StatusConflict {
-		t.Fatalf("DELETE folder status=%d body=%s", resp.status, resp.body)
+	remove("docs/sub/readme.md", "If-Match", etagOf("text")).require(t, http.StatusNoContent)
+	remove("docs").require(t, http.StatusConflict, `"entries": 1`)
+	remove("docs/sub").require(t, http.StatusNoContent)
+	h.get("docs/sub").require(t, http.StatusNotFound)
+	remove("docs/").require(t, http.StatusNoContent)
+	if list := h.request(http.MethodGet, "/api/list", nil, testAPIToken); strings.Contains(list.body, "docs") {
+		t.Fatalf("listing %s", list.body)
 	}
-	if !strings.Contains(resp.body, "folder deletes are not supported") {
-		t.Fatalf("folder delete response should explain the unsupported operation: %s", resp.body)
+	if _, there := h.remote.Contents()["docs/"]; there {
+		t.Fatalf("the server has %v", h.remote.Contents())
 	}
+	// It can be created again.
+	h.put("docs/b.md", "x", nil).require(t, http.StatusOK)
+	h.requireContents(map[string]string{"docs/b.md": "x", "a.md": "text"})
 }
 
 func TestPutBelowExistingFileReturnsConflictHint(t *testing.T) {

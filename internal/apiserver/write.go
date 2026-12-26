@@ -262,7 +262,7 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, resume boo
 }
 
 func errFolderRename(folder string) error {
-	return errHTTP(http.StatusConflict, "folder renames are not supported", "Nothing was changed. Rename the files in the folder one by one; GET /api/list?path="+url.QueryEscape(folder)+" lists them. The empty folder remains.")
+	return errHTTP(http.StatusConflict, "folder renames are not supported", "Nothing was changed. Rename the files in the folder one by one; GET /api/list?path="+url.QueryEscape(folder)+" lists them. Then DELETE the empty folder.")
 }
 
 // errRename says which files there are after a rename that stopped halfway.
