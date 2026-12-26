@@ -32,6 +32,7 @@ func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 	var listenAddr string
 	var allowNonLoopback bool
 	var opts apiserver.Options
+	var logMaxMiB int64
 
 	cmd := &cobra.Command{
 		Use:   "api --listen HOST:PORT",
@@ -92,6 +93,10 @@ are not.
 			if opts.StaleAfter <= 0 {
 				return errors.New("--stale-after must be positive")
 			}
+			if logMaxMiB < 1 || logMaxMiB > 1<<20 || opts.Log.MaxFiles < 1 || opts.Log.MaxAge <= 0 {
+				return errors.New("--log-max-mib (at most 1048576), --log-max-files and --log-max-age must be positive")
+			}
+			opts.Log.MaxBytes = logMaxMiB << 20
 
 			logger := rt.NewLogger(*debug)
 			userState, err := rt.Store.Load()
@@ -144,6 +149,9 @@ are not.
 	cmd.Flags().StringVar(&listenAddr, "listen", "", "explicit HOST:PORT to listen on; loopback is required unless --allow-non-loopback is set")
 	cmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "allow binding the API server to a non-loopback host")
 	cmd.Flags().DurationVar(&opts.StaleAfter, "stale-after", 2*time.Minute, "report the state \"stale\" when the last sync is longer ago than this")
+	cmd.Flags().Int64Var(&logMaxMiB, "log-max-mib", 10, "start a new action log file at this size in MiB")
+	cmd.Flags().IntVar(&opts.Log.MaxFiles, "log-max-files", 10, "keep at most this many action log files")
+	cmd.Flags().DurationVar(&opts.Log.MaxAge, "log-max-age", 30*24*time.Hour, "delete action log files that were last written longer ago than this")
 	_ = cmd.MarkFlagRequired("listen")
 
 	return cmd

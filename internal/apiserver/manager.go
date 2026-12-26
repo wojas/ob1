@@ -30,15 +30,17 @@ type Manager struct {
 
 	journalStatus func() any
 
+	logLimits LogLimits
 	logMu     sync.Mutex
 	actionLog *slog.Logger
-	logFile   *os.File
+	logFile   *logFile
 }
 
 // Options are settings of the operator. Zero values mean the defaults.
 type Options struct {
 	// StaleAfter is how long after the last sync the state becomes "stale".
 	StaleAfter time.Duration
+	Log        LogLimits
 }
 
 // NewManager returns a manager for the vault that is set up in root.
@@ -50,6 +52,8 @@ func NewManager(root string, logger *slog.Logger, userToken string, vaultState v
 	m := &Manager{
 		logsDir: filepath.Join(cacheDir, logsDirName),
 		logger:  logger,
+
+		logLimits: opts.Log,
 	}
 	m.config = syncengine.Config{
 		Dir:        cacheDir,
@@ -266,19 +270,9 @@ func (m *Manager) CacheFilesDir() string {
 }
 
 func (m *Manager) openActionLog() error {
-	if err := os.MkdirAll(m.logsDir, dirPerm); err != nil {
-		return fmt.Errorf("create api cache logs directory: %w", err)
-	}
-
-	logName := "actions-" + time.Now().UTC().Format("20060102T150405.000000000Z") + ".jsonl"
-	logPath := filepath.Join(m.logsDir, logName)
-	file, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
+	file, err := openLogFile(m.logsDir, m.logLimits)
 	if err != nil {
-		return fmt.Errorf("create api action log: %w", err)
-	}
-	if err := file.Chmod(filePerm); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("chmod api action log: %w", err)
+		return err
 	}
 
 	m.logMu.Lock()
@@ -288,7 +282,7 @@ func (m *Manager) openActionLog() error {
 	}))
 	m.logMu.Unlock()
 
-	m.logger.Info("api action log opened", "path", logPath)
+	m.logger.Info("api action log opened", "path", file.Name())
 	return nil
 }
 
