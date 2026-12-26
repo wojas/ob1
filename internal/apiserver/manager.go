@@ -344,8 +344,7 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 			return errHTTP(http.StatusPreconditionFailed, "If-None-Match: * was sent but the file exists", "Choose another path, or GET the file and retry the PUT with its ETag in If-Match instead of If-None-Match.").
 				tools("the note exists", "Nothing was changed. Choose another path, or read_note and then use edit_note or append_to_note on the existing note.")
 		case !hasIfMatch:
-			return errHTTP(http.StatusPreconditionRequired, "If-Match is required for existing files", "GET the file first, then retry the PUT with the returned ETag or X-Ob1-ETag in If-Match.").
-				tools("version is required", "Nothing was changed. Use read_note first, and give the version that it returns.")
+			return errVersionRequired()
 		case !ifMatchContains(ifMatch, quoteETag(current.Hash)):
 			return errStale(current, "Refetch the file, merge your intended change with the latest body, then retry with the new ETag.", "Nothing was changed. Use read_note again, make your change to the text that is there now, and give its new version. edit_note does not need a version.")
 		case len(body) == 0 && !allowEmpty && current.Hash != emptyHash:
@@ -432,6 +431,11 @@ func (m *Manager) deleteFolder(ctx context.Context, vaultPath string) error {
 	m.logger.Info("api folder delete completed", "path", vaultPath)
 	m.logAction("delete_folder_complete", "path", vaultPath)
 	return nil
+}
+
+func errVersionRequired() error {
+	return errHTTP(http.StatusPreconditionRequired, "If-Match is required for existing files", "GET the file first, then retry the PUT with the returned ETag or X-Ob1-ETag in If-Match.").
+		tools("version is required", "Nothing was changed. Use read_note first, and give the version that it returns.")
 }
 
 func errStale(current *syncengine.Version, hint string, toolHint string) error {

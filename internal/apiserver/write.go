@@ -44,6 +44,9 @@ func errBody(err error, hint string) error {
 	return errHTTP(http.StatusBadRequest, "invalid request body: "+err.Error(), hint)
 }
 
+// pendingHint is for a change that is stored, but not in the mirror.
+const pendingHint = "The file is stored in the vault. Do not send it again. Reading and searching show the previous version until the local copy is repaired, which happens automatically."
+
 // writeStored reports a file that the server has stored. payload gets the fields
 // that all kinds of writes have.
 func writeStored(w http.ResponseWriter, result syncengine.PutResult, payload map[string]any) {
@@ -52,7 +55,7 @@ func writeStored(w http.ResponseWriter, result syncengine.PutResult, payload map
 	payload["size"] = result.Size
 	if result.MirrorPending {
 		payload["mirror"] = "pending"
-		payload["hint"] = "The file is stored in the vault. Do not send it again. Reading and searching show the previous version until the local copy is repaired, which happens automatically."
+		payload["hint"] = pendingHint
 	}
 	if over := result.Overwrote; over != nil {
 		payload["overwrote"] = overwroteReply(over, overwroteHint(over, result.Path))

@@ -36,6 +36,7 @@ type Server struct {
 	authToken string
 	manager   *Manager
 	logger    *slog.Logger
+	mcp       http.Handler
 }
 
 type EntryDTO struct {
@@ -85,11 +86,13 @@ func (r *statusRecorder) Write(body []byte) (int, error) {
 }
 
 func NewServer(authToken string, manager *Manager, logger *slog.Logger) *Server {
-	return &Server{
+	s := &Server{
 		authToken: authToken,
 		manager:   manager,
 		logger:    logger,
 	}
+	s.mcp = s.newMCPHandler()
+	return s
 }
 
 func (s *Server) Handler() http.Handler {
@@ -103,6 +106,14 @@ func (s *Server) Handler() http.Handler {
 			}
 			s.logger.Info("api request completed", "method", r.Method, "path", r.URL.Path, "status", status, "bytes", recorder.bytes, "duration", time.Since(started))
 		}()
+		if r.URL.Path == mcpPath {
+			if !localOrigin(r) {
+				writeError(recorder, http.StatusForbidden, "requests from this origin are not allowed", "Only programs, and web pages of this machine, may use the MCP server.")
+				return
+			}
+			s.withAuth(s.mcp.ServeHTTP)(recorder, r)
+			return
+		}
 		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
 			s.withAuth(s.handleAPI)(recorder, r)
 			return
