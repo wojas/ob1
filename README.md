@@ -14,7 +14,7 @@ Built in Go. Supports end-to-end encrypted vaults.
 go install github.com/wojas/ob1/cmd/ob1@latest
 ```
 
-Requires Go 1.25 or later.
+Requires Go 1.26 or later.
 
 ## Quick start
 
