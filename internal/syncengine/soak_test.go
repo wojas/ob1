@@ -180,9 +180,14 @@ func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe fu
 					return errStale
 				}
 				var err error
-				if r.IntN(4) == 0 {
+				switch r.IntN(8) {
+				case 0, 1:
 					err = h.engine.Delete(h.ctx, path, check)
-				} else {
+				case 2:
+					_, err = h.engine.Rename(h.ctx, path, random(r), check)
+				case 3:
+					_, err = h.engine.Append(h.ctx, path, body(r), AppendOptions{}, anything)
+				default:
 					_, err = h.engine.Put(h.ctx, path, body(r), check)
 				}
 				count(classify(t, err))
@@ -216,6 +221,8 @@ func classify(t *testing.T, err error) string {
 		parent   *ParentIsFileError
 		refused  *remotelist.RefusedError
 		other    *OtherNameError
+		busy     *ContendedError
+		missing  *NotMirroredError
 	)
 	switch {
 	case err == nil:
@@ -226,6 +233,12 @@ func classify(t *testing.T, err error) string {
 		return "unknown"
 	case errors.As(err, &refused):
 		return "refused"
+	case errors.As(err, &busy):
+		return "contended"
+	case errors.As(err, &missing):
+		return "not mirrored"
+	case errors.Is(err, ErrTargetExists), errors.Is(err, ErrSamePath):
+		return "conflict"
 	case errors.As(err, &parent), errors.As(err, &other), errors.Is(err, ErrIsFolder), errors.Is(err, os.ErrNotExist), errors.Is(err, errStale):
 		return "conflict"
 	}

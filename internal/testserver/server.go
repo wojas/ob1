@@ -69,6 +69,7 @@ type Server struct {
 	hook       Hook
 	noEcho     bool
 	garbled    map[string]bool // see SetGarbled
+	fullRename bool            // see SetRenameNeedsBody
 	accepted   int
 	clients    map[*client]bool // open connections; true once subscribed to live events
 
@@ -128,6 +129,7 @@ type pushRequest struct {
 
 type pendingUpload struct {
 	path     string
+	related  string
 	ctime    int64
 	mtime    int64
 	size     int64
@@ -349,7 +351,7 @@ func (s *Server) Contents() map[string]string {
 // connections receive a push event.
 func (s *Server) SetFileBody(filePath string, body []byte) error {
 	now := time.Now().UTC().UnixMilli()
-	return s.putFile(nil, filePath, body, now, now)
+	return s.putFile(nil, filePath, body, now, now, "")
 }
 
 // RenameFile renames a file as another device would: a push for the new path
@@ -729,6 +731,7 @@ func (s *Server) handlePushStart(c *client, decodedPath string, req pushRequest)
 		return nil, c.sendJSON(map[string]any{"res": "ok"})
 	}
 
+	related := ""
 	if req.RelatedPath != nil && strings.TrimSpace(*req.RelatedPath) != "" {
 		decodedRelatedPath, err := vaultcrypto.DecodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, *req.RelatedPath)
 		if err != nil {
@@ -738,10 +741,16 @@ func (s *Server) handlePushStart(c *client, decodedPath string, req pushRequest)
 		if normalizedRelatedPath == "" {
 			return nil, errors.New("invalid related path")
 		}
-		if err := s.copyFileFromRelatedPath(c, normalizedRelatedPath, normalized, req.CTime, req.MTime); err != nil {
-			return nil, err
+		s.mu.Lock()
+		related = normalizedRelatedPath
+		copyBody := !s.fullRename || req.Pieces == 0
+		s.mu.Unlock()
+		if copyBody {
+			if err := s.copyFileFromRelatedPath(c, normalizedRelatedPath, normalized, req.CTime, req.MTime); err != nil {
+				return nil, err
+			}
+			return nil, c.sendJSON(map[string]any{"res": "ok"})
 		}
-		return nil, c.sendJSON(map[string]any{"res": "ok"})
 	}
 
 	if req.Size > s.perFileMax {
@@ -758,12 +767,13 @@ func (s *Server) handlePushStart(c *client, decodedPath string, req pushRequest)
 	}
 
 	upload := pendingUpload{
-		path:   normalized,
-		ctime:  req.CTime,
-		mtime:  req.MTime,
-		size:   req.Size,
-		pieces: req.Pieces,
-		hash:   decodedHash,
+		path:    normalized,
+		related: related,
+		ctime:   req.CTime,
+		mtime:   req.MTime,
+		size:    req.Size,
+		pieces:  req.Pieces,
+		hash:    decodedHash,
 	}
 	if req.Pieces == 0 {
 		if err := s.finishUpload(c, upload); err != nil {
@@ -791,7 +801,7 @@ func (s *Server) finishUpload(c *client, upload pendingUpload) error {
 		return errors.New("hash mismatch")
 	}
 
-	return s.putFile(c, upload.path, body, upload.ctime, upload.mtime)
+	return s.putFile(c, upload.path, body, upload.ctime, upload.mtime, upload.related)
 }
 
 // replay sends the state after the cursor, then ready, and subscribes c to live
@@ -909,7 +919,7 @@ func (s *Server) encodePush(current *entry) (pushEnvelope, error) {
 	return payload, nil
 }
 
-func (s *Server) putFile(from *client, filePath string, body []byte, ctime int64, mtime int64) error {
+func (s *Server) putFile(from *client, filePath string, body []byte, ctime int64, mtime int64, relatedPath string) error {
 	normalized := normalizePath(filePath)
 	if normalized == "" {
 		return errors.New("invalid path")
@@ -934,10 +944,11 @@ func (s *Server) putFile(from *client, filePath string, body []byte, ctime int64
 	}
 
 	return s.commitLocked(from, &entry{
-		Path:  normalized,
-		Body:  append([]byte(nil), body...),
-		CTime: ctime,
-		MTime: mtime,
+		Path:        normalized,
+		RelatedPath: relatedPath,
+		Body:        append([]byte(nil), body...),
+		CTime:       ctime,
+		MTime:       mtime,
 	})
 }
 

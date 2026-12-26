@@ -101,6 +101,24 @@ func (s *Server) SetGarbled(filePath string, garbled bool) {
 	s.garbled[normalizePath(filePath)] = garbled
 }
 
+// SetRenameNeedsBody makes the server ask for the body of a file that is pushed
+// with a relatedpath, instead of taking that of the related path.
+func (s *Server) SetRenameNeedsBody(needed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fullRename = needed
+}
+
+// RelatedPath returns the relatedpath of the newest revision of a path.
+func (s *Server) RelatedPath(filePath string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current := s.latest[normalizePath(filePath)]; current != nil {
+		return current.RelatedPath
+	}
+	return ""
+}
+
 // Connections returns how many websocket connections were accepted so far, and
 // how many are subscribed to live events now.
 func (s *Server) Connections() (accepted int, live int) {
