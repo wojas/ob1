@@ -232,28 +232,56 @@ func (st *state) find(vaultPath string) *entry {
 }
 
 // alike returns another existing path that people and many filesystems cannot
-// tell from vaultPath, because only letter case or the Unicode form differ.
-func (st *state) alike(vaultPath string) string {
+// tell from vaultPath, because only letter case or the Unicode form differ. It
+// does not return except.
+func (st *state) alike(vaultPath string, except string) string {
 	rules := NameRules{FoldsCase: true, FoldsUnicode: true}
 	found, want := "", rules.key(vaultPath)
 	for _, ent := range st.entries {
-		if ent.path != vaultPath && !ent.remote.deleted && (found == "" || ent.path < found) && rules.key(ent.path) == want {
+		if ent.path == vaultPath || ent.path == except || ent.remote.deleted || found != "" && ent.path > found {
+			continue
+		}
+		if rules.key(ent.path) == want {
 			found = ent.path
 		}
 	}
 	return found
 }
 
-// place returns the path to use for a request path: that of the existing entry,
-// or for a new one the NFC form in the existing parent folder.
-func (st *state) place(vaultPath string) string {
-	if ent := st.find(vaultPath); ent != nil {
-		return ent.path
+func (st *state) exists(vaultPath string) bool {
+	known := st.entries[vaultPath]
+	return known != nil && !known.remote.deleted
+}
+
+// target returns the path that a write to vaultPath changes: vaultPath itself if
+// it exists, or for a new file the NFC form in the existing parent folder. It
+// fails if there is another path like it. The path moving does not count, because
+// it is about to be renamed to vaultPath.
+func (st *state) target(vaultPath string, moving string) (string, error) {
+	if st.exists(vaultPath) {
+		return vaultPath, nil
+	}
+	if other := st.alike(vaultPath, moving); other != "" {
+		return "", &OtherNameError{Path: vaultPath, Existing: other}
 	}
 	slash := strings.LastIndexByte(vaultPath, '/')
 	name := norm.NFC.String(vaultPath[slash+1:])
 	if slash < 0 {
+		return name, nil
+	}
+	return st.place(vaultPath[:slash]) + "/" + name, nil
+}
+
+// place returns the path of a folder for a new file: that of the existing one in
+// any Unicode form, or else the NFC form in its own parent.
+func (st *state) place(folder string) string {
+	if ent := st.find(folder); ent != nil {
+		return ent.path
+	}
+	slash := strings.LastIndexByte(folder, '/')
+	name := norm.NFC.String(folder[slash+1:])
+	if slash < 0 {
 		return name
 	}
-	return st.place(vaultPath[:slash]) + "/" + name
+	return st.place(folder[:slash]) + "/" + name
 }

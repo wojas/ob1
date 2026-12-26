@@ -52,13 +52,18 @@ func (e *Engine) Put(ctx context.Context, path string, body []byte, check Check)
 	if err != nil {
 		return PutResult{}, err
 	}
-	result := PutResult{Path: target, Hash: hash}
-	if err := e.install(target, 0, body); err != nil {
-		e.logger.Warn("stored a file on the server, but not in the mirror", "path", target, "error", err)
-		e.action("put_mirror_error", "path", target, "error", err.Error())
-		result.MirrorPending = true
+	return PutResult{Path: target, Hash: hash, Size: int64(len(body)), MirrorPending: !e.keep(target, body)}, nil
+}
+
+// keep puts a body that the server has stored in the mirror. If it reports false,
+// the worker does that later.
+func (e *Engine) keep(path string, body []byte) bool {
+	err := e.install(path, 0, body)
+	if err != nil {
+		e.logger.Warn("stored a file on the server, but not in the mirror", "path", path, "error", err)
+		e.action("put_mirror_error", "path", path, "error", err.Error())
 	}
-	return result, nil
+	return err == nil
 }
 
 // Delete deletes a file. It fails with os.ErrNotExist if there is none.
@@ -129,29 +134,16 @@ func (e *Engine) send(ctx context.Context, path string, want version, body []byt
 	}
 
 	// Encrypt first, to have nothing slow between the check and the upload.
-	encrypted, err := s.codec.EncryptBody(body)
+	encrypted, err := s.encrypt(path, body)
 	if err != nil {
-		return "", fmt.Errorf("encrypt %q: %w", path, err)
+		return "", err
 	}
-	if int64(len(encrypted)) > s.fileMax {
-		return "", &TooLargeError{Size: int64(len(encrypted)), Limit: s.fileMax}
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, e.cfg.WriteWait)
-	err = s.acquire(waitCtx)
-	cancel()
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", e.notReady("the connection is busy or was lost: " + err.Error())
+	if err := e.take(ctx, s); err != nil {
+		return "", err
 	}
 	defer s.release()
-	if err := s.ping(ctx); err != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", e.notReady(err.Error())
+	if err := e.barrier(ctx, s); err != nil {
+		return "", err
 	}
 
 	// Each round creates one missing parent folder; the last one does the write.
@@ -163,36 +155,12 @@ func (e *Engine) send(ctx context.Context, path string, want version, body []byt
 		if own == nil {
 			return target, nil // the server has this version already
 		}
-		var req remotelist.PushRequest
-		var payload []byte
-		switch {
-		case own.want.folder:
-			req, err = s.codec.FolderPush(own.path)
-		case own.want.deleted:
-			req, err = s.codec.DeletePush(own.path, own.want.ctime, own.want.mtime)
-		default:
-			payload = encrypted
-			req, err = s.codec.FilePush(own.path, own.want.hash, len(encrypted), own.want.ctime, own.want.mtime)
-		}
-		if err != nil {
-			return "", err
-		}
-		// Nobody waits for the result any more. A push that was sent is not given
-		// up like this, because its outcome would be unknown.
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		e.action("push", "path", own.path, "folder", own.want.folder, "deleted", own.want.deleted, "bytes", len(payload))
-		err = s.push(req, payload, func() bool { return e.isOvertaken(own) })
-		if err == nil {
-			e.confirm(own)
+		if err = e.push(ctx, s, own, "", encrypted); err == nil {
 			if own.path == target {
 				return target, nil
 			}
 			continue
 		}
-
-		e.action("push_error", "path", own.path, "error", err.Error())
 		var lost *lostError
 		switch {
 		case errors.Is(err, errOvertaken):
@@ -204,11 +172,86 @@ func (e *Engine) send(ctx context.Context, path string, want version, body []byt
 			return "", e.notReady("connection lost before the upload: " + err.Error())
 		case errors.As(err, &lost):
 			return "", &UnknownOutcomeError{Err: err, Timeout: lost.timeout}
+		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+			return "", err // it was not sent
 		default:
 			return "", fmt.Errorf("server refused to change %q: %w", own.path, err)
 		}
 	}
 	return "", e.notReady("the parent folders keep changing")
+}
+
+// push sends the registered change, and makes it part of the state when the
+// server has acknowledged it. A file with a renamedFrom continues the history of
+// that path, if the server supports that. encrypted is the body of a file.
+//
+// The error of ctx means that nothing was sent, because nobody waits for the
+// result any more. A push that was sent is not given up, because its outcome would
+// be unknown. See session.push for the other errors.
+func (e *Engine) push(ctx context.Context, s *session, own *ownWrite, renamedFrom string, encrypted []byte) error {
+	var req remotelist.PushRequest
+	var payload []byte
+	var err error
+	switch {
+	case own.want.folder:
+		req, err = s.codec.FolderPush(own.path)
+	case own.want.deleted:
+		req, err = s.codec.DeletePush(own.path, own.want.ctime, own.want.mtime)
+	case renamedFrom != "":
+		payload = encrypted
+		req, err = s.codec.RenamePush(renamedFrom, own.path, own.want.hash, len(encrypted), own.want.ctime, own.want.mtime)
+	default:
+		payload = encrypted
+		req, err = s.codec.FilePush(own.path, own.want.hash, len(encrypted), own.want.ctime, own.want.mtime)
+	}
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.action("push", "path", own.path, "folder", own.want.folder, "deleted", own.want.deleted, "renamed_from", renamedFrom, "bytes", len(payload))
+	if err := s.push(req, payload, func() bool { return e.isOvertaken(own) }); err != nil {
+		e.action("push_error", "path", own.path, "error", err.Error())
+		return err
+	}
+	e.confirm(own)
+	return nil
+}
+
+func (s *session) encrypt(path string, body []byte) ([]byte, error) {
+	encrypted, err := s.codec.EncryptBody(body)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt %q: %w", path, err)
+	}
+	if int64(len(encrypted)) > s.fileMax {
+		return nil, &TooLargeError{Size: int64(len(encrypted)), Limit: s.fileMax}
+	}
+	return encrypted, nil
+}
+
+// take waits for the connection. The caller releases it.
+func (e *Engine) take(ctx context.Context, s *session) error {
+	waitCtx, cancel := context.WithTimeout(ctx, e.cfg.WriteWait)
+	defer cancel()
+	if err := s.acquire(waitCtx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return e.notReady("the connection is busy or was lost: " + err.Error())
+	}
+	return nil
+}
+
+// barrier returns when everything that the server sent before is known.
+func (e *Engine) barrier(ctx context.Context, s *session) error {
+	if err := s.ping(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return e.notReady(err.Error())
+	}
+	return nil
 }
 
 // admit checks a write against the current state and registers the next change
@@ -219,14 +262,8 @@ func (e *Engine) admit(path string, want version, check Check) (target string, o
 	defer e.mu.Unlock()
 	e.finishLocked()
 
-	target = path
-	if known := e.state.entries[path]; known == nil || known.remote.deleted {
-		if other := e.state.alike(path); other != "" {
-			return "", nil, &OtherNameError{Path: path, Existing: other}
-		}
-		if !want.deleted {
-			target = e.state.place(path)
-		}
+	if target, err = e.state.target(path, ""); err != nil {
+		return "", nil, err
 	}
 	if err := CheckPath(target); err != nil {
 		return "", nil, err
@@ -248,14 +285,8 @@ func (e *Engine) admit(path string, want version, check Check) (target string, o
 			return "", nil, os.ErrNotExist
 		}
 	} else {
-		for _, parent := range parents(target) {
-			known := e.state.entries[parent]
-			switch {
-			case known != nil && known.remote.isFile():
-				return "", nil, &ParentIsFileError{Parent: parent}
-			case missing == "" && (known == nil || known.remote.deleted):
-				missing = parent
-			}
+		if missing, err = e.missingParentLocked(target); err != nil {
+			return "", nil, err
 		}
 		want.mtime = time.Now().UnixMilli()
 		if want.ctime <= 0 {
@@ -276,6 +307,21 @@ func (e *Engine) admit(path string, want version, check Check) (target string, o
 	}
 	e.own = own
 	return target, own, nil
+}
+
+// missingParentLocked returns the first parent folder of a path that has to be
+// created.
+func (e *Engine) missingParentLocked(path string) (missing string, err error) {
+	for _, parent := range parents(path) {
+		known := e.state.entries[parent]
+		switch {
+		case known != nil && known.remote.isFile():
+			return "", &ParentIsFileError{Parent: parent}
+		case missing == "" && (known == nil || known.remote.deleted):
+			missing = parent
+		}
+	}
+	return missing, nil
 }
 
 func (e *Engine) isOvertaken(own *ownWrite) bool {

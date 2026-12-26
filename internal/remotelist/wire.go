@@ -239,6 +239,21 @@ func (c Codec) FilePush(filePath string, hash string, encryptedSize int, ctime i
 	}, nil
 }
 
+// RenamePush is FilePush for a file that moves from another path with an unchanged
+// body. The official client sends the same. The old path has to be deleted after it.
+func (c Codec) RenamePush(from string, to string, hash string, encryptedSize int, ctime int64, mtime int64) (PushRequest, error) {
+	req, err := c.FilePush(to, hash, encryptedSize, ctime, mtime)
+	if err != nil {
+		return PushRequest{}, err
+	}
+	related, err := c.encodeMetadata(from)
+	if err != nil {
+		return PushRequest{}, fmt.Errorf("encode file path %q: %w", from, err)
+	}
+	req.RelatedPath = &related
+	return req, nil
+}
+
 func (c Codec) FolderPush(folderPath string) (PushRequest, error) {
 	encodedPath, err := c.encodeMetadata(folderPath)
 	if err != nil {

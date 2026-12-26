@@ -64,6 +64,8 @@ type Engine struct {
 	lastScan     time.Time
 	scanErr      string
 
+	appends appendRecords // only used by the holder of writing
+
 	own     *ownWrite
 	changes []Change // not yet passed to the observer
 
@@ -111,6 +113,7 @@ func New(cfg Config) *Engine {
 		needFull:   true,
 		failing:    make(map[string]bool),
 		undecoded:  make(map[int64]string),
+		appends:    appendRecords{byKey: make(map[string]*appendRecord)},
 		stopping:   make(chan struct{}),
 		notified:   make(chan struct{}),
 		writing:    make(chan struct{}, 1),

@@ -46,6 +46,7 @@ type Check func(current *Version) error
 type PutResult struct {
 	Path string
 	Hash string
+	Size int64
 	// MirrorPending says that Read does not return it yet, because writing the
 	// local copy failed. The engine repairs that by itself.
 	MirrorPending bool
@@ -77,6 +78,19 @@ type OtherNameError struct {
 
 func (e *OtherNameError) Error() string {
 	return fmt.Sprintf("%q does not exist, but %q does, which differs only in letter case or Unicode form", e.Path, e.Existing)
+}
+
+// ErrNotText is returned by Append for a file that is not valid UTF-8.
+var ErrNotText = errors.New("file is not UTF-8 text")
+
+// ContendedError means that other devices kept changing the file, so that nothing
+// was written.
+type ContendedError struct {
+	Path string
+}
+
+func (e *ContendedError) Error() string {
+	return fmt.Sprintf("other devices keep changing %q", e.Path)
 }
 
 // TooLargeError is returned by Put. Both sizes count encrypted bytes.
