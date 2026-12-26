@@ -243,25 +243,111 @@ func TestForeignChangesBetweenScans(t *testing.T) {
 	}
 }
 
+// Whatever comes to be at the path of the mirror while the engine runs is not
+// touched, and neither is the mirror, until that is back.
 func TestReplacedMirrorFolder(t *testing.T) {
-	h := newVisibleHarness(t, map[string]string{"a.md": "a", "dir/b.md": "b"}, nil)
-	dir := h.engine.FilesDir()
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatal(err)
+	// The mirror is in base/data/mirror. The result puts it back.
+	replace := map[string]func(t *testing.T, base string) func(){
+		"removed": func(t *testing.T, base string) func() {
+			must(t, os.Rename(base+"/data/mirror", base+"/away"))
+			return func() { must(t, os.Rename(base+"/away", base+"/data/mirror")) }
+		},
+		"swapped": func(t *testing.T, base string) func() {
+			must(t, os.Rename(base+"/data/mirror", base+"/away"))
+			must(t, os.Rename(base+"/own/mirror", base+"/data/mirror"))
+			return func() {
+				must(t, os.Rename(base+"/data/mirror", base+"/own/mirror"))
+				must(t, os.Rename(base+"/away", base+"/data/mirror"))
+			}
+		},
+		"empty": func(t *testing.T, base string) func() {
+			must(t, os.Rename(base+"/data/mirror", base+"/away"))
+			must(t, os.Mkdir(base+"/data/mirror", 0o755))
+			return func() {
+				must(t, os.Remove(base+"/data/mirror")) // fails if there is something in it
+				must(t, os.Rename(base+"/away", base+"/data/mirror"))
+			}
+		},
+		"link": func(t *testing.T, base string) func() {
+			must(t, os.Rename(base+"/data/mirror", base+"/away"))
+			must(t, os.Symlink(base+"/own/mirror", base+"/data/mirror"))
+			return func() {
+				must(t, os.Remove(base+"/data/mirror"))
+				must(t, os.Rename(base+"/away", base+"/data/mirror"))
+			}
+		},
+		"link instead of the parent folder": func(t *testing.T, base string) func() {
+			must(t, os.Rename(base+"/data", base+"/away"))
+			must(t, os.Symlink("own", base+"/data"))
+			return func() {
+				must(t, os.Remove(base+"/data"))
+				must(t, os.Rename(base+"/away", base+"/data"))
+			}
+		},
 	}
-	h.eventually("the files are back", func() bool { return h.diff() == "" })
-	if err := os.Rename(dir, dir+".moved"); err != nil {
-		t.Fatal(err)
+	for name, replace := range replace {
+		t.Run(name, func(t *testing.T) {
+			lt := newLocationTest(t, "data/mirror")
+			lt.mkdir("data")
+			lt.write("own/mirror/thesis.md", "mine")
+			lt.write("own/mirror/Photos/1.jpg", "photo")
+			lt.write("own/mirror/a.md", "my own a")
+			lt.mkdir("own/mirror/New project/src")
+			lt.start()
+			lt.sync()
+			lt.waitForScan()
+			lt.engine.mirrorMu.Lock() // so that the engine does not see half of it
+			putBack := replace(t, lt.base)
+			lt.engine.mirrorMu.Unlock()
+			before := lt.tree("vault")
+
+			pulls := lt.countOps("pull")
+			lt.setRemote("a.md", "a2")
+			lt.setRemote("new.md", "new")
+			must(t, lt.server.DeleteFile("dir/b.md"))
+			lt.put2("api.md", "stored")
+			lt.waitForScan()
+			lt.sync()
+			lt.waitForScan()
+			status := lt.engine.Status()
+			if status.State != StateMirrorError || !strings.Contains(status.MirrorError, "mirror folder") || status.ScanError == "" || status.ForeignCount != 0 || pulls() != 0 {
+				t.Fatalf("%d downloads, status %+v", pulls(), status)
+			}
+			if after := lt.tree("vault"); after != before {
+				t.Fatalf("files before:\n%s\nafter:\n%s", before, after)
+			}
+
+			lt.engine.mirrorMu.Lock()
+			putBack()
+			lt.engine.mirrorMu.Unlock()
+			lt.eventually("it goes on", func() bool { return lt.diff() == "" && lt.engine.Status().State == StateLive })
+			if pulls() != 3 {
+				t.Fatalf("%d downloads", pulls())
+			}
+			lt.requireRejected(map[string]string{})
+		})
 	}
-	h.put("c.md", "c")
-	h.eventually("the files are back again", func() bool { return h.diff() == "" })
-	if err := os.WriteFile(filepath.Join(dir+".moved", "note.md"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	h.waitForScan()
-	if _, err := os.Stat(filepath.Join(dir+".moved", "note.md")); err != nil {
-		t.Fatalf("the folder that was moved away is still in use: %v", err)
-	}
+
+	t.Run("the parent folder is moved, with a link to it", func(t *testing.T) {
+		lt := newLocationTest(t, "data/mirror")
+		lt.mkdir("data")
+		lt.start()
+		lt.sync()
+		lt.engine.mirrorMu.Lock()
+		lt.move("data", "data2")
+		lt.link("data2", "data")
+		lt.engine.mirrorMu.Unlock()
+		lt.setRemote("a.md", "a2")
+		lt.eventually("it goes on", func() bool { return lt.diff() == "" })
+	})
+
+	t.Run("in the cache directory", func(t *testing.T) {
+		lt := newLocationTest(t, "")
+		lt.start()
+		lt.sync()
+		must(t, os.RemoveAll(lt.engine.FilesDir()))
+		lt.eventually("the files are back", func() bool { return lt.diff() == "" })
+	})
 }
 
 // After a crash the index does not know the last downloads. They are not foreign,

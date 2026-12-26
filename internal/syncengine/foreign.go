@@ -104,6 +104,9 @@ func (e *Engine) makeWay(ent *entry, hash string) error {
 // holds mirrorMu.
 func (e *Engine) removeCopy(ent *entry, side bool) error {
 	if !side {
+		if err := e.mirror.check(); err != nil {
+			return err
+		}
 		if e.mirror.isFolder(ent.path) {
 			return nil // not the copy; the next scan looks at it
 		}
@@ -142,7 +145,7 @@ func (e *Engine) takeOver(path string) bool {
 	remote := ent.remote
 	possible := ent.outdated() && remote.hash != "" && ent.copy.hash == "" && !e.state.collides(ent) && e.state.slots[ent.key] == ""
 	e.mu.Unlock()
-	if !possible {
+	if !possible || e.mirror.check() != nil {
 		return false
 	}
 	modified, err := e.mirror.verify(ent.path, false, remote.hash)
@@ -225,7 +228,9 @@ func (e *Engine) scan() {
 func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 	e.mirrorMu.Lock()
 	defer e.mirrorMu.Unlock()
-	if err := e.mirror.reopen(); err != nil {
+	err := e.mirror.check()
+	e.mirrorSeen(err)
+	if err != nil {
 		return nil, err
 	}
 	root := e.mirror.files.Load()
@@ -258,7 +263,7 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 	var problems []error
 	complete := true
 	present := make(map[string]bool)
-	err := fs.WalkDir(root.FS(), ".", func(name string, item fs.DirEntry, err error) error {
+	err = fs.WalkDir(root.FS(), ".", func(name string, item fs.DirEntry, err error) error {
 		if err != nil {
 			complete = false
 			problems = append(problems, err)

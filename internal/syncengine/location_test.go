@@ -1,11 +1,13 @@
 package syncengine
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,13 +61,16 @@ func (lt *locationTest) move(from string, to string) {
 	}
 }
 
-// tree describes every file below base.
-func (lt *locationTest) tree() string {
+// tree describes every file below base, except for some names in base.
+func (lt *locationTest) tree(except ...string) string {
 	lt.t.Helper()
 	var out strings.Builder
 	err := filepath.WalkDir(lt.base, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if rel, _ := filepath.Rel(lt.base, name); slices.Contains(except, rel) {
+			return fs.SkipDir
 		}
 		body := ""
 		if entry.Type().IsRegular() {
@@ -153,9 +158,6 @@ func TestMirrorFoldersThatAreRefused(t *testing.T) {
 				lt.cfg.MirrorDir = tc.dir
 			}
 			lt.requireRefused(tc.want)
-			if tc.name == "folder without files" {
-				return
-			}
 			// The confirmation of a move allows none of this.
 			lt.cfg.MirrorMoved = true
 			if tc.want == "is not empty" {
@@ -293,6 +295,132 @@ func TestMovingTheMirror(t *testing.T) {
 	if _, err := os.Stat(lt.path(inside + "/a.md")); err != nil {
 		t.Fatalf("the old mirror is gone: %v", err)
 	}
+}
+
+func (lt *locationTest) claim() claim {
+	lt.t.Helper()
+	var out claim
+	body, err := os.ReadFile(filepath.Join(lt.cfg.Dir, claimFileName))
+	if err == nil {
+		err = json.Unmarshal(body, &out)
+	}
+	must(lt.t, err)
+	return out
+}
+
+func (lt *locationTest) setClaim(c claim) {
+	lt.t.Helper()
+	body, err := json.Marshal(c)
+	must(lt.t, err)
+	must(lt.t, os.WriteFile(filepath.Join(lt.cfg.Dir, claimFileName), body, 0o600))
+}
+
+// copyMirror replaces the mirror by a copy, which is another folder.
+func (lt *locationTest) copyMirror() {
+	lt.t.Helper()
+	must(lt.t, os.CopyFS(lt.path("copy"), os.DirFS(lt.path("mirror"))))
+	lt.move("mirror", "original")
+	lt.move("copy", "mirror")
+}
+
+// Another folder can be at the place of the mirror when the engine starts.
+func TestAnotherFolderAtThePlaceOfTheMirror(t *testing.T) {
+	if info, err := os.Stat("."); err != nil || folderIDOf(info) == nil {
+		t.Skip("folders have no identity here")
+	}
+	// These change what is there after a first run.
+	own := func(lt *locationTest) {
+		lt.move("mirror", "original")
+		lt.write("mirror/thesis.md", "mine")
+		lt.write("mirror/Photos/1.jpg", "photo")
+		lt.mkdir("mirror/New project/src")
+	}
+	emptyFolders := func(lt *locationTest) {
+		lt.copyMirror()
+		lt.mkdir("mirror/New project/src")
+	}
+	changed := func(lt *locationTest) {
+		lt.copyMirror()
+		must(lt.t, os.Remove(lt.path("mirror/a.md")))
+		lt.write("mirror/a.md", "edited")
+	}
+	empty := func(lt *locationTest) {
+		lt.move("mirror", "original")
+		lt.mkdir("mirror")
+	}
+	missing := func(lt *locationTest) { lt.move("mirror", "original") }
+	forget := func(lt *locationTest) {
+		old := lt.claim()
+		old.Folder = nil
+		lt.setClaim(old)
+	}
+	otherDevice := func(lt *locationTest) {
+		old := lt.claim()
+		old.Folder.Device++
+		lt.setClaim(old)
+	}
+	for _, tc := range []struct {
+		name    string
+		prepare []func(*locationTest)
+		// refused is in the error without --mirror-moved, and confirmed in that with it.
+		// Empty means that the engine starts.
+		refused, confirmed string
+		pulls              int // after an accepted start
+	}{
+		{"own files", []func(*locationTest){own}, "Nothing was changed in it", "was added or changed", 0},
+		{"own empty folders", []func(*locationTest){emptyFolders}, `"New project" was added`, `"New project" was added`, 0},
+		{"changed copy", []func(*locationTest){changed}, `"a.md" was added or changed`, `"a.md" was added or changed`, 0},
+		{"restored copy", []func(*locationTest){(*locationTest).copyMirror}, "has the same files", "", 0},
+		{"empty folder", []func(*locationTest){empty}, "with 2 files, is not at", "", 2},
+		{"no folder", []func(*locationTest){missing}, "does not exist", "", 2},
+
+		{"claim without identity", []func(*locationTest){forget}, "", "", 0},
+		{"claim without identity, own files", []func(*locationTest){forget, own}, "Nothing was changed in it", "was added or changed", 0},
+		{"claim without identity, empty folder", []func(*locationTest){forget, empty}, "not mounted", "", 2},
+
+		{"mounted again", []func(*locationTest){otherDevice}, "", "", 0},
+		{"mounted again, with own files", []func(*locationTest){otherDevice, func(lt *locationTest) { lt.write("mirror/x/mine.md", "x") }}, `"x" was added`, `"x" was added`, 0},
+		{"other disk, own files", []func(*locationTest){otherDevice, own}, "Nothing was changed in it", "was added or changed", 0},
+	} {
+		for _, moved := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, moved=%v", tc.name, moved), func(t *testing.T) {
+				lt := newLocationTest(t, "mirror")
+				lt.run()
+				for _, prepare := range tc.prepare {
+					prepare(lt)
+				}
+				want := tc.refused
+				if lt.cfg.MirrorMoved = moved; moved {
+					want = tc.confirmed
+				}
+				if want != "" {
+					lt.requireRefused(want)
+					return
+				}
+				pulls := lt.countOps("pull")
+				lt.run()
+				if pulls() != tc.pulls {
+					t.Fatalf("%d downloads", pulls())
+				}
+				lt.requireRejected(map[string]string{})
+				// Now it is known.
+				lt.cfg.MirrorMoved = false
+				lt.write("mirror/mine.md", "x")
+				lt.run()
+				lt.requireRejected(map[string]string{"mine.md": "x"})
+			})
+		}
+	}
+
+	t.Run("empty vault", func(t *testing.T) {
+		lt := newLocationTest(t, "mirror")
+		lt.server = newServer(t, nil)
+		lt.cfg.Vault = lt.server.VaultState("d")
+		lt.cfg.Token = lt.server.Token()
+		lt.run()
+		must(t, os.Remove(lt.path("mirror")))
+		lt.run()
+	})
 }
 
 func TestMirrorOfAnotherVault(t *testing.T) {

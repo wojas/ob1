@@ -41,7 +41,7 @@ const (
 // say so. What may be foreign goes through setAside.
 type mirror struct {
 	dir      string                  // of the files under their own names
-	files    atomic.Pointer[os.Root] // the same; see reopen
+	files    atomic.Pointer[os.Root] // the same; see check
 	side     *os.Root                // files whose name is taken by another one, named by hash
 	rejected string                  // where foreign files go
 	rules    NameRules
@@ -53,8 +53,9 @@ type mirror struct {
 	rename     func(from, to string) error
 }
 
-// openMirror opens the mirror in dir, which must exist if visible is set.
-func openMirror(cacheDir string, dir string, visible bool, probe func(*os.Root) (NameRules, error)) (*mirror, error) {
+// openMirror opens the mirror at the place that setLocation returned.
+func openMirror(cacheDir string, place location, probe func(*os.Root) (NameRules, error)) (*mirror, error) {
+	dir, visible := place.dir, place.visible
 	m := &mirror{dir: dir, rejected: filepath.Join(cacheDir, rejectedDirName), visible: visible, rename: os.Rename}
 	side := filepath.Join(cacheDir, sideDirName)
 	err := os.MkdirAll(side, dirPerm)
@@ -69,13 +70,19 @@ func openMirror(cacheDir string, dir string, visible bool, probe func(*os.Root) 
 		return nil, fmt.Errorf("open mirror directory: %w", err)
 	}
 	m.files.Store(files)
+	if visible {
+		if open, err := files.Stat("."); err != nil || !os.SameFile(open, place.folder) {
+			_ = files.Close()
+			return nil, errors.Join(fmt.Errorf("something else has just replaced the mirror folder %s", dir), err)
+		}
+	}
 	if m.side, err = os.OpenRoot(side); err != nil {
 		_ = files.Close()
 		return nil, fmt.Errorf("open mirror directory: %w", err)
 	}
 	if m.rules, err = probe(files); err != nil {
 		_ = m.close()
-		return nil, err
+		return nil, fmt.Errorf("mirror folder %s: %w", dir, err)
 	}
 	return m, nil
 }
@@ -84,32 +91,58 @@ func (m *mirror) close() error {
 	return errors.Join(m.files.Load().Close(), m.side.Close(), m.lock.Unlock())
 }
 
-// reopen follows the mirror directory if something else replaced it. A missing
-// one is created again, but not its parent: that would hide that a disk is not
-// mounted.
-func (m *mirror) reopen() error {
+// MirrorGoneError means that the folder that the engine has checked and opened is not
+// at its path any more.
+type MirrorGoneError struct {
+	Dir    string
+	Reason string
+}
+
+func (e *MirrorGoneError) Error() string {
+	return fmt.Sprintf("the mirror folder %s %s; nothing is changed there. If the mirror is put back, that ends by itself, unless its disk was removed: then restart ob1", e.Dir, e.Reason)
+}
+
+// check makes sure that the folder at the path of the mirror is the one that was
+// opened. Call it before anything is changed: if not, somebody else decides what
+// happens to both folders. All changes are made below the opened folder, so another
+// one that takes its place at any moment is never touched.
+//
+// Only in the cache directory, a folder that is missing is created again.
+func (m *mirror) check() error {
 	root := m.files.Load()
+	gone := func(format string, args ...any) error {
+		return &MirrorGoneError{Dir: m.dir, Reason: fmt.Sprintf(format, args...)}
+	}
 	there, err := os.Lstat(m.dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		if err = os.Mkdir(m.dir, m.dirPerm()); err == nil {
-			there, err = os.Lstat(m.dir)
+		if m.visible {
+			return gone("does not exist any more")
 		}
+		return m.createAgain()
 	}
 	if err != nil {
+		return gone("cannot be found: %v", err)
+	}
+	open, err := root.Stat(".")
+	if err != nil {
+		return gone("cannot be used any more: %v", err)
+	}
+	if !os.SameFile(open, there) {
+		return gone("was replaced by something else")
+	}
+	return nil
+}
+
+// createAgain replaces a missing folder in the cache directory.
+func (m *mirror) createAgain() error {
+	if err := os.Mkdir(m.dir, m.dirPerm()); err != nil {
 		return fmt.Errorf("mirror directory: %w", err)
-	}
-	if !there.IsDir() {
-		return fmt.Errorf("something else has replaced the mirror directory %s", m.dir)
-	}
-	if open, err := root.Stat("."); err == nil && os.SameFile(open, there) {
-		return nil
 	}
 	next, err := os.OpenRoot(m.dir)
 	if err != nil {
 		return fmt.Errorf("open mirror directory: %w", err)
 	}
-	m.files.Store(next)
-	_ = root.Close()
+	_ = m.files.Swap(next).Close()
 	return nil
 }
 
@@ -248,7 +281,7 @@ func (m *mirror) create(root *os.Root, name string, perm os.FileMode, size int64
 // temporary file of the given size. It creates no folders.
 func (m *mirror) probe(vaultPath string, side bool, size int64) (err error) {
 	if !side {
-		if err := m.reopen(); err != nil {
+		if err := m.check(); err != nil {
 			return err
 		}
 	}

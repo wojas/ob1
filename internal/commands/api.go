@@ -110,10 +110,18 @@ at startup), is reported in GET /api/status, and is never uploaded. DIR must be
 empty or not exist the first time, its parent folder must exist, and it must not
 be a symbolic link, have .ob1 in its path, or be the working directory, inside it,
 or around it. Without --mirror, the mirror is private in .ob1/api-cache/files/.
-To move a mirror, stop the API, move the folder, and start with the new --mirror
-(or none) and --mirror-moved. That is refused if the folder has anything in it
-that the API does not know. If the new place is empty, all files are downloaded
+To move a mirror, stop the API, move the folder, and start once with the new
+--mirror (or none) and --mirror-moved. That is refused if the folder has anything in
+it that the API does not know. If the new place is empty, all files are downloaded
 again.
+
+The API remembers the folder of --mirror itself, not only its path. If another one is
+there, or none, because a disk is not mounted, a backup was restored or a link was
+put there, it changes nothing in it and downloads nothing: at startup the command
+fails, and while running the state is mirror_error until the folder is back. If the
+folder was restored or copied, or is empty and is to be filled again, start once with
+--mirror-moved. Do not keep that flag: it would also confirm the empty folder of a
+disk that is not mounted.
 
 Operator diagnostics are written as JSON lines under .ob1/api-cache/logs/.
 These logs include paths, counts, sync decisions, and errors, but not bearer
@@ -222,7 +230,7 @@ Ignore files in the vault have no effect. A search returns at most 1000 matches 
 	cmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "allow binding the API server to a non-loopback host")
 	cmd.Flags().DurationVar(&opts.StaleAfter, "stale-after", 2*time.Minute, "report the state \"stale\" when the last sync is longer ago than this")
 	cmd.Flags().StringVar(&opts.MirrorDir, "mirror", "", "keep the mirror in this folder, where agents may read it, instead of in .ob1; must be empty or not exist the first time")
-	cmd.Flags().BoolVar(&opts.MirrorMoved, "mirror-moved", false, "confirm that the mirror is in another place than before")
+	cmd.Flags().BoolVar(&opts.MirrorMoved, "mirror-moved", false, "confirm for one start that the mirror is another folder than before: moved, restored, or empty to download everything again")
 	cmd.Flags().DurationVar(&opts.ScanInterval, "scan-interval", 5*time.Minute, "check this often whether something else changed files in the mirror")
 	cmd.Flags().Int64Var(&logMaxMiB, "log-max-mib", 10, "start a new action log file at this size in MiB")
 	cmd.Flags().IntVar(&opts.Log.MaxFiles, "log-max-files", 10, "keep at most this many action log files")

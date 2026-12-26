@@ -86,7 +86,7 @@ curl -s -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" $OB1_SAFE_NOTES_URL/api
 | `syncing` | Connecting, catching up or downloading. | Wait. |
 | `offline` | No connection, for less than `--stale-after`. | Wait. |
 | `stale` | The last sync is longer ago than `--stale-after` (2 minutes). | Look at `sync.last_error`. |
-| `mirror_error` | Nothing can be stored in the mirror, because its disk is full or not writable. | Read `mirror.error` and solve that. ob1 goes on by itself after its next test, see `mirror.retry_at`, or after a restart. |
+| `mirror_error` | Nothing can be stored in the mirror, because its disk is full, not writable or not mounted, or another folder is in its place. | Read `mirror.error` and solve that, see "If the mirror folder is gone". ob1 goes on by itself after its next test, see `mirror.retry_at`, or after a restart. |
 | `auth_rejected` | The sync server refuses the account token. | Read `sync.last_error`, run `ob1 login`, restart the service. |
 
 Also look at `mirror.unavailable` (files that cannot be downloaded),
@@ -116,6 +116,7 @@ Because everything else is moved out of `DIR`, ob1 is strict about it. It refuse
 folder that
 
 - is not empty, unless ob1 has recorded it as the mirror of this vault,
+- is at the place of the mirror, but is another folder than before,
 - is the working directory, inside it, or around it, or has `.ob1` in its path,
 - is a symbolic link, or has no parent folder,
 - another `ob1 api` uses.
@@ -126,10 +127,33 @@ To move the mirror:
 2. Move the folder, for example `mv ~/notes-mirror /data/notes-mirror`. A mirror that
    was started without `--mirror` is in `.ob1/api-cache/files`.
 3. Start with the new `--mirror` and `--mirror-moved`. ob1 checks that the folder has
-   only files that it knows. The flag has no effect after that and can stay.
+   only files that it knows.
+4. Take `--mirror-moved` out of the service file again. With it, ob1 also fills an empty
+   folder, such as the place of a disk that is not mounted.
 
 To download everything again instead, do the same without step 2. The old folder stays
 as it is.
+
+### If the mirror folder is gone
+
+ob1 remembers which folder is the mirror, not only its path. If another one is there, it
+changes nothing in it and downloads nothing:
+
+- While the service runs, the state becomes `mirror_error`. If the same folder comes
+  back, ob1 goes on after the next scan. After a disk was removed or unmounted by force,
+  restart the service too.
+- At the start, ob1 ends with an error that says what is wrong. launchd and systemd try
+  again every minute, so it goes on by itself once the disk is mounted.
+
+If the mirror really is another folder now, because you restored a backup, copied it to a
+new disk, or deleted it to download everything again, start once with `--mirror-moved` as
+in steps 3 and 4 above. If ob1 then names a file or folder that was added or changed, move
+that away first: a restored mirror must have nothing that is newer than the
+`.ob1/api-cache/` that belongs to it. If that takes too long, use an empty folder.
+
+A disk that gets another device number at every mount needs nothing, as long as nothing
+else is in the folder. Some network filesystems also give a folder another inode number
+each time. There, use a local folder.
 
 ## One instance
 

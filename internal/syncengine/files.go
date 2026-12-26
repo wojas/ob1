@@ -206,7 +206,7 @@ func (e *Engine) Resolve(path string) string {
 
 // Read returns a mirrored file. While a newer version is being downloaded it
 // returns the one before. It fails with os.ErrNotExist, InitialSyncError,
-// NotMirroredError or ErrDamaged.
+// NotMirroredError, ErrDamaged or MirrorGoneError.
 func (e *Engine) Read(path string) (File, error) {
 	for attempt := 1; ; attempt++ {
 		e.mu.Lock()
@@ -230,8 +230,8 @@ func (e *Engine) Read(path string) (File, error) {
 			return File{Path: ent.path, Hash: has.hash, Body: body}, nil
 		}
 		if attempt == 3 {
-			if e.repair(ent) {
-				return File{}, ErrDamaged
+			if err := e.repair(ent); err != nil {
+				return File{}, err
 			}
 			attempt = 1
 		}
@@ -241,27 +241,29 @@ func (e *Engine) Read(path string) (File, error) {
 }
 
 // repair forgets a copy that is not what it should be, so that it is downloaded
-// again. It reports false if the copy turns out to be fine.
-func (e *Engine) repair(ent *entry) bool {
+// again, and returns ErrDamaged. It returns nil if the copy turns out to be fine.
+func (e *Engine) repair(ent *entry) error {
 	e.mirrorMu.Lock()
 	defer e.mirrorMu.Unlock()
 	_, has := e.look(ent)
 	if has.hash == "" {
-		return true
+		return ErrDamaged
 	}
 	_, err := e.mirror.verify(ent.path, has.side, has.hash)
 	if err == nil {
-		return false
+		return nil
+	}
+	if !has.side {
+		if err := e.mirror.check(); err != nil {
+			return err
+		}
 	}
 	e.logger.Warn("mirrored file was changed or removed by something else; downloading it again", "path", ent.path, "error", err)
 	e.action("read_file_mismatch", "path", ent.path, "error", err.Error())
 	if !has.side {
-		if err := e.mirror.reopen(); err != nil {
-			e.logger.Warn("cannot use the mirror", "error", err)
-		}
 		// If this fails, it is tried again before the file is written.
 		_ = e.makeWay(ent, "")
 	}
 	e.forget(ent)
-	return true
+	return ErrDamaged
 }

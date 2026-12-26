@@ -120,11 +120,15 @@ full remote listing.
 - `GET /api/status` and the headers `X-Ob1-Sync-State` and `X-Ob1-Last-Sync` on every
   reply tell how current the mirror is: `live`, `syncing`, `offline`, `stale` (no sync
   for longer than `--stale-after`, 2 minutes), `mirror_error` (nothing can be stored in
-  the mirror), or `auth_rejected` (run `ob1 login` and restart).
+  the mirror, or its folder is gone), or `auth_rejected` (run `ob1 login` and restart).
 - With `--mirror <dir>`, the mirror is in a visible folder with read-only files, which
   agents may read directly. The folder must be empty or not exist the first time, and
   must be outside of the vault directory. To move it later, stop the API, move the
-  folder, and add `--mirror-moved`.
+  folder, and add `--mirror-moved` for one start.
+- The API remembers which folder is the mirror, not only its path. If another or an empty
+  one is there, for example because a disk is not mounted, nothing in it is changed and
+  nothing is downloaded. `--mirror-moved` confirms a restored copy, or an empty folder to
+  download everything again.
 - Nobody may change files in the mirror. The API looks for that at startup and every 5
   minutes (`--scan-interval`), moves such files to `.ob1/api-cache/rejected/`,
   restores the version of the vault, and reports it in `GET /api/status`. Nothing in

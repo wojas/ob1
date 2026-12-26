@@ -403,6 +403,7 @@ func fromEngine(err error) error {
 		unknown     *syncengine.UnknownOutcomeError
 		notMirrored *syncengine.NotMirroredError
 		initial     *syncengine.InitialSyncError
+		gone        *syncengine.MirrorGoneError
 	)
 	switch {
 	case errors.As(err, &renaming): // before all others, because it can contain one
@@ -460,6 +461,8 @@ func fromEngine(err error) error {
 			out.retryAfter = max(time.Until(notMirrored.RetryAt), out.retryAfter)
 		}
 		return out
+	case errors.As(err, &gone):
+		return errMirrorGone(gone)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return errHTTP(http.StatusServiceUnavailable, "the request was cancelled before the change was sent", "The file was not changed. Send the same request again if you still want the change.")
 	case errors.Is(err, syncengine.ErrDamaged):
@@ -471,6 +474,15 @@ func fromEngine(err error) error {
 		}
 	}
 	return err
+}
+
+func errMirrorGone(gone *syncengine.MirrorGoneError) error {
+	return httpError{
+		status:     http.StatusServiceUnavailable,
+		message:    gone.Error(),
+		hint:       "Tell the operator, who has to put the folder with the local copy back. Do not conclude that something is missing, and do not write until this is solved. Retrying helps only after that.",
+		retryAfter: time.Minute,
+	}
 }
 
 func writeHTTPError(w http.ResponseWriter, err error) {

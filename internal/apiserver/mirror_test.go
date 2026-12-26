@@ -11,6 +11,34 @@ import (
 	"github.com/wojas/ob1/internal/syncengine"
 )
 
+func TestMirrorFolderThatIsGone(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
+	h.stop()
+	h.root = t.TempDir()
+	dir := filepath.Join(t.TempDir(), "mirror")
+	h.configure = func(cfg *syncengine.Config) { cfg.MirrorDir, cfg.ScanInterval = dir, 20*time.Millisecond }
+	requireNoError(t, h.start())
+	h.waitForState(syncengine.StateLive)
+	if report := h.status().Mirror; report.Error != "" || !report.RetryAt.IsZero() || !report.Readable {
+		t.Fatalf("status %+v", report)
+	}
+
+	requireNoError(t, os.Rename(dir, dir+".away"))
+	h.waitForState(syncengine.StateMirrorError)
+	if report := h.status().Mirror; !strings.Contains(report.Error, dir) || report.RetryAt.IsZero() || report.ScanError == "" || report.Readable {
+		t.Fatalf("status %+v", report)
+	}
+	h.put("b.md", "beta", nil).require(t, http.StatusOK, `"mirror": "pending"`)
+	h.get("b.md").require(t, http.StatusServiceUnavailable, "does not exist any more")
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("the folder was created: %v", err)
+	}
+
+	requireNoError(t, os.Rename(dir+".away", dir))
+	h.waitForState(syncengine.StateLive)
+	h.requireContents(map[string]string{"a.md": "alpha", "b.md": "beta"})
+}
+
 func TestMirrorOutsideOfTheStateDirectory(t *testing.T) {
 	requireRipgrep(t)
 	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "dir/b.md": []byte("beta")})

@@ -149,7 +149,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	m, err := openMirror(e.cfg.Dir, place.dir, place.visible, e.cfg.ProbeNames)
+	m, err := openMirror(e.cfg.Dir, place, e.cfg.ProbeNames)
 	if err != nil {
 		return errors.Join(err, lock.Unlock())
 	}

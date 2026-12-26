@@ -188,6 +188,9 @@ func (e *Engine) discard(ent *entry) error {
 // move stores the copy of an entry in the other place. A copy that cannot be
 // read is dropped, so that it is downloaded again. The caller holds mirrorMu.
 func (e *Engine) move(ent *entry, side bool) error {
+	if err := e.mirror.check(); err != nil {
+		return err
+	}
 	_, has := e.look(ent)
 	body, err := e.mirror.read(ent.path, has.side)
 	if err != nil || vaultcrypto.PlaintextHash(body) != has.hash {
@@ -224,7 +227,7 @@ func (e *Engine) store(ent *entry, body []byte, side bool) (int64, error) {
 // real name. hash is that of the new version, if it is known. The caller holds
 // mirrorMu.
 func (e *Engine) makeRoom(ent *entry, hash string) error {
-	if err := e.mirror.reopen(); err != nil {
+	if err := e.mirror.check(); err != nil {
 		return err
 	}
 	folder := e.mirror.isFolder(ent.path)

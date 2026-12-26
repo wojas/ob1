@@ -26,8 +26,8 @@ type Config struct {
 
 	// MirrorDir is a folder for the mirror outside of Dir, where others may read
 	// it. It must be empty or not exist the first time. MirrorMoved confirms that
-	// the mirror is in another place than before: either it was moved there, or
-	// that place is empty.
+	// the mirror is another folder than before: either it was moved or restored, or
+	// that folder is empty, and is to be filled again.
 	MirrorDir   string
 	MirrorMoved bool
 	// Protected are folders that must neither contain MirrorDir nor be in it.

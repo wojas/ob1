@@ -16,7 +16,7 @@ access to the configured vault.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--mirror DIR` | `.ob1/api-cache/files/` | Folder of the mirror, see "Mirror folder" |
-| `--mirror-moved` | off | Confirms that the mirror is in another place than before |
+| `--mirror-moved` | off | Confirms for this start that the mirror is another folder than before |
 | `--scan-interval D` | `5m` | How often foreign changes of the mirror are looked for |
 | `--stale-after D` | `2m` | Age of the last sync that makes the state `stale` |
 | `--log-max-mib N` | `10` | Size of an action log file |
@@ -133,9 +133,10 @@ change. The API never uploads and never deletes it, but moves it to
   the index. The first scan then waits until the mirror is up to date, so without a
   connection foreign files stay in the mirror for that long. A version that was
   written before a crash, and is not the current one any more, counts as foreign.
-- If the mirror folder itself is removed or replaced while the API runs, it is created
-  again and filled. If its parent folder is missing too, as when a disk is not
-  mounted, that is an error in the status until it is back.
+- If the mirror folder itself is removed or replaced while the API runs, also by a
+  symbolic link in place of a folder around it, nothing is changed in either folder, and
+  nothing is downloaded. The state is `mirror_error` until the same folder is back.
+  Only without `--mirror`, a missing folder is created again and filled.
 
 ### Mirror folder
 
@@ -152,15 +153,35 @@ changing anything, if
   them, under any name that the filesystem has for them,
 - `DIR` has a `.ob1` segment in its path,
 - another running API uses `DIR`,
-- `DIR` is not empty, unless `.ob1/api-cache/mirror.json` says that this absolute path,
-  with symbolic links in it resolved, is the mirror of this vault,
+- `DIR` is not empty, unless `.ob1/api-cache/mirror.json` says that this folder is the
+  mirror of this vault, see below,
 - the mirror of this vault is recorded in another place. That includes a start without
-  `--mirror` after one with it, and the reverse.
+  `--mirror` after one with it, and the reverse,
+- the folder at the recorded place is another one than before, or is missing.
 
-`--mirror-moved` lifts only the last two, and only if every file in the folder is in the
-index with the same hash, so for a mirror that was moved as a whole, or an empty folder.
-`mirror.json` is separate from the index so that a corrupt index does not make the
-folder unusable.
+`--mirror-moved` lifts only the last three, and only if every file in the folder is in the
+index with the same hash, and every folder is part of the vault. That is so for a mirror
+that was moved or restored as a whole, and for an empty folder, which is then filled with
+the whole vault. The flag is meant for one start. The API logs a warning if it is there
+without need, because it would also confirm an empty folder later.
+
+`mirror.json` has the absolute path with symbolic links in it resolved, and the device
+and inode number of the folder. A path alone would hand over any folder that comes to be
+there. If the numbers are not the recorded ones:
+
+- A folder that is missing or has none of the files of the mirror is refused, if the
+  mirror had files. Most likely its disk is not mounted, and accepting it would download
+  the whole vault onto another disk.
+- If only the device is another one, the folder is accepted without the flag if its
+  contents pass the check above. Disks can get another device number at every mount.
+- The same goes for a `mirror.json` of an earlier version, which has no numbers, and for
+  systems without them (Windows).
+- Everything else needs the flag, and has to pass the check. That includes a `.ob1/` that
+  was copied to another machine.
+
+The mirror in `.ob1/api-cache/files/` has no such record, because nobody else may put
+anything there. `mirror.json` is separate from the index so that a corrupt index does not
+make the folder unusable.
 
 ## Synchronization
 
@@ -350,8 +371,9 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
 - `undecodable` is left out if there is none. Such entries do not change the state. `uids`
   has at most 20.
 - `mirror.error` and `mirror.retry_at` are there while the mirror takes no files at all, also
-  if the state is another one because there is no connection.
-- `readable` is true with `--mirror`. Agents must not touch `path` otherwise.
+  if the state is another one because there is no connection. That includes a `path` that
+  is not the folder of the mirror any more.
+- `readable` is true with `--mirror`, unless there is a `mirror.error`. Agents must not touch `path` otherwise.
 - `search.available` is false if the API cannot find ripgrep, and `error` then says why.
 - `foreign_changes.count` is a total that survives restarts. `recent` has the last 20,
   newest last. `kind` is `changed`, `added` or `removed`; the last has no `kept_as`.

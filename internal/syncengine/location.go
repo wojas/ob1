@@ -18,7 +18,8 @@ import (
 // The mirror can be in a folder outside of the cache directory. The engine moves
 // everything out of it that is not part of the vault, so it must never accept a
 // folder that somebody uses for something else. It takes a folder only if that is
-// empty, or if claimFileName says that it is the mirror already.
+// empty, or if claimFileName says that it is the mirror already. A path is not
+// enough for that: another folder can be there by now.
 
 const claimFileName = "mirror.json"
 
@@ -28,29 +29,54 @@ type claim struct {
 	Path    string    `json:"path"` // absolute, without symbolic links
 	VaultID string    `json:"vault_id"`
 	Since   time.Time `json:"since"`
+	Folder  *folderID `json:"folder,omitempty"` // missing in earlier versions
+}
+
+// folderID tells a folder from another one at the same path. The device can get
+// another number when it is mounted again.
+type folderID struct {
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
 }
 
 // location is the decision where the mirror is.
 type location struct {
 	dir     string
 	visible bool // outside of the cache directory
-	// claimed says that the folder is known as the mirror. If not, it has to be
-	// empty, or to be verified if moved is set.
+	// claimed says that this path is known as the mirror. If not, the folder has to
+	// be empty, or to be verified if moved is set.
 	claimed bool
 	moved   bool
+	// recorded is the folder that was at a claimed path, if that is known.
+	recorded *folderID
+	// folder is the one that was accepted, if it is a visible one.
+	folder os.FileInfo
 }
 
 // setLocation decides where the mirror is, checks that it may be there, and
-// records it. It changes nothing in the folder.
+// records it. It changes nothing in the folder, and nothing at all if it fails.
 func (e *Engine) setLocation(index indexFile) (location, *filelock.Lock, error) {
 	loc, err := e.cfg.locate()
 	if err != nil {
 		return location{}, nil, err
 	}
-	if !loc.claimed {
-		if err := loc.checkContents(index); err != nil {
-			return location{}, nil, err
+	before, err := os.Lstat(loc.dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return location{}, nil, err
+	}
+	switch {
+	case !loc.claimed:
+		_, err = loc.checkContents(index)
+	case loc.visible:
+		loc.claimed, err = loc.checkFolder(before, index, e.cfg.MirrorMoved)
+		if loc.claimed && e.cfg.MirrorMoved {
+			e.logger.Warn("the mirror is where it was, so --mirror-moved is not needed; remove it, because with it, an empty folder at that place is filled again without asking", "path", loc.dir)
 		}
+	default:
+		err = nil // nobody else puts anything in the cache directory
+	}
+	if err != nil {
+		return location{}, nil, err
 	}
 	if !loc.visible {
 		err := os.Remove(filepath.Join(e.cfg.Dir, claimFileName))
@@ -60,20 +86,27 @@ func (e *Engine) setLocation(index indexFile) (location, *filelock.Lock, error) 
 		return loc, nil, err
 	}
 
-	if err := os.Mkdir(loc.dir, visibleDirPerm); err == nil {
-		err = os.Chmod(loc.dir, visibleDirPerm)
-		if err != nil {
+	if before == nil {
+		if err := os.Mkdir(loc.dir, visibleDirPerm); err != nil {
+			return location{}, nil, fmt.Errorf("create the mirror folder: %w", err)
+		}
+		if err := os.Chmod(loc.dir, visibleDirPerm); err != nil {
 			return location{}, nil, err
 		}
-	} else if !errors.Is(err, fs.ErrExist) {
-		return location{}, nil, fmt.Errorf("create the mirror folder: %w", err)
 	}
 	lock, err := filelock.Dir(loc.dir)
 	if err != nil {
 		return location{}, nil, fmt.Errorf("another `ob1 api` uses the mirror folder %s: %w", loc.dir, err)
 	}
+	loc.folder, err = os.Lstat(loc.dir)
+	if err == nil && before != nil && !os.SameFile(before, loc.folder) {
+		err = fmt.Errorf("something else has just replaced the mirror folder %s", loc.dir)
+	}
+	if err != nil {
+		return location{}, nil, errors.Join(err, lock.Unlock())
+	}
 	if !loc.claimed {
-		body, err := json.MarshalIndent(claim{Path: loc.dir, VaultID: e.cfg.Vault.VaultID, Since: time.Now().UTC()}, "", " ")
+		body, err := json.MarshalIndent(claim{Path: loc.dir, VaultID: e.cfg.Vault.VaultID, Since: time.Now().UTC(), Folder: folderIDOf(loc.folder)}, "", " ")
 		if err == nil {
 			err = replaceFile(filepath.Join(e.cfg.Dir, claimFileName), append(body, '\n'))
 		}
@@ -86,10 +119,11 @@ func (e *Engine) setLocation(index indexFile) (location, *filelock.Lock, error) 
 
 func (c *Config) locate() (location, error) {
 	inside := filepath.Join(c.Dir, filesDirName)
-	current, err := c.currentMirror(inside)
+	known, err := c.currentMirror(inside)
 	if err != nil {
 		return location{}, err
 	}
+	current := known.Path
 	wanted := location{dir: inside}
 	if c.MirrorDir != "" {
 		wanted.visible = true
@@ -102,7 +136,7 @@ func (c *Config) locate() (location, error) {
 		// The folder was moved out of the cache directory, or this is a first run.
 		wanted.moved = c.MirrorMoved
 	case sameFile(current, wanted.dir):
-		wanted.claimed = true
+		wanted.claimed, wanted.recorded = true, known.Folder
 	case c.MirrorMoved:
 		wanted.moved = true
 	default:
@@ -119,27 +153,27 @@ func (c *Config) locate() (location, error) {
 	return wanted, nil
 }
 
-// currentMirror returns where an earlier run had the mirror, or nothing if there
-// is none.
-func (c *Config) currentMirror(inside string) (string, error) {
+// currentMirror returns where an earlier run had the mirror. The path is empty if
+// there is none.
+func (c *Config) currentMirror(inside string) (claim, error) {
 	body, err := os.ReadFile(filepath.Join(c.Dir, claimFileName))
 	if errors.Is(err, fs.ErrNotExist) {
 		if entries, err := os.ReadDir(inside); err == nil && len(entries) != 0 {
-			return inside, nil
+			return claim{Path: inside}, nil
 		}
-		return "", nil
+		return claim{}, nil
 	}
 	if err != nil {
-		return "", err
+		return claim{}, err
 	}
 	var recorded claim
 	if err := json.Unmarshal(body, &recorded); err != nil || !filepath.IsAbs(recorded.Path) {
-		return "", fmt.Errorf("%s in %s does not say where the mirror is; restore it, or move the directory away to start again", claimFileName, c.Dir)
+		return claim{}, fmt.Errorf("%s in %s does not say where the mirror is; restore it, or move the directory away to start again", claimFileName, c.Dir)
 	}
 	if recorded.VaultID != c.Vault.VaultID {
-		return "", fmt.Errorf("%s is the mirror of another vault, and %s has its state; move both away to start again with this vault", recorded.Path, c.Dir)
+		return claim{}, fmt.Errorf("%s is the mirror of another vault, and %s has its state; move both away to start again with this vault", recorded.Path, c.Dir)
 	}
-	return recorded.Path, nil
+	return recorded, nil
 }
 
 // checkMirrorDir returns the absolute path of MirrorDir without symbolic links,
@@ -211,21 +245,72 @@ func sameFile(a string, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
+// checkFolder makes sure that the folder at the path of the mirror is the mirror.
+// there is nil if there is none. It reports false if the folder was accepted, but is
+// not the recorded one.
+func (loc location) checkFolder(there os.FileInfo, index indexFile, confirmed bool) (same bool, err error) {
+	var id *folderID
+	if there != nil {
+		id = folderIDOf(there)
+	}
+	if id != nil && loc.recorded != nil && *id == *loc.recorded {
+		return true, nil
+	}
+	files := 0
+	for _, entry := range index.Entries {
+		if entry.Mirror != nil && !entry.Mirror.Side {
+			files++
+		}
+	}
+	loc.moved = true
+	found, err := loc.checkContents(index)
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("the folder at the place of the mirror may be another one than before. Nothing was changed in it. "+
+			"If the mirror is somewhere else, for example on a disk that is not mounted, put it back and start again. "+
+			"To use this folder, solve the following and start once with --mirror-moved: %w", err)
+	case confirmed:
+		return false, nil
+	case found == 0 && files != 0:
+		what := "is empty"
+		if there == nil {
+			what = "does not exist"
+		}
+		return false, fmt.Errorf("the mirror of this vault, with %d files, is not at %s any more: that folder %s. Nothing was changed. "+
+			"If its disk is not mounted, mount it and start again. "+
+			"To download the whole vault again into that folder, start once with --mirror-moved", files, loc.dir, what)
+	case loc.recorded == nil || id == nil:
+		return false, nil // of an earlier version, or not known on this system
+	case id.Inode == loc.recorded.Inode:
+		// Devices get new numbers, for some disks at every start of the system. With
+		// nothing in the folder but the files of the mirror, there is nothing to lose.
+		return false, nil
+	}
+	return false, fmt.Errorf("%s is another folder than the mirror that was there, but it has the same files. Nothing was changed in it. "+
+		"If you restored or copied the mirror, start once with --mirror-moved to use this folder. "+
+		"If not, put the mirror back and start again", loc.dir)
+}
+
 // checkContents makes sure that a folder that is not known as the mirror holds
 // nothing that could belong to somebody else. After a move, that means nothing
-// that is not in the index with the same contents.
-func (loc location) checkContents(index indexFile) error {
+// that is not in the index with the same contents. The result is the number of
+// files that are.
+func (loc location) checkContents(index indexFile) (found int, err error) {
 	known := make(map[string][]string)
+	folders := make(map[string]bool)
 	rules := NameRules{FoldsCase: true, FoldsUnicode: true}
 	if loc.moved {
 		for _, entry := range index.Entries {
 			if entry.Mirror != nil && !entry.Mirror.Side {
 				key := rules.key(entry.Path)
 				known[key] = append(known[key], entry.Mirror.Hash)
+				for _, folder := range parents(key) {
+					folders[folder] = true
+				}
 			}
 		}
 	}
-	err := filepath.WalkDir(loc.dir, func(name string, item fs.DirEntry, err error) error {
+	err = filepath.WalkDir(loc.dir, func(name string, item fs.DirEntry, err error) error {
 		if err != nil || name == loc.dir {
 			return err
 		}
@@ -238,8 +323,10 @@ func (loc location) checkContents(index indexFile) error {
 		if err != nil {
 			return err
 		}
-		hashes := known[rules.key(filepath.ToSlash(rel))]
-		if item.IsDir() || len(hashes) == 0 && item.Type().IsRegular() && isLitter(filepath.ToSlash(rel)) {
+		key := rules.key(filepath.ToSlash(rel))
+		hashes := known[key]
+		// A folder that the vault does not have would be removed, even if it is empty.
+		if item.IsDir() && folders[key] || len(hashes) == 0 && item.Type().IsRegular() && isLitter(filepath.ToSlash(rel)) {
 			return nil
 		}
 		if item.Type().IsRegular() && len(hashes) != 0 {
@@ -248,6 +335,7 @@ func (loc location) checkContents(index indexFile) error {
 				return err
 			}
 			if slices.Contains(hashes, vaultcrypto.PlaintextHash(body)) {
+				found++
 				return nil
 			}
 		}
@@ -255,7 +343,7 @@ func (loc location) checkContents(index indexFile) error {
 			"Move everything out of there that does not belong to the mirror, or start with an empty folder", loc.dir, rel)
 	})
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return found, nil
 	}
-	return err
+	return found, err
 }

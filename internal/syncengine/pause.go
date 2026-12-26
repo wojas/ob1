@@ -92,6 +92,20 @@ func (e *Engine) testMirror() {
 	clear(e.blocked)
 }
 
+// mirrorSeen is told by a scan whether the folder of the mirror is where it was.
+func (e *Engine) mirrorSeen(err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var gone *MirrorGoneError
+	switch {
+	case err != nil && e.mirrorErr == nil:
+		e.pauseLocked(err)
+	case err == nil && errors.As(e.mirrorErr, &gone):
+		e.mirrorRetryAt = time.Now() // do not wait for the next test
+		e.wakeLocked()
+	}
+}
+
 // prepare finds out, before a download, whether the mirror will take the file.
 func (e *Engine) prepare(path string) bool {
 	e.mirrorMu.Lock()
