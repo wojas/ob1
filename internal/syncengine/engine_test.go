@@ -821,7 +821,7 @@ func TestUndecodableEntries(t *testing.T) {
 	}
 
 	t.Run("full listing", func(t *testing.T) {
-		h := newHarness(t, files, nil)
+		h := newHarness(t, files, func(cfg *Config) { cfg.StartListingAge = time.Nanosecond })
 		before := saved(h)
 		h.stop()
 		h.server.SetGarbled("b.md", true)
@@ -941,13 +941,14 @@ func TestConnectionBudget(t *testing.T) {
 
 func TestBudgetWindow(t *testing.T) {
 	at := func(seconds int) time.Time { return time.Unix(int64(1000+seconds), 0) }
-	b := budget{max: 2, window: 10 * time.Second, file: filepath.Join(t.TempDir(), "connections.json")}
+	b := budget{max: 2, window: 10 * time.Second, pauseMax: time.Hour, file: filepath.Join(t.TempDir(), "connections.json")}
 	for _, step := range []struct{ now, wait int }{{0, 0}, {4, 0}, {5, 5}, {9, 1}, {10, 0}, {11, 3}, {14, 0}, {40, 0}} {
-		if got := b.wait(at(step.now)); got != time.Duration(step.wait)*time.Second {
+		if got, _, _ := b.wait(at(step.now)); got != time.Duration(step.wait)*time.Second {
 			t.Fatalf("at %d: wait %s, want %d s", step.now, got, step.wait)
 		}
 		if step.wait == 0 {
-			if err := b.save(b.take(at(step.now))); err != nil {
+			b.take(at(step.now))
+			if err := b.save(b.file); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -955,13 +956,13 @@ func TestBudgetWindow(t *testing.T) {
 
 	loaded := budget{max: 1, window: b.window, file: b.file}
 	loaded.load(at(41))
-	if got := loaded.wait(at(41)); got != 9*time.Second {
+	if got, _, _ := loaded.wait(at(41)); got != 9*time.Second {
 		t.Fatalf("wait %s after loading, want 9 s", got)
 	}
-	// Times in the future come from a wrong clock.
+	// Times in the future come from a clock that was wrong. They count as now.
 	loaded = budget{max: 1, window: b.window, file: b.file}
 	loaded.load(at(30))
-	if got := loaded.wait(at(30)); got != 0 {
+	if got, _, _ := loaded.wait(at(30)); got != 10*time.Second {
 		t.Fatalf("wait %s for connections in the future", got)
 	}
 }
@@ -1244,6 +1245,7 @@ func testConfig(t *testing.T, server *testserver.Server) Config {
 		RetryMax:       50 * time.Millisecond,
 		FileRetryMin:   20 * time.Millisecond,
 		FileRetryMax:   100 * time.Millisecond,
+		RetrySlowMax:   50 * time.Millisecond,
 		MaxConnections: 1000,
 	}
 }

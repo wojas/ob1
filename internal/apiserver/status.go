@@ -33,6 +33,7 @@ type SyncReport struct {
 	LastFullSync      time.Time        `json:"last_full_sync,omitzero"`
 	StaleAfterSeconds int64            `json:"stale_after_seconds"`
 	LastError         string           `json:"last_error,omitempty"`
+	StorageError      string           `json:"storage_error,omitempty"` // why ob1 cannot save its state
 	Connections       ConnectionReport `json:"connections"`
 	// Undecodable is left out if every entry from the server could be read.
 	Undecodable *UndecodableReport `json:"undecodable,omitempty"`
@@ -67,6 +68,11 @@ type ConnectionReport struct {
 	WindowSeconds int64     `json:"window_seconds"`
 	Exhausted     bool      `json:"exhausted"`
 	NextAttempt   time.Time `json:"next_attempt,omitzero"`
+	// WaitReason says why the wait until NextAttempt is a long one.
+	WaitReason string `json:"wait_reason,omitempty"`
+	// Early counts the connections since the last one that was stable for five minutes,
+	// with the one that is open now, if that is not stable yet.
+	Early int `json:"early"`
 }
 
 type MirrorReport struct {
@@ -76,8 +82,8 @@ type MirrorReport struct {
 	// there is an Error, because that can be another folder then. Nobody may ever change
 	// them.
 	Readable bool `json:"readable"`
-	// Error says why the mirror takes no files at all, and RetryAt when that is
-	// tested again. Until then, nothing is downloaded.
+	// Error says why the mirror takes no files at all, or why the state of ob1 cannot be
+	// saved, and RetryAt when that is tested again. Until then, nothing is downloaded.
 	Error       string        `json:"error,omitempty"`
 	RetryAt     time.Time     `json:"retry_at,omitzero"`
 	Files       int           `json:"files"`
@@ -130,6 +136,7 @@ func (m *Manager) Report() StatusReport {
 			LastFullSync:      status.LastFullSync.UTC(),
 			StaleAfterSeconds: int64(status.StaleAfter.Seconds()),
 			LastError:         status.LastError,
+			StorageError:      status.StorageError,
 			Overwrites:        OverwriteReport{Count: status.OverwriteCount, Recent: append([]syncengine.Overwrite{}, status.Overwrites...)},
 			Connections: ConnectionReport{
 				Used:          status.Connections.Used,
@@ -137,6 +144,8 @@ func (m *Manager) Report() StatusReport {
 				WindowSeconds: int64(status.Connections.Window.Seconds()),
 				Exhausted:     status.Connections.Exhausted,
 				NextAttempt:   status.Connections.NextAttempt.UTC(),
+				WaitReason:    status.Connections.Reason,
+				Early:         status.Connections.Early,
 			},
 		},
 		Mirror: MirrorReport{

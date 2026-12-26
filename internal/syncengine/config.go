@@ -48,13 +48,15 @@ type Config struct {
 	IdleTimeout       time.Duration // give up a connection after this much silence (5 min)
 	RetryMin          time.Duration // first wait before connecting again (2 s)
 	RetryMax          time.Duration // the wait doubles up to this (1 min)
-	RefusedRetryMax   time.Duration // the same after a refused token, starting at RetryMax (1 h)
-	StableAfter       time.Duration // a connection this old resets the wait (5 min)
+	RetrySlowMax      time.Duration // the same after 10 connections in a row that did not reach StableAfter (10 min)
+	RefusedRetryMax   time.Duration // the same after a refusal, starting at RetryMax; also limits what the server asks for (1 h)
+	StableAfter       time.Duration // a connection that is caught up and this old resets the wait (5 min)
 	MaxConnections    int           // budget of new connections per ConnectionWindow (12)
 	ConnectionWindow  time.Duration // (10 min)
 
 	StaleAfter       time.Duration // the mirror is stale this long after the last sync (2 min)
 	FullSyncInterval time.Duration // compare with the full listing this often (24 h)
+	StartListingAge  time.Duration // at a start, do that if the last time is longer ago than this (1 h)
 	ScanInterval     time.Duration // look this often for foreign changes of the mirror (5 min)
 	FileRetryMin     time.Duration // first wait after a failed download (1 min)
 	FileRetryMax     time.Duration // the wait doubles up to this (1 h)
@@ -79,11 +81,13 @@ func (c Config) withDefaults() Config {
 		{&c.IdleTimeout, 5 * time.Minute},
 		{&c.RetryMin, 2 * time.Second},
 		{&c.RetryMax, time.Minute},
+		{&c.RetrySlowMax, 10 * time.Minute},
 		{&c.RefusedRetryMax, time.Hour},
 		{&c.StableAfter, 5 * time.Minute},
 		{&c.ConnectionWindow, 10 * time.Minute},
 		{&c.StaleAfter, 2 * time.Minute},
 		{&c.FullSyncInterval, 24 * time.Hour},
+		{&c.StartListingAge, time.Hour},
 		{&c.ScanInterval, 5 * time.Minute},
 		{&c.FileRetryMin, time.Minute},
 		{&c.FileRetryMax, time.Hour},
@@ -93,6 +97,7 @@ func (c Config) withDefaults() Config {
 			*d.value = d.fallback
 		}
 	}
+	c.RetrySlowMax = max(c.RetrySlowMax, c.RetryMax)
 	if c.MaxConnections <= 0 {
 		c.MaxConnections = 12
 	}

@@ -403,8 +403,11 @@ func (e *Engine) notReady(reason string) *NotReadyError {
 			reason = "shutting down"
 		case e.connected:
 			reason = "catching up with changes"
-		case e.exhausted:
-			reason = "waiting before connecting again, to spare the server"
+		case e.waiting != "":
+			reason = "waiting before connecting again, because " + e.waiting
+			if e.lastErr != "" {
+				reason += "; the last error was: " + e.lastErr
+			}
 		case e.lastErr != "":
 			reason = "reconnecting after: " + e.lastErr
 		default:

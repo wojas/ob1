@@ -56,19 +56,19 @@ type Snapshot struct {
 	Exists      bool  `json:"exists"`
 	UID         int64 `json:"uid"`
 	Unconfirmed bool  `json:"unconfirmed,omitempty"` // the uid is not known, see version
-	// Listed is when the state was last compared with the full listing, which has no
-	// deleted files. Only used for a file that does not exist. There is always a new
-	// listing after a restart.
+	// Listed is from when on the state has every deleted file: a full listing has none, and
+	// neither has the index, so this changes with both. Only used for a file that does not
+	// exist.
 	Listed time.Time `json:"listed,omitzero"`
 }
 
 func (e *Engine) snapshotLocked(path string) Snapshot {
 	ent := e.state.entries[path]
 	if ent == nil {
-		return Snapshot{Listed: e.lastFull}
+		return Snapshot{Listed: e.knownSince}
 	}
 	if ent.remote.deleted {
-		return Snapshot{Known: true, UID: ent.remote.uid, Listed: e.lastFull}
+		return Snapshot{Known: true, UID: ent.remote.uid, Listed: e.knownSince}
 	}
 	return Snapshot{Known: true, Exists: true, UID: ent.remote.uid, Unconfirmed: ent.remote.unconfirmed}
 }

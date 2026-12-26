@@ -280,8 +280,9 @@ func (e *Engine) lockFolders() {
 	})
 }
 
-// scan finds what something else did to the mirror, and undoes it.
-func (e *Engine) scan() {
+// scan finds what something else did to the mirror, and undoes it. It reports whether there
+// was anything.
+func (e *Engine) scan() bool {
 	started := time.Now()
 	counts, err := e.scanMirror(started)
 	e.mu.Lock()
@@ -297,6 +298,7 @@ func (e *Engine) scan() {
 	if len(counts) != 0 {
 		e.logger.Warn("something else changed the mirror; restoring it", "changed", counts[ForeignChanged], "added", counts[ForeignAdded], "removed", counts[ForeignRemoved])
 	}
+	return len(counts) != 0
 }
 
 func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {

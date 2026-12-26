@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -93,6 +95,11 @@ type refusedError struct {
 	// auth is false for a refusal that a new token would not change, such as a
 	// limit on connections.
 	auth bool
+	// busy says that the server only asked to come back later, after at least that time.
+	busy  bool
+	after time.Duration
+	// init is set for an error reply to init, which can also be about the cursor.
+	init bool
 }
 
 func (e *refusedError) Error() string { return "server refused the connection: " + e.text }
@@ -118,9 +125,12 @@ func connect(ctx context.Context, cfg *Config, logger *slog.Logger, version int6
 	logger.Debug("websocket connect", "url", url)
 	ws, resp, err := dialer.DialContext(ctx, url, http.Header{"User-Agent": {clientmeta.UserAgent()}})
 	if err != nil {
-		if resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		if resp != nil {
 			auth := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
-			return nil, &refusedError{text: resp.Status, auth: auth}
+			busy := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 || busy {
+				return nil, &refusedError{text: resp.Status, auth: auth, busy: busy, after: retryAfter(resp.Header, time.Now())}
+			}
 		}
 		return nil, fmt.Errorf("connect websocket: %w", err)
 	}
@@ -146,6 +156,19 @@ func connect(ctx context.Context, cfg *Config, logger *slog.Logger, version int6
 		return nil, s.cause()
 	}
 	return s, nil
+}
+
+// retryAfter returns the wait that a Retry-After header asks for, or 0. The header has
+// seconds or a date.
+func retryAfter(header http.Header, now time.Time) time.Duration {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if seconds, err := strconv.ParseUint(value, 10, 31); err == nil {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(at.Sub(now), 0)
+	}
+	return 0
 }
 
 // init runs before the reader starts, so it reads the reply itself.
@@ -176,7 +199,7 @@ func (s *session) init(version int64, initial bool) error {
 			var refused *remotelist.RefusedError
 			if errors.As(err, &refused) {
 				// The official client takes every error here for a failed login.
-				return &refusedError{text: refused.Text, auth: true}
+				return &refusedError{text: refused.Text, auth: true, init: true}
 			}
 			return err
 		}

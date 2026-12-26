@@ -21,10 +21,15 @@ const (
 
 type indexFile struct {
 	SchemaVersion int       `json:"schema_version"`
+	Vault         string    `json:"vault,omitempty"` // see vaultOf
 	Version       int64     `json:"version"`
 	SavedAt       time.Time `json:"saved_at"`
 	LastSync      time.Time `json:"last_sync"`
 	LastFullSync  time.Time `json:"last_full_sync"`
+	// Resumable says that Version and Entries belong together, and that nothing is in doubt,
+	// so that the changes after Version are all that is missing. Earlier versions did not
+	// write it.
+	Resumable bool `json:"resumable,omitempty"`
 	// Complete says that the first sync has come to its end.
 	Complete bool `json:"complete"`
 	// Filled says that no file was missing from the mirror that it once had. Without it,
@@ -114,7 +119,24 @@ func (e *Engine) loadIndex(index indexFile) error {
 	e.filled = e.complete && filled && missing == 0 && invalid == 0
 	e.listed = e.complete || index.Version != 0 || len(index.Entries) != 0
 	e.lastSync, e.savedSync, e.lastFull = index.LastSync, index.LastSync, index.LastFullSync
+	e.knownSince = time.Now()
 	e.unclean = !index.Clean
+
+	// A start does not need the full listing, which is by far the largest thing that the
+	// server sends, if the index is good. The index was saved in one piece, so its entries
+	// are what the server had at the cursor, and maybe some later changes. The server
+	// replays the newest event of every path that has changed after the cursor, tombstones
+	// included (seen in spec/real-server-probe.md). So after the replay nothing is missing,
+	// however long the program did not run: the same as after a lost connection. It does not
+	// matter if the last run was killed, because what it knew beyond the index comes again,
+	// and files that it had downloaded are found in the mirror by their hash.
+	//
+	// The listing is still the only thing that repairs a state that is wrong for another
+	// reason. So it is asked for if there is any sign of that, and if the last one is not
+	// recent. If the server refuses the cursor or is behind it, connectOnce and onReady see to
+	// it. Whatever they miss is repaired by the next one after FullSyncInterval.
+	e.needFull = !index.Resumable || index.Vault != e.vaultOf() || index.Version == 0 ||
+		missing != 0 || invalid != 0 || !e.listedWithinLocked(e.cfg.StartListingAge)
 	e.foreign, e.foreignCount = index.Foreign, index.ForeignCount
 	e.overwrites, e.overwriteCount = index.Overwrites, index.OverwriteCount
 
@@ -128,6 +150,11 @@ func (e *Engine) loadIndex(index indexFile) error {
 	err := e.mirror.pruneSide(func(name string) bool { return side[name] })
 	e.action("load_index", "version", index.Version, "entries", len(e.state.entries), "missing_files", missing, "invalid_files", invalid, "clean", index.Clean)
 	return err
+}
+
+// vaultOf says which vault, on which server, the cursor and the uids of an index are from.
+func (e *Engine) vaultOf() string {
+	return e.cfg.Vault.VaultID + "@" + e.cfg.Vault.Host
 }
 
 func (e *Engine) readIndex() (indexFile, error) {
@@ -162,6 +189,10 @@ func (e *Engine) readIndex() (indexFile, error) {
 // saveIndex writes the index if anything changed since the last time. clean says
 // that nothing can change the mirror any more.
 func (e *Engine) saveIndex(clean bool) error {
+	// One after the other, so that an older one never replaces a newer one, and so that nil
+	// means that everything is on the disk.
+	e.saving.Lock()
+	defer e.saving.Unlock()
 	e.mu.Lock()
 	if !e.dirty {
 		e.mu.Unlock()
@@ -171,10 +202,12 @@ func (e *Engine) saveIndex(clean bool) error {
 	filled := e.filled
 	index := indexFile{
 		SchemaVersion:  indexSchema,
+		Vault:          e.vaultOf(),
 		Version:        e.state.cursor,
 		SavedAt:        time.Now().UTC(),
 		LastSync:       e.lastSync.UTC(),
 		LastFullSync:   e.lastFull.UTC(),
+		Resumable:      !e.needFull && len(e.undecoded) == 0,
 		Complete:       e.complete,
 		Filled:         &filled,
 		Clean:          clean,
@@ -211,10 +244,11 @@ func (e *Engine) saveIndex(clean bool) error {
 	if err == nil {
 		err = replaceFile(filepath.Join(e.cfg.Dir, indexFileName), append(body, '\n'))
 	}
+	e.mu.Lock()
+	e.saveErr = err
+	e.dirty = e.dirty || err != nil
+	e.mu.Unlock()
 	if err != nil {
-		e.mu.Lock()
-		e.dirty = true
-		e.mu.Unlock()
 		e.action("write_index_error", "error", err.Error())
 		return fmt.Errorf("write api cache index: %w", err)
 	}

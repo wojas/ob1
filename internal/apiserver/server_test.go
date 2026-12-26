@@ -461,6 +461,7 @@ func newTestManager(root string, logger *slog.Logger, token string, state vaults
 	manager := NewManager(root, logger, token, state, Options{})
 	manager.config.RetryMin = 5 * time.Millisecond
 	manager.config.RetryMax = 50 * time.Millisecond
+	manager.config.RetrySlowMax = 50 * time.Millisecond
 	manager.config.FileRetryMin = 20 * time.Millisecond
 	manager.config.FileRetryMax = 100 * time.Millisecond
 	manager.config.MaxConnections = 1000

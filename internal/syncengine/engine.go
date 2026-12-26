@@ -57,6 +57,11 @@ type Engine struct {
 	blocked        map[string]bool // paths that wait for the mirror
 	noRoom         int64           // smallest file that did not fit on the disk; 0 if all did
 
+	storageErr      error // why no connection may be opened; see recordConnection
+	storageFailures int
+	saving          sync.Mutex // held while the index is saved
+	saveErr         error      // why the index was not saved the last time
+
 	// unclean says that the earlier run did not end with Close, or lost its index.
 	// Files in the mirror that are not in the index can then be its own, so the
 	// first scan waits until everything is up to date.
@@ -90,11 +95,13 @@ type Engine struct {
 	offline     bool // the last attempt to connect, or the last connection, failed
 	refused     bool // the server did not accept the account token
 	exhausted   bool
+	waiting     string // why there is no connection attempt before nextAttempt
 	lastErr     string
 	firstErr    error // set if the first connection failed
 	started     time.Time
 	lastSync    time.Time
 	lastFull    time.Time
+	knownSince  time.Time // from when on deleted files are remembered; see Snapshot
 	savedSync   time.Time // lastSync in the index file
 	nextAttempt time.Time
 
@@ -103,6 +110,7 @@ type Engine struct {
 	notifyWake chan struct{}
 	resync     chan struct{}
 	scanNow    chan struct{}
+	saveNow    chan struct{} // the index is worth saving before IndexInterval is over
 }
 
 // ErrStillRunning is returned by Close if something did not end in time, and can
@@ -117,7 +125,7 @@ func New(cfg Config) *Engine {
 	return &Engine{
 		cfg:        cfg,
 		logger:     cfg.Logger,
-		budget:     budget{max: cfg.MaxConnections, window: cfg.ConnectionWindow, file: filepath.Join(cfg.Dir, "connections.json")},
+		budget:     budget{max: cfg.MaxConnections, window: cfg.ConnectionWindow, file: filepath.Join(cfg.Dir, "connections.json"), retryMin: cfg.RetryMin, retryMax: cfg.RetryMax, slowMax: cfg.RetrySlowMax, pauseMax: cfg.RefusedRetryMax},
 		needFull:   true,
 		failing:    make(map[string]bool),
 		blocked:    make(map[string]bool),
@@ -130,6 +138,7 @@ func New(cfg Config) *Engine {
 		notifyWake: make(chan struct{}, 1),
 		resync:     make(chan struct{}, 1),
 		scanNow:    make(chan struct{}, 1),
+		saveNow:    make(chan struct{}, 1),
 	}
 }
 
@@ -173,13 +182,17 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 	if e.unclean {
 		e.lockFolders()
-	} else {
-		e.scan()
+	} else if e.scan() {
+		e.needFull = true
 	}
 	if info, err := m.files.Load().Lstat("."); locksFolders && err == nil && info.Mode().Perm()&0o222 != 0 {
 		e.logger.Warn("cannot make the folders of the mirror read-only, so agents get no error when they change files there", "path", e.files, "mode", info.Mode().Perm())
 	}
-	e.budget.load(time.Now())
+	if e.budget.load(time.Now()) {
+		if err := e.budget.save(e.budget.file); err != nil {
+			e.logger.Warn("cannot save the connection history", "error", err)
+		}
+	}
 	e.action("mirror_opened", "path", e.files, "folds_case", m.rules.FoldsCase, "folds_unicode", m.rules.FoldsUnicode)
 
 	for path := range e.state.entries {
@@ -297,36 +310,46 @@ func (e *Engine) idleLocked() bool {
 
 // connectLoop keeps one connection open.
 func (e *Engine) connectLoop(ctx context.Context) {
-	attempt, refusals := 0, 0
+	refusals := 0
 	for ctx.Err() == nil {
-		if !e.waitForBudget(ctx) {
+		if !e.waitForTurn(ctx) {
 			return
 		}
 		started := time.Now()
-		err := e.connectOnce(ctx)
+		accepted, err := e.connectOnce(ctx)
 		if ctx.Err() != nil {
 			return
 		}
+		if accepted {
+			refusals = 0
+		}
 
 		var refused *refusedError
-		var delay time.Duration
 		planned := errors.Is(err, errResync) || errors.Is(err, errOvertaken)
+		e.mu.Lock()
+		delay, reason, stable := e.budget.delay(), e.budget.slowReason(), e.budget.Early == 0
 		switch {
 		case errors.As(err, &refused):
 			refusals++
-			delay = retryDelay(refusals, e.cfg.RetryMax, e.cfg.RefusedRetryMax)
-		case planned:
-			delay = e.cfg.RetryMin
-		default:
-			refusals = 0
-			if time.Since(started) >= e.cfg.StableAfter {
-				attempt = 0
+			delay, reason = retryDelay(refusals, e.cfg.RetryMax, e.cfg.RefusedRetryMax), "the server refused the last connection"
+			if refused.busy {
+				// The next run of the program has to know that too.
+				delay, reason = max(delay, min(refused.after, e.cfg.RefusedRetryMax)), "the server asked to wait"
+				e.budget.NotBefore = time.Now().Add(delay)
 			}
-			attempt++
-			delay = retryDelay(attempt, e.cfg.RetryMin, e.cfg.RetryMax)
+		case planned && reason == "":
+			delay = e.cfg.RetryMin
 		}
+		history := e.budget.snapshot()
+		e.mu.Unlock()
+		if refused != nil && refused.busy {
+			if err := history.save(e.budget.file); err != nil {
+				e.logger.Warn("cannot save how long the server asked to wait", "error", err)
+			}
+		}
+
 		level := slog.LevelWarn
-		if errors.Is(err, errResync) || time.Since(started) >= e.cfg.StableAfter {
+		if errors.Is(err, errResync) || stable {
 			level = slog.LevelInfo
 		}
 		e.logger.Log(ctx, level, "sync connection ended", "error", err, "retry_in", delay, "duration", time.Since(started).Round(time.Millisecond))
@@ -339,7 +362,7 @@ func (e *Engine) connectLoop(ctx context.Context) {
 		if !e.everSynced {
 			e.firstErr = err
 		}
-		e.nextAttempt = time.Now().Add(delay)
+		e.nextAttempt, e.waiting = time.Now().Add(delay), reason
 		e.broadcastLocked()
 		e.mu.Unlock()
 		if !sleep(ctx, delay) {
@@ -348,35 +371,99 @@ func (e *Engine) connectLoop(ctx context.Context) {
 	}
 }
 
-func (e *Engine) waitForBudget(ctx context.Context) bool {
+// waitForTurn returns when a connection may be opened, and has recorded that one is. It
+// reports false if ctx ended first.
+func (e *Engine) waitForTurn(ctx context.Context) bool {
 	for {
 		e.mu.Lock()
 		now := time.Now()
-		wait := e.budget.wait(now)
-		e.exhausted = wait > 0
-		if wait == 0 {
+		wait, reason, exhausted := e.budget.wait(now)
+		e.exhausted = exhausted
+		e.waiting = reason
+		if wait <= 0 {
 			e.nextAttempt = time.Time{}
-			opened := e.budget.take(now)
 			e.mu.Unlock()
-			if err := e.budget.save(opened); err != nil {
-				e.logger.Warn("cannot save the connection history", "error", err)
+			if e.recordConnection(now) {
+				return true
 			}
-			return true
+			e.mu.Lock()
+			wait = time.Until(e.nextAttempt)
+			e.mu.Unlock()
+			if !sleep(ctx, wait) {
+				return false
+			}
+			continue
 		}
 		e.nextAttempt = now.Add(wait)
+		e.broadcastLocked()
 		e.mu.Unlock()
-		e.logger.Warn("too many new connections; waiting to spare the server", "max", e.cfg.MaxConnections, "window", e.cfg.ConnectionWindow, "retry_in", wait.Round(time.Second))
-		e.action("connection_budget_exhausted", "retry_in", wait.String())
+		e.logger.Warn("waiting before connecting again, to spare the server", "reason", reason, "retry_in", wait.Round(time.Second))
+		e.action("connection_delayed", "reason", reason, "budget_exhausted", exhausted, "retry_in", wait.String())
 		if !sleep(ctx, wait) {
 			return false
 		}
 	}
 }
 
-// connectOnce opens a connection and uses it until it ends.
-func (e *Engine) connectOnce(ctx context.Context) error {
+// recordConnection saves that a connection is about to be opened, and everything else
+// that is not on the disk yet. If that is not possible, there must be no connection: the
+// next run of the program would know neither of it nor of what it brought, and a program
+// that is restarted over and over would then connect, and ask for the full listing, as
+// often as it is started.
+func (e *Engine) recordConnection(now time.Time) bool {
+	err := e.saveIndex(false)
+	if err == nil {
+		e.mu.Lock()
+		before := e.budget.take(now)
+		history := e.budget.snapshot()
+		e.mu.Unlock()
+		if err = history.save(e.budget.file); err != nil {
+			err = fmt.Errorf("write the connection history: %w", err)
+			e.mu.Lock()
+			e.budget.history = before
+			e.mu.Unlock()
+		}
+	}
+
 	e.mu.Lock()
-	full := e.needFull || time.Since(e.lastFull) >= e.cfg.FullSyncInterval
+	defer e.mu.Unlock()
+	if err == nil {
+		if e.storageErr != nil {
+			e.logger.Info("the state of ob1 can be saved again")
+			e.action("storage_usable")
+		}
+		e.storageErr, e.storageFailures = nil, 0
+		return true
+	}
+	e.storageErr = err
+	e.storageFailures++
+	delay := retryDelay(e.storageFailures, e.cfg.FileRetryMin, e.cfg.FileRetryMax)
+	e.nextAttempt, e.waiting = time.Now().Add(delay), "ob1 cannot save its state"
+	if !e.everSynced {
+		e.firstErr = err
+	}
+	e.logger.Warn("cannot save the state of ob1; there is no connection until that works", "path", e.cfg.Dir, "error", err, "retry_in", delay)
+	e.action("storage_error", "failures", e.storageFailures, "retry_in", delay.String(), "error", err.Error())
+	e.broadcastLocked()
+	return false
+}
+
+// connectionLasted is called when a connection has reached StableAfter.
+func (e *Engine) connectionLasted() {
+	e.mu.Lock()
+	e.budget.Early = 0
+	history := e.budget.snapshot()
+	e.mu.Unlock()
+	if err := history.save(e.budget.file); err != nil {
+		e.logger.Warn("cannot save the connection history", "error", err)
+	}
+}
+
+// connectOnce opens a connection and uses it until it ends. accepted says that the server
+// did not refuse it.
+func (e *Engine) connectOnce(ctx context.Context) (accepted bool, err error) {
+	e.mu.Lock()
+	full := e.needFull || !e.listedWithinLocked(e.cfg.FullSyncInterval)
 	version := e.state.cursor
 	if full {
 		version = 0
@@ -389,9 +476,17 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 
 	e.logger.Info("connecting to the sync server", "full_listing", full, "from_version", version)
 	e.action("connect", "full", full, "from_version", version)
+	opened := time.Now()
 	s, err := connect(ctx, &e.cfg, e.logger, version, full)
 	if err != nil {
-		return err
+		var refused *refusedError
+		if errors.As(err, &refused) && refused.init && !full {
+			// Maybe it is not the token, but the server does not know the cursor any more.
+			e.mu.Lock()
+			e.needFull, e.dirty = true, true
+			e.mu.Unlock()
+		}
+		return false, err
 	}
 	if full {
 		s.listing = make(map[string]remotelist.Push)
@@ -423,7 +518,7 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 		select {
 		case <-s.ready:
 		case <-s.done:
-			return s.cause()
+			return true, s.cause()
 		case <-keepalive.C:
 			keepalive.Reset(s.keepAlive(ctx))
 		}
@@ -432,19 +527,23 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 	due := time.NewTimer(time.Until(e.lastFull.Add(e.cfg.FullSyncInterval)))
 	e.mu.Unlock()
 	defer due.Stop()
+	lasted := time.NewTimer(time.Until(opened.Add(e.cfg.StableAfter)))
+	defer lasted.Stop()
 	for {
 		select {
 		case <-s.done:
-			return s.cause()
+			return true, s.cause()
 		case <-keepalive.C:
 			keepalive.Reset(s.keepAlive(ctx))
+		case <-lasted.C:
+			e.connectionLasted()
 		case <-due.C:
 			e.mu.Lock()
 			e.resyncLocked("scheduled")
 			e.mu.Unlock()
 		case <-e.resync:
 			if err := s.acquire(ctx); err != nil {
-				return err
+				return true, err
 			}
 			s.close(errResync)
 			s.release()
@@ -452,12 +551,19 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 	}
 }
 
+// listedWithinLocked reports whether the last full listing is not older than age. One in
+// the future, by a clock that was wrong, does not count.
+func (e *Engine) listedWithinLocked(age time.Duration) bool {
+	since := time.Since(e.lastFull)
+	return since >= 0 && since < age
+}
+
 // resyncLocked asks for a comparison with the full listing on a new connection.
 // Writes and downloads stop until that is done.
 func (e *Engine) resyncLocked(reason string) {
 	e.logger.Info("full listing requested", "reason", reason)
 	e.action("full_listing_requested", "reason", reason)
-	e.needFull = true
+	e.needFull, e.dirty = true, true
 	e.session = nil
 	select {
 	case e.resync <- struct{}{}:
@@ -541,13 +647,26 @@ func (e *Engine) onReady(s *session, version int64) error {
 		if len(e.undecoded) == 0 {
 			e.state.cursor = cursor
 		} else {
+			e.state.cursor = min(e.state.cursor, cursor) // a server that was set back can be behind it
 			e.logger.Warn("the listing has entries that cannot be decoded; keeping everything that seems to be missing", "count", len(e.undecoded))
 			e.action("incomplete_listing", "undecodable", len(e.undecoded), "version", e.state.cursor)
 		}
 		e.lastFull = time.Now()
+		e.knownSince = e.lastFull
 		e.needFull = false
 		e.listed = true
+		// So that a restart from now on does not ask for it again.
+		select {
+		case e.saveNow <- struct{}{}:
+		default:
+		}
 	} else {
+		if version > 0 && cursor < e.state.cursor {
+			// The server was set back, or is another one. There can be changes that have a
+			// lower uid than the cursor.
+			e.resyncLocked("the server is behind the cursor")
+			return errResync
+		}
 		e.advanceLocked(cursor)
 	}
 	e.dirty = true
@@ -653,14 +772,27 @@ func (e *Engine) setLocked(path string, v version, source Source) *entry {
 }
 
 func (e *Engine) indexLoop(ctx context.Context) {
-	for sleep(ctx, e.cfg.IndexInterval) {
+	failures := 0
+	for {
+		timer := time.NewTimer(retryDelay(failures+1, e.cfg.IndexInterval, max(e.cfg.IndexInterval, e.cfg.FileRetryMin)))
+		select {
+		case <-timer.C:
+		case <-e.saveNow:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+		timer.Stop()
 		e.mu.Lock()
 		if e.lastSync.Sub(e.savedSync) >= time.Hour {
 			e.dirty = true
 		}
 		e.mu.Unlock()
 		if err := e.saveIndex(false); err != nil {
+			failures++
 			e.logger.Warn("cannot save the index; trying again later", "error", err)
+		} else {
+			failures = 0
 		}
 	}
 }

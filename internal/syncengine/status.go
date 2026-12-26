@@ -24,8 +24,9 @@ const (
 	StateOffline State = "offline"
 	// StateStale: the last sync is longer ago than Config.StaleAfter.
 	StateStale State = "stale"
-	// StateMirrorError: connected, but the mirror takes no files, so it misses every
-	// change since that began.
+	// StateMirrorError: something cannot be stored here. Either there is a connection, but
+	// the mirror takes no files, so it misses every change since that began. Or ob1 cannot
+	// save its own state, and opens no connection until it can.
 	StateMirrorError State = "mirror_error"
 	// StateAuthRejected: the server does not accept the account token. Only a new
 	// token helps.
@@ -74,10 +75,14 @@ type Status struct {
 	OverwriteCount int
 	Overwrites     []Overwrite
 
-	// MirrorError says why the mirror takes no files at all. Nothing is downloaded
-	// until a local test succeeds, the next one at MirrorRetryAt.
+	// MirrorError says why the mirror takes no files at all, or why the state of ob1 cannot
+	// be saved. Nothing is downloaded, or no connection is opened, until a local test
+	// succeeds, the next one at MirrorRetryAt.
 	MirrorError   string
 	MirrorRetryAt time.Time
+	// StorageError says why the state of ob1 cannot be saved. A connection that is open stays,
+	// but the next one has to wait until that works.
+	StorageError string
 
 	// AuthRejected is set while the server refuses the connection, most likely
 	// because of the account token.
@@ -115,6 +120,10 @@ type ConnectionStatus struct {
 	NextAttempt time.Time
 	// Exhausted says that the wait is because of the budget.
 	Exhausted bool
+	// Reason says why the wait is longer than after a connection that just broke.
+	Reason string
+	// Early counts the connections since the last one that reached Config.StableAfter.
+	Early int
 }
 
 // State returns the state and the time of the last sync, which is zero if there
@@ -131,6 +140,8 @@ func (e *Engine) stateLocked() State {
 		since = e.started
 	}
 	switch {
+	case e.storageErr != nil:
+		return StateMirrorError
 	case e.refused:
 		return StateAuthRejected
 	case e.session != nil && e.mirrorErr != nil:
@@ -151,7 +162,6 @@ func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := time.Now()
-	e.budget.expire(now)
 	status := Status{
 		State:          e.stateLocked(),
 		InitialSync:    !e.complete,
@@ -172,15 +182,24 @@ func (e *Engine) Status() Status {
 		LastScan:       e.lastScan,
 		ScanError:      e.scanErr,
 		Connections: ConnectionStatus{
-			Used:        len(e.budget.opened),
+			Used:        e.budget.used(now),
 			Max:         e.budget.max,
 			Window:      e.budget.window,
 			NextAttempt: e.nextAttempt,
 			Exhausted:   e.exhausted,
+			Reason:      e.waiting,
+			Early:       e.budget.Early,
 		},
 	}
 	if e.mirrorErr != nil {
 		status.MirrorError, status.MirrorRetryAt = e.mirrorErr.Error(), e.mirrorRetryAt
+	}
+	if e.saveErr != nil {
+		status.StorageError = e.saveErr.Error()
+	}
+	if e.storageErr != nil {
+		status.StorageError = e.storageErr.Error()
+		status.MirrorError, status.MirrorRetryAt = "cannot save the state of ob1: "+e.storageErr.Error(), e.nextAttempt
 	}
 	status.Undecodable.Count = len(e.undecoded)
 	if uids := slices.Sorted(maps.Keys(e.undecoded)); len(uids) != 0 {
