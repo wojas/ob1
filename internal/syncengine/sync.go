@@ -58,8 +58,8 @@ func (e *Engine) workLoop(ctx context.Context) {
 		e.downloading = download != ""
 		e.busy = local != "" || test || e.downloading
 		if !e.busy {
-			if s != nil && !e.complete && e.idleLocked() && e.mirrorErr == nil {
-				e.complete, e.dirty = true, true
+			if s != nil && !(e.complete && e.filled) && e.idleLocked() && e.mirrorErr == nil {
+				e.complete, e.filled, e.dirty = true, true, true
 				e.action("initial_sync_complete", "entries", len(e.state.entries))
 			}
 			e.broadcastLocked()

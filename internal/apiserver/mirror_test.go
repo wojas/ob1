@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wojas/ob1/internal/syncengine"
+	"github.com/wojas/ob1/internal/testserver"
 )
 
 func TestMirrorFolderThatIsGone(t *testing.T) {
@@ -123,5 +124,64 @@ func TestMirrorOutsideOfTheStateDirectory(t *testing.T) {
 	}
 	if body, _ := h.remote.FileBody("dir/b.md"); string(body) != "beta" {
 		t.Fatalf("the server has %q", body)
+	}
+}
+
+func TestMirrorIsReadableOnceItIsComplete(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "b.md": []byte("beta"), "broken.md": []byte("x")})
+	h.stop()
+	h.root = t.TempDir()
+	dir := filepath.Join(t.TempDir(), "mirror")
+	h.configure = func(cfg *syncengine.Config) {
+		cfg.MirrorDir, cfg.RequestTimeout = dir, time.Minute
+	}
+	// Downloads go in the order of the paths. broken.md fails, and b.md hangs.
+	release := make(chan struct{})
+	block := func(ev testserver.Event) testserver.Fault {
+		switch {
+		case ev.Op == "pull" && ev.Path == "b.md":
+			return testserver.Fault{Before: func() { <-release }}
+		case ev.Op == "pull" && ev.Path == "broken.md":
+			return testserver.Fault{Reply: `{"err":"boom"}`}
+		}
+		return testserver.Fault{}
+	}
+	h.remote.SetHook(block)
+	requireNoError(t, h.startOffline())
+	waitFor(t, testTimeout, func() bool { return h.get("a.md").body == "alpha" })
+	if report := h.status(); report.Mirror.Readable || !report.Sync.InitialSync {
+		t.Fatalf("status during the first sync: %+v", report)
+	}
+	close(release)
+	waitFor(t, testTimeout, func() bool { return h.status().Mirror.Readable })
+	if report := h.status().Mirror; report.Pending.Count != 0 || report.Unavailable.Count != 1 {
+		t.Fatalf("status %+v", report)
+	}
+
+	// Without a connection, and after a restart, nothing is missing.
+	h.remote.SetHook(refuseConnections)
+	h.remote.DropConnections()
+	h.waitForState(syncengine.StateOffline)
+	if !h.status().Mirror.Readable {
+		t.Fatal("not readable without a connection")
+	}
+	h.stop()
+	requireNoError(t, h.startOffline())
+	if !h.status().Mirror.Readable {
+		t.Fatal("not readable after a restart")
+	}
+
+	// A new and empty folder does not have the files of the index.
+	h.stop()
+	dir = filepath.Join(t.TempDir(), "mirror")
+	h.configure = func(cfg *syncengine.Config) { cfg.MirrorDir, cfg.MirrorMoved = dir, true }
+	requireNoError(t, h.startOffline())
+	if h.status().Mirror.Readable {
+		t.Fatal("an empty mirror is readable")
+	}
+	h.remote.SetHook(nil)
+	waitFor(t, testTimeout, func() bool { return h.status().Mirror.Readable })
+	if body, err := os.ReadFile(filepath.Join(dir, "b.md")); err != nil || string(body) != "beta" {
+		t.Fatalf("b.md: %q, %v", body, err)
 	}
 }

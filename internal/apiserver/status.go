@@ -64,8 +64,8 @@ type ConnectionReport struct {
 type MirrorReport struct {
 	Path string `json:"path"`
 	// Readable says that agents may read the files at Path directly. It is false
-	// while there is an Error, because that can be another folder then. Nobody may
-	// ever change them.
+	// until all files have been downloaded once, and while there is an Error, because
+	// that can be another folder then. Nobody may ever change them.
 	Readable bool `json:"readable"`
 	// Error says why the mirror takes no files at all, and RetryAt when that is
 	// tested again. Until then, nothing is downloaded.
@@ -130,7 +130,7 @@ func (m *Manager) Report() StatusReport {
 		},
 		Mirror: MirrorReport{
 			Path:        m.engine.FilesDir(),
-			Readable:    m.config.MirrorDir != "" && status.MirrorError == "",
+			Readable:    m.config.MirrorDir != "" && status.Filled && status.MirrorError == "",
 			Error:       status.MirrorError,
 			RetryAt:     status.MirrorRetryAt.UTC(),
 			Files:       status.Files,

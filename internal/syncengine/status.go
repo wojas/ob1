@@ -46,6 +46,10 @@ type Status struct {
 	StaleAfter   time.Duration // see Config
 	// InitialSync is set until everything has been downloaded once.
 	InitialSync bool
+	// Filled says that the mirror has every file, except for what Pending, Unavailable
+	// and Collisions list. It is false during the initial sync, and after a start with
+	// files missing until those are back.
+	Filled bool
 	// Undecodable are entries from the server whose path cannot be read. What they
 	// change is not in the mirror.
 	Undecodable Undecodable
@@ -145,6 +149,7 @@ func (e *Engine) Status() Status {
 	status := Status{
 		State:        e.stateLocked(),
 		InitialSync:  !e.complete,
+		Filled:       e.filled,
 		Connected:    e.connected,
 		CaughtUp:     e.session != nil,
 		LastSync:     e.lastSync,

@@ -98,6 +98,7 @@ func (e *Engine) loadIndex(index indexFile) error {
 	}
 	e.state.cursor = index.Version
 	e.complete = index.Complete || index.SchemaVersion == 1
+	e.filled = e.complete && missing == 0 && invalid == 0
 	e.listed = e.complete || index.Version != 0 || len(index.Entries) != 0
 	e.lastSync, e.savedSync, e.lastFull = index.LastSync, index.LastSync, index.LastFullSync
 	e.unclean = !index.Clean
