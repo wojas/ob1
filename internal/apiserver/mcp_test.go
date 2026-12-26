@@ -344,6 +344,136 @@ func TestRESTAndMCPAgree(t *testing.T) {
 	}
 }
 
+// What another device does at the same moment, and requests that are repeated, also have the
+// same outcome over both.
+func TestRESTAndMCPAgreeAboutOtherDevices(t *testing.T) {
+	files := map[string][]byte{"a.md": []byte("one\ntwo\n")}
+	etag := etagOf("one\ntwo\n")
+	theirs := func(body string) func(h *apiHarness) {
+		return func(h *apiHarness) {
+			h.remote.SetDevice("phone")
+			h.atTheEnd("a.md", func(n int) {
+				if n == 1 {
+					requireNoError(t, h.remote.SetFileBody("a.md", []byte(body)))
+				}
+			})
+		}
+	}
+	theirDelete := func(h *apiHarness) {
+		h.atTheEnd("a.md", func(int) { requireNoError(t, h.remote.DeleteFile("a.md")) })
+	}
+	// unresolved makes the first of two equal requests one with an unknown outcome, and
+	// lets another device change the note before the second.
+	unresolved := func(h *apiHarness) {
+		var once sync.Once
+		h.remote.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+			if ev.Op == "chunk" {
+				once.Do(func() { fault = testserver.Fault{LoseReply: true} })
+			}
+			return fault
+		})
+	}
+	noKeys := func(h *apiHarness) {
+		name := filepath.Join(h.root, ".ob1", "api-cache", "keys.json")
+		requireNoError(t, os.RemoveAll(name))
+		requireNoError(t, os.MkdirAll(filepath.Join(name, "x"), 0o700))
+	}
+	ifMatch := map[string]string{"If-Match": etag}
+	const overwrote, merged = "overwrote", "merged_with_concurrent_change"
+	const history = "It is still in the version history|Their version is still in the version history"
+	for _, tc := range []struct {
+		name    string
+		prepare func(h *apiHarness)
+		rest    func(h *apiHarness) apiResponse
+		tool    string
+		in      args
+		fields  []string // of a reply, else the text of the error is compared
+		words   []string // in the text of the tool
+		again   bool
+	}{
+		{"replace", theirs("theirs"), func(h *apiHarness) apiResponse { return h.put("a.md", "x", ifMatch) },
+			"replace_note", args{"path": "a.md", "text": "x", "version": etag}, []string{overwrote}, []string{"replaced it", history, `"phone"`, "Tell the user"}, false},
+		{"create", func(h *apiHarness) {
+			h.atTheEnd("b.md", func(int) { requireNoError(t, h.remote.SetFileBody("b.md", []byte("theirs"))) })
+		}, func(h *apiHarness) apiResponse { return h.put("b.md", "x", map[string]string{"If-None-Match": "*"}) },
+			"create_note", args{"path": "b.md", "text": "x"}, []string{overwrote}, []string{"replaced it", history}, false},
+		{"delete", theirs("theirs"), func(h *apiHarness) apiResponse { return h.delete("a.md", etag) },
+			"delete_note", args{"path": "a.md", "version": etag}, []string{overwrote}, []string{"Deleted a.md", "have not read", history}, false},
+		{"rename", theirs("theirs"), func(h *apiHarness) apiResponse { return h.rename("a.md", "b.md", etag) },
+			"rename_note", args{"from": "a.md", "to": "b.md", "version": etag}, []string{overwrote}, []string{"under its old name, a.md", history}, false},
+		{"append", theirs("theirs"), func(h *apiHarness) apiResponse { return h.post("/api/append/a.md", "x") },
+			"append_to_note", args{"path": "a.md", "text": "x"}, []string{merged}, []string{"on top of that version"}, false},
+		{"append to a deleted note", theirDelete, func(h *apiHarness) apiResponse { return h.post("/api/append/a.md", "x") },
+			"append_to_note", args{"path": "a.md", "text": "x"}, []string{overwrote}, []string{"exists again", "Tell the user"}, false},
+		{"edit", theirs("1\ntwo\n"), func(h *apiHarness) apiResponse { return h.edit("a.md", "two", "2") },
+			"edit_note", args{"path": "a.md", "old": "two", "new": "2"}, []string{merged}, []string{"on top of that version"}, false},
+		{"edit of the same place", theirs("one\n2.0\n"), func(h *apiHarness) apiResponse { return h.edit("a.md", "two", "2") },
+			"edit_note", args{"path": "a.md", "old": "two", "new": "2"}, []string{overwrote}, []string{"replaced it", history}, false},
+		{"append with an unknown outcome", unresolved, func(h *apiHarness) apiResponse { return h.post("/api/append/a.md", "x", "Idempotency-Key", "k") },
+			"append_to_note", args{"path": "a.md", "text": "x", "idempotency_key": "k"}, nil,
+			[]string{"it cannot be determined whether the earlier append was stored", "Nothing was changed now", "read_note", "new idempotency_key"}, true},
+		{"edit with an unknown outcome", unresolved, func(h *apiHarness) apiResponse { return h.edit("a.md", "two", "2", "Idempotency-Key", "k") },
+			"edit_note", args{"path": "a.md", "old": "two", "new": "2", "idempotency_key": "k"}, nil,
+			[]string{"it cannot be determined whether the earlier edit was stored", "Nothing was changed now", "read_note", "new idempotency_key"}, true},
+		{"append without a record", noKeys, func(h *apiHarness) apiResponse { return h.post("/api/append/a.md", "x", "Idempotency-Key", "k") },
+			"append_to_note", args{"path": "a.md", "text": "x", "idempotency_key": "k"}, nil, []string{"cannot be recorded", "Nothing was changed", "Without idempotency_key", "retry_after_seconds: 60"}, false},
+		{"edit without a record", noKeys, func(h *apiHarness) apiResponse { return h.edit("a.md", "two", "2", "Idempotency-Key", "k") },
+			"edit_note", args{"path": "a.md", "old": "two", "new": "2", "idempotency_key": "k"}, nil, []string{"cannot be recorded", "Nothing was changed", "Tell the user"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rest, tools := newAPIHarness(t, files), newAPIHarness(t, files)
+			c := tools.mcp()
+			tc.prepare(rest)
+			tc.prepare(tools)
+			resp, result := tc.rest(rest), c.call(tc.tool, tc.in)
+			if tc.again {
+				if resp.status != http.StatusBadGateway || !strings.HasPrefix(resultText(result), "OUTCOME UNKNOWN: ") {
+					t.Fatalf("REST %d %s, MCP %s", resp.status, resp.body, resultText(result))
+				}
+				for _, h := range []*apiHarness{rest, tools} {
+					requireNoError(t, h.remote.SetFileBody("a.md", []byte("theirs")))
+					h.sync()
+				}
+				resp, result = tc.rest(rest), c.call(tc.tool, tc.in)
+			}
+			text := resultText(result)
+			if refused := resp.status >= 400; refused != result.IsError || refused != (tc.fields == nil) {
+				t.Fatalf("REST %d %s, MCP %s", resp.status, resp.body, text)
+			}
+			if tc.again && resp.status != http.StatusConflict {
+				t.Fatalf("REST %d %s", resp.status, resp.body)
+			}
+			if !result.IsError {
+				encoded, _ := json.Marshal(result.StructuredContent)
+				for _, name := range []string{overwrote, merged} {
+					want := slices.Contains(tc.fields, name)
+					for _, reply := range []string{resp.body, string(encoded)} {
+						if strings.Contains(reply, `"`+name+`"`) != want {
+							t.Errorf("%s is not %v in %s", name, want, reply)
+						}
+					}
+					if strings.Contains(text, "\n"+name+": ") != want {
+						t.Errorf("%s is not %v in %s", name, want, text)
+					}
+				}
+			}
+			for _, words := range tc.words {
+				if !slices.ContainsFunc(strings.Split(words, "|"), func(word string) bool { return strings.Contains(text, word) }) {
+					t.Errorf("no %q in: %s", words, text)
+				}
+			}
+			if restWords.MatchString(text) || strings.Contains(text, tools.root) || strings.Contains(text, "keys.json") {
+				t.Errorf("not for an agent: %s", text)
+			}
+			rest.remote.SetHook(nil)
+			tools.remote.SetHook(nil)
+			if want, got := fmt.Sprint(rest.remote.Contents()), fmt.Sprint(tools.remote.Contents()); want != got {
+				t.Fatalf("REST made %s, MCP %s", want, got)
+			}
+		})
+	}
+}
+
 func TestMCPAccess(t *testing.T) {
 	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
 	for _, token := range []string{"", "wrong"} {

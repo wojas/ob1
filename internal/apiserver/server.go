@@ -289,8 +289,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if over != nil {
-			const hint = "Another device changed this note at the same moment, just before it was deleted, so you have deleted a version that you have not read. It is still in the version history of the note in Obsidian. Tell the user, who can restore it there."
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": over.Path, "overwrote": overwroteReply(over, hint)})
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": over.Path, "overwrote": overwroteReply(over, deletedUnreadHint)})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -554,10 +553,13 @@ func fromEngine(err error) error {
 			tools("the idempotency_key was used for another call", "Nothing was changed. Use a new key for each change, and the same key only to repeat exactly the same call.")
 	case errors.Is(err, syncengine.ErrKeyNotSaved):
 		return httpError{
-			status:     http.StatusServiceUnavailable,
-			message:    err.Error(),
-			hint:       "Nothing was changed. The API cannot write to its own directory, so after a restart it could not tell that this request was repeated. Tell the operator. Without an Idempotency-Key the change is possible, but then look whether it was stored before you repeat it.",
-			retryAfter: time.Minute,
+			status:  http.StatusServiceUnavailable,
+			message: err.Error(),
+			hint:    "Nothing was changed. The API cannot write to its own directory, so after a restart it could not tell that this request was repeated. Tell the operator. Without an Idempotency-Key the change is possible, but then look whether it was stored before you repeat it.",
+			// The message has the name of a file of the API.
+			toolMessage: "the idempotency_key cannot be recorded",
+			toolHint:    "Nothing was changed. The server cannot write its own records, so after a restart it could not tell that this call was repeated. Tell the user. Without idempotency_key the change is possible, but if its outcome is not known then, use read_note to see whether it was stored before you repeat it.",
+			retryAfter:  time.Minute,
 		}
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return httpError{

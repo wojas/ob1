@@ -70,6 +70,9 @@ func overwroteReply(over *syncengine.Overwritten, hint string) map[string]any {
 	return map[string]any{"path": over.Path, "uid": over.UID, "device": over.Device, "time": over.Time, "deleted": over.Deleted, "hint": hint}
 }
 
+// deletedUnreadHint is for a deletion.
+const deletedUnreadHint = "Another device changed this note at the same moment, just before it was deleted, so you have deleted a version that you have not read. It is still in the version history of the note in Obsidian. Tell the user, who can restore it there."
+
 func overwroteHint(over *syncengine.Overwritten, stored string) string {
 	const recover = " Their version is still in the version history of the note in Obsidian. Tell the user, who can look there."
 	switch {

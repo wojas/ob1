@@ -271,8 +271,11 @@ func (m *Manager) mirrorFile(vaultPath string) string {
 	return filepath.Join(m.engine.FilesDir(), filepath.FromSlash(vaultPath))
 }
 
-// stored describes a file that the server has stored.
-func stored(what string, result syncengine.PutResult, repeated bool) answer {
+const mergedToolHint = "Another device changed this note at the same moment. Your change was made again on top of that version. Use read_note if you need the text as it is now."
+
+// stored describes a file that the server has stored. merged is explained in
+// syncengine.AppendResult.
+func stored(what string, result syncengine.PutResult, repeated bool, merged bool) answer {
 	out := answer{
 		text:   what + " " + result.Path + "\nversion: " + result.Hash,
 		fields: map[string]any{"path": result.Path, "version": result.Hash},
@@ -285,7 +288,20 @@ func stored(what string, result syncengine.PutResult, repeated bool) answer {
 		out.text += "\n" + pendingHint
 		out.fields["hint"] = pendingHint
 	}
+	if merged {
+		out.text += "\nmerged_with_concurrent_change: " + mergedToolHint
+		out.fields["merged_with_concurrent_change"] = true
+	}
+	if over := result.Overwrote; over != nil {
+		out.addOverwrote(over, overwroteHint(over, result.Path))
+	}
 	return out
+}
+
+// addOverwrote says that a change has replaced a version of another device.
+func (a *answer) addOverwrote(over *syncengine.Overwritten, hint string) {
+	a.text += fmt.Sprintf("\noverwrote: %s (Device %q, %s.)", hint, over.Device, over.Time.Format(time.RFC3339))
+	a.fields["overwrote"] = overwroteReply(over, hint)
 }
 
 func (m *Manager) toolAppend(ctx context.Context, in appendInput) (answer, error) {
@@ -297,7 +313,7 @@ func (m *Manager) toolAppend(ctx context.Context, in appendInput) (answer, error
 	if result.Created {
 		what = "Created"
 	}
-	out := stored(what, result.PutResult, result.Repeated)
+	out := stored(what, result.PutResult, result.Repeated, result.Merged)
 	out.fields["created"] = result.Created
 	return out, nil
 }
@@ -307,7 +323,7 @@ func (m *Manager) toolEdit(ctx context.Context, in editInput) (answer, error) {
 	if err != nil {
 		return answer{}, err
 	}
-	return stored("Edited", result.PutResult, result.Repeated), nil
+	return stored("Edited", result.PutResult, result.Repeated, result.Merged), nil
 }
 
 func (m *Manager) toolCreate(ctx context.Context, in createInput) (answer, error) {
@@ -315,7 +331,7 @@ func (m *Manager) toolCreate(ctx context.Context, in createInput) (answer, error
 	if err != nil {
 		return answer{}, err
 	}
-	return stored("Created", result, false), nil
+	return stored("Created", result, false, false), nil
 }
 
 func (m *Manager) toolReplace(ctx context.Context, in replaceInput) (answer, error) {
@@ -330,7 +346,7 @@ func (m *Manager) toolReplace(ctx context.Context, in replaceInput) (answer, err
 	if err != nil {
 		return answer{}, err
 	}
-	return stored("Replaced", result, false), nil
+	return stored("Replaced", result, false, false), nil
 }
 
 func (m *Manager) toolRename(ctx context.Context, in renameInput) (answer, error) {
@@ -338,17 +354,22 @@ func (m *Manager) toolRename(ctx context.Context, in renameInput) (answer, error
 	if err != nil {
 		return answer{}, err
 	}
-	out := stored("Renamed "+result.From+" to", result.PutResult, false)
+	out := stored("Renamed "+result.From+" to", result.PutResult, false, false)
 	out.text += "\nLinks in other notes were not updated."
 	out.fields["from"] = result.From
 	return out, nil
 }
 
 func (m *Manager) toolDelete(ctx context.Context, in deleteInput) (answer, error) {
-	if _, err := m.ConditionalDelete(ctx, in.Path, in.Version); err != nil {
+	over, err := m.ConditionalDelete(ctx, in.Path, in.Version)
+	if err != nil {
 		return answer{}, err
 	}
-	return answer{text: "Deleted " + in.Path, fields: map[string]any{"path": in.Path, "deleted": true}}, nil
+	out := answer{text: "Deleted " + in.Path, fields: map[string]any{"path": in.Path, "deleted": true}}
+	if over != nil {
+		out.addOverwrote(over, deletedUnreadHint)
+	}
+	return out, nil
 }
 
 func (m *Manager) toolStatus(context.Context, struct{}) (answer, error) {
