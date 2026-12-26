@@ -314,10 +314,12 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 	// The slots only change with mirrorMu held. What does change is taken here.
 	copies := make(map[string]localCopy)
 	files := make(map[string]string) // the exact name of the file that belongs there
+	names := make(spellings)
 	e.mu.Lock()
 	folders := e.foldersLocked()
 	for key, owner := range e.state.slots {
 		copies[key] = e.state.entries[owner].copy
+		names.add(key, owner)
 	}
 	for key, owners := range e.state.files {
 		files[key] = path.Base(owners[0])
@@ -330,6 +332,7 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 		kind ForeignKind
 	}
 	var found []finding
+	var misspelled []string
 	var problems []error
 	complete := true
 	present := make(map[string]bool)
@@ -355,6 +358,9 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 		if item.IsDir() {
 			if folders[key] {
 				e.mirror.lockFolder(name)
+				if names.wanted(e.mirror.rules, key, name) != "" {
+					misspelled = append(misspelled, name)
+				}
 				return nil
 			}
 			if !e.mirror.removeEmpty(name) {
@@ -390,6 +396,9 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 			if same {
 				if err := e.mirror.lockFile(name); err != nil {
 					problems = append(problems, err)
+				}
+				if names.wanted(e.mirror.rules, key, name) != "" {
+					misspelled = append(misspelled, name)
 				}
 				return nil
 			}
@@ -432,7 +441,41 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 		e.noteForeign(ForeignChange{Path: ent.path, Kind: ForeignRemoved, At: now.UTC()})
 		e.forget(ent)
 	}
+	for _, name := range slices.Backward(misspelled) { // what is in a folder first
+		wanted := names.wanted(e.mirror.rules, e.mirror.rules.key(name), name)
+		if err := e.mirror.respell(name, wanted); errors.Is(err, fs.ErrNotExist) {
+			continue // the next scan looks again
+		} else if err != nil {
+			problems = append(problems, fmt.Errorf("correct a name in the mirror: %w", err))
+			continue
+		}
+		e.logger.Info("corrected the letter case or Unicode form of a name in the mirror", "was", name, "name", wanted)
+		e.action("correct_name", "path", name, "name", wanted)
+	}
 	return counts, errors.Join(problems...)
+}
+
+// spellings has the names that files and folders may have on disk, by key. A file has one.
+// A folder has several if the vault has it in more than one spelling.
+type spellings map[string][]string
+
+// add takes the names in the path of a file.
+func (s spellings) add(key string, vaultPath string) {
+	keys, paths := append(parents(key), key), append(parents(vaultPath), vaultPath)
+	for i := range min(len(keys), len(paths)) {
+		if name := path.Base(paths[i]); !slices.Contains(s[keys[i]], name) {
+			s[keys[i]] = append(s[keys[i]], name)
+		}
+	}
+}
+
+// wanted returns the name that something on disk must get, or nothing if it has a right one.
+func (s spellings) wanted(rules NameRules, key string, onDisk string) string {
+	names := s[key]
+	if len(names) == 0 || slices.ContainsFunc(names, func(name string) bool { return rules.sameName(path.Base(onDisk), name) }) {
+		return ""
+	}
+	return slices.Min(names)
 }
 
 // touched records what a copy with unchanged contents looks like now.

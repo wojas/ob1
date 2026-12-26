@@ -631,6 +631,61 @@ func (m *mirror) setAside(name string, at time.Time) (kept string, err error) {
 	return target, nil
 }
 
+// respell gives a file or folder that is on disk under another spelling of its name the
+// wanted one, in the same folder. It never replaces anything: if something else has the
+// wanted name, it fails.
+func (m *mirror) respell(name string, base string) error {
+	root := m.files.Load()
+	wanted := path.Join(path.Dir(name), base)
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if other, err := root.Lstat(wanted); err == nil && !os.SameFile(info, other) {
+		return fmt.Errorf("rename %q to %q: %w", name, wanted, fs.ErrExist)
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	defer m.unlock(path.Dir(name))()
+	if info.IsDir() && locksFolders {
+		// macOS refuses to rename a read-only folder like this.
+		m.setFolderPerm(name, folderWrite)
+		defer func() {
+			m.lockFolder(name)
+			m.lockFolder(wanted)
+		}()
+	}
+	if err := root.Rename(name, wanted); err != nil {
+		return err
+	}
+	if done, err := m.rules.onDisk(root, wanted); done || err != nil {
+		return err
+	}
+	// The filesystem took both names for the same file, and did nothing.
+	return m.respellInSteps(name, wanted)
+}
+
+// respellInSteps is respell through a temporary name. If the second step does not happen,
+// the next scan moves the temporary name aside, like everything that it does not know.
+func (m *mirror) respellInSteps(name string, wanted string) error {
+	root := m.files.Load()
+	temp := path.Join(path.Dir(name), tempName("aside"))
+	if err := root.Rename(name, temp); err != nil {
+		return err
+	}
+	if _, err := root.Lstat(wanted); !errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(fmt.Errorf("rename %q to %q: %w", name, wanted, fs.ErrExist), err)
+	}
+	if err := root.Rename(temp, wanted); err != nil {
+		return err
+	}
+	done, err := m.rules.onDisk(root, wanted)
+	if err == nil && !done {
+		err = fmt.Errorf("the filesystem does not keep the name %q", wanted)
+	}
+	return err
+}
+
 // removeTree removes what copyAll has made, in which folders can be read-only.
 func removeTree(target string) {
 	_ = filepath.WalkDir(target, func(name string, entry fs.DirEntry, err error) error {

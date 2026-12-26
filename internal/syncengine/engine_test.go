@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/wojas/ob1/internal/remotelist"
 	"github.com/wojas/ob1/internal/testserver"
 	"github.com/wojas/ob1/internal/vaultcrypto"
@@ -1497,9 +1499,13 @@ func (h *harness) diff() string {
 }
 
 // diskKey allows for a folder that was renamed in letter case only, which can
-// keep its old name on disk. The name of a file must be exact.
+// keep its old name on disk until the next scan. The name of a file must be exact.
 func (h *harness) diskKey(name string) string {
-	return h.engine.mirror.rules.key(path.Dir(name)) + "/" + path.Base(name)
+	base := path.Base(name)
+	if h.engine.mirror.rules.AltersUnicode {
+		base = norm.NFC.String(base)
+	}
+	return h.engine.mirror.rules.key(path.Dir(name)) + "/" + base
 }
 
 func brief(contents map[string]string) string {

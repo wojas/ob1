@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	"golang.org/x/text/cases"
@@ -42,6 +43,16 @@ func CheckPath(vaultPath string) error {
 type NameRules struct {
 	FoldsCase    bool // note.md is Note.md
 	FoldsUnicode bool // é is e followed by a combining accent
+
+	// AltersUnicode says that a new file does not always get the Unicode form of its name
+	// that was asked for, as on HFS+.
+	AltersUnicode bool
+}
+
+// sameName reports whether a name on disk is the wanted one, as exactly as the filesystem
+// can store it.
+func (r NameRules) sameName(got string, want string) bool {
+	return got == want || r.AltersUnicode && norm.NFC.String(got) == norm.NFC.String(want)
 }
 
 // key returns the same string for all vault paths that share one local name.
@@ -74,7 +85,26 @@ func probeNameRules(dir *os.Root) (NameRules, error) {
 		_, err := dir.Lstat(strings.TrimSuffix(name, "a\u00e9") + suffix)
 		return err == nil
 	}
-	return NameRules{FoldsCase: finds("A\u00e9"), FoldsUnicode: finds("ae\u0301")}, nil
+	rules := NameRules{FoldsCase: finds("A\u00e9"), FoldsUnicode: finds("ae\u0301")}
+	if rules.FoldsUnicode {
+		exact, err := NameRules{}.onDisk(dir, name)
+		if err != nil {
+			return NameRules{}, fmt.Errorf("probe file names: %w", err)
+		}
+		rules.AltersUnicode = !exact
+	}
+	return rules, nil
+}
+
+// onDisk reports whether the last part of name is spelled like that on disk.
+func (r NameRules) onDisk(root *os.Root, name string) (bool, error) {
+	folder, err := root.Open(path.Dir(name))
+	if err != nil {
+		return false, err
+	}
+	defer folder.Close()
+	names, err := folder.Readdirnames(-1)
+	return slices.ContainsFunc(names, func(got string) bool { return r.sameName(got, path.Base(name)) }), err
 }
 
 func tempName(purpose string) string {

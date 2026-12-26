@@ -140,6 +140,10 @@ change. The API never uploads and never deletes it, but moves it to
   differs too, it is moved aside (`changed`). An untracked file, or a folder without
   tracked files in it, is moved aside as a whole (`added`). A missing file is downloaded
   again (`removed`). Symbolic links count as files and are never followed.
+- On a filesystem that ignores letter case or the Unicode form of names, a file or folder
+  can get another spelling of its name while its contents stay the same. A scan renames it
+  back in place. That is not counted as a foreign change. If something else has the right
+  name, nothing is renamed, and `scan_error` names both.
 - Before the API writes to a name in the mirror or removes it, it compares the hash of
   what is there, so that a foreign change between two scans is moved aside too.
 - If `rejected/` is on another filesystem than the mirror, the files are copied with their
@@ -306,8 +310,10 @@ Colliding names:
   keeps it. The others are stored in `collisions/`. They can be read and written
   as usual, but ripgrep does not search them. The same goes for the files below a
   path that is a file itself.
-- After a rename that only changes the letter case of a folder, that folder can
-  keep its old name in the mirror folder. The API always shows the right one.
+- After a rename that only changes the letter case or Unicode form of a folder, that folder
+  can keep its old name in the mirror folder until the next scan. The API always shows the
+  right one.
+- If the vault has one folder in several spellings, the mirror has any of them.
 
 The engine can report each change of the mirror to an observer
 (`Manager.SetObserver`). Nothing uses it yet.
