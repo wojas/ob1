@@ -1162,19 +1162,29 @@ func sendPush(logger *slog.Logger, conn *websocket.Conn, req pushRequest, encryp
 			return err
 		}
 
-		var ack serverMessage
-		if err := json.Unmarshal(ackBody, &ack); err != nil {
-			return fmt.Errorf("decode push chunk response: %w", err)
-		}
-		if ack.Status == "err" || ack.Res == "err" {
-			if strings.TrimSpace(ack.Msg) == "" {
-				return errors.New("push chunk failed")
-			}
-			return errors.New(strings.TrimSpace(ack.Msg))
+		if err := checkChunkAck(ackBody); err != nil {
+			return err
 		}
 	}
 
 	return nil
+}
+
+// checkChunkAck accepts only the one reply known to mean that the server took
+// an upload piece. Anything else counts as a failed upload: reporting a stored
+// file as failed is recoverable, reporting a rejected one as stored is not.
+func checkChunkAck(body []byte) error {
+	var ack serverMessage
+	if err := json.Unmarshal(body, &ack); err != nil {
+		return fmt.Errorf("decode push chunk response: %w", err)
+	}
+	if ack.Res == "ok" && ack.Err == "" && ack.Status != "err" {
+		return nil
+	}
+	if text := websocketErrorText(body, ack); text != "" {
+		return errors.New(text)
+	}
+	return fmt.Errorf("unexpected reply to an upload piece, the upload may not be stored: %.200s", strings.TrimSpace(string(body)))
 }
 
 func ptrInt(value int) *int {

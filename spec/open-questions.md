@@ -41,3 +41,16 @@ documentation and observed traffic.
 - Why this matters: local ETag checks prevent stale agent mistakes and
   concurrent local API writes, but cannot prove atomicity against a remote
   client that changes the same path after the final metadata refresh.
+
+## 2026-12-26
+
+1. Reply to an upload piece
+- Context: after each binary piece of a `push` the server sends a JSON reply.
+  The official client waits for it but ignores its contents.
+- Unclear: what the server sends for an accepted piece, whether the reply to
+  the last piece differs from the others, and what a rejected piece looks like.
+- Current client behavior: only `{"res":"ok"}` without an error field counts as
+  accepted. Any other reply fails the upload, and the error contains the reply.
+- Why this matters: if the real server acknowledges in another form, `put` and
+  API writes report a failure although the file was stored. The reverse, a
+  rejected upload reported as stored, would lose the new text.
