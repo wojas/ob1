@@ -14,6 +14,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/wojas/ob1/internal/syncengine"
 )
 
 type downloadInput struct {
@@ -134,7 +136,7 @@ func (m *Manager) selectFiles(in downloadInput) ([]EntryDTO, error) {
 		entry, there := byPath[m.engine.Resolve(vaultPath)]
 		switch {
 		case !there:
-			missing = append(missing, fmt.Sprintf("%q", raw))
+			missing = append(missing, raw)
 		case entry.Type == "folder":
 			return nil, errHTTP(http.StatusConflict, fmt.Sprintf("%q is a folder", raw), "No URL was made. Give it as folder, not in paths.")
 		default:
@@ -142,11 +144,7 @@ func (m *Manager) selectFiles(in downloadInput) ([]EntryDTO, error) {
 		}
 	}
 	if len(missing) != 0 {
-		names := strings.Join(missing[:min(len(missing), 10)], ", ")
-		if len(missing) > 10 {
-			names += fmt.Sprintf(" and %d more", len(missing)-10)
-		}
-		return nil, errHTTP(http.StatusNotFound, "not in the vault: "+names, "No URL was made. Look for the files with find_notes; letter case matters in paths.")
+		return nil, errHTTP(http.StatusNotFound, "not in the vault: "+someNames(missing), "No URL was made. Look for the files with find_notes; letter case matters in paths.")
 	}
 	if in.Folder != "" {
 		inFolder, err := m.findFiles(in.Folder, "", in.Glob)
@@ -168,17 +166,48 @@ func (m *Manager) selectFiles(in downloadInput) ([]EntryDTO, error) {
 	if len(selected) == 0 {
 		return nil, errHTTP(http.StatusNotFound, "no file matches", "No URL was made. find_notes with the same folder and glob shows what there is.")
 	}
+	var waiting []string
 	for _, entry := range selected {
 		if entry.ETag == "" {
-			return nil, httpError{
-				status:     http.StatusServiceUnavailable,
-				message:    fmt.Sprintf("the server has not downloaded %q yet", entry.Path),
-				hint:       "No URL was made. Wait for the time in retry_after_seconds and make the same call again. If that does not help, notes_status says why.",
-				retryAfter: 5 * time.Second,
-			}
+			waiting = append(waiting, entry.Path)
 		}
 	}
+	if len(waiting) != 0 {
+		return nil, m.errNotAvailableYet(waiting, "No URL was made.", "make the same call again")
+	}
 	return selected, nil
+}
+
+// someNames quotes the first names of a list for a message.
+func someNames(names []string) string {
+	const most = 10
+	quoted := make([]string, min(len(names), most))
+	for i := range quoted {
+		quoted[i] = fmt.Sprintf("%q", names[i])
+	}
+	text := strings.Join(quoted, ", ")
+	if len(names) > most {
+		text += fmt.Sprintf(" and %d more", len(names)-most)
+	}
+	return text
+}
+
+// errNotAvailableYet is for files that the vault has, but the mirror does not. outcome says
+// what was not done, and again how to try it later.
+func (m *Manager) errNotAvailableYet(vaultPaths []string, outcome string, again string) error {
+	wait := 5 * time.Second
+	for _, vaultPath := range vaultPaths {
+		var missing *syncengine.NotMirroredError
+		if errors.As(m.engine.CheckCopy(vaultPath), &missing) {
+			wait = max(wait, time.Until(missing.RetryAt)) // zero if it did not fail before
+		}
+	}
+	return httpError{
+		status:     http.StatusServiceUnavailable,
+		message:    "not available yet, because the server has not downloaded it: " + someNames(vaultPaths),
+		hint:       outcome + " The vault has this, and the server downloads it by itself. Try again later: wait for the time in retry_after_seconds, then " + again + ". notes_status says why something is still missing.",
+		retryAfter: wait,
+	}
 }
 
 const secretURL = "The URL is a secret: whoever has it can use it until then, so never put it in a note, a message or a file."

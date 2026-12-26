@@ -309,7 +309,7 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, ticket *ticket) er
 
 	file, err := s.manager.engine.Open(ticket.path)
 	if err != nil {
-		return errDownload(ticket.path, err)
+		return s.errDownload(ticket.path, err)
 	}
 	defer file.Close()
 	if file.Hash != ticket.version {
@@ -348,13 +348,21 @@ func contentType(vaultPath string) string {
 }
 
 // errDownload names the file, because the message can be about one of many.
-func errDownload(vaultPath string, err error) error {
+func (s *Server) errDownload(vaultPath string, err error) error {
+	var missing *syncengine.NotMirroredError
+	if errors.As(err, &missing) {
+		return s.errNotDownloaded(vaultPath)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return errHTTP(http.StatusConflict, fmt.Sprintf("%q is not there any more", vaultPath), "Nothing was transferred. The file was renamed or deleted since this URL was made. Look for it with find_notes, then call get_download_url again.")
 	}
 	out := transferWords(err)
 	out.message = fmt.Sprintf("%q: %s", vaultPath, out.message)
 	return out
+}
+
+func (s *Server) errNotDownloaded(vaultPaths ...string) error {
+	return s.manager.errNotAvailableYet(vaultPaths, "Nothing was transferred.", "run the same command again, or call get_download_url again if the URL has expired by then")
 }
 
 // checkArchive finds out what is wrong while that can still be said.
@@ -370,15 +378,22 @@ func (s *Server) checkArchive(ticket *ticket) error {
 		}
 	}
 	var total int64
+	var waiting []string
 	for _, vaultPath := range ticket.paths {
 		size, there := sizes[vaultPath]
 		if !there {
-			return errDownload(vaultPath, os.ErrNotExist)
+			return s.errDownload(vaultPath, os.ErrNotExist)
 		}
-		if err := s.manager.engine.CheckCopy(vaultPath); err != nil {
-			return errDownload(vaultPath, err)
+		var missing *syncengine.NotMirroredError
+		if err := s.manager.engine.CheckCopy(vaultPath); errors.As(err, &missing) {
+			waiting = append(waiting, vaultPath)
+		} else if err != nil {
+			return s.errDownload(vaultPath, err)
 		}
 		total += size
+	}
+	if len(waiting) != 0 {
+		return s.errNotDownloaded(waiting...)
 	}
 	if total > s.transfers.maxBytes {
 		return errHTTP(http.StatusConflict, fmt.Sprintf("the files have grown to %d bytes, and an archive can have at most %d", total, s.transfers.maxBytes), "Nothing was transferred. Call get_download_url again with fewer files.")

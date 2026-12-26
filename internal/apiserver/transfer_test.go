@@ -28,6 +28,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/wojas/ob1/internal/syncengine"
 	"github.com/wojas/ob1/internal/testserver"
 )
 
@@ -95,8 +96,14 @@ func newTransferHarness(t *testing.T, files map[string][]byte) *transferHarness 
 func (h *transferHarness) limitTransfers(limit WriteLimit) {
 	h.t.Helper()
 	h.stop()
+	h.startLimited(limit)
+	h.sync()
+}
+
+func (h *transferHarness) startLimited(limit WriteLimit) {
+	h.t.Helper()
 	h.limit = limit
-	requireNoError(h.t, h.start())
+	requireNoError(h.t, h.startOffline())
 	h.httpServer.Close()
 	h.server = NewServer(testAPIToken, h.manager, h.logger)
 	h.httpServer = httptest.NewUnstartedServer(h.server.Handler())
@@ -242,6 +249,88 @@ func TestDownload(t *testing.T) {
 	c.refused("get_download_url", args{"folder": "a.md"}, "path is a file")
 	c.refused("get_download_url", args{"folder": "/", "glob": "*.xyz"}, "no file matches", "find_notes")
 	c.refused("get_download_url", args{"folder": "/", "glob": "[a"}, "invalid glob")
+}
+
+// The vault lists files that the server has no copy of yet: one that is being downloaded, one
+// that waits after a failure, and a large one whose download ended the program.
+func TestDownloadBeforeTheServerHasTheFile(t *testing.T) {
+	h := newTransferHarness(t, map[string][]byte{"in/a.pdf": []byte(pdf)})
+	h.stop()
+	h.configure = func(cfg *syncengine.Config) {
+		cfg.FileRetryMin, cfg.FileRetryMax, cfg.IndexInterval = time.Hour, time.Hour, 5*time.Millisecond
+	}
+	requireNoError(t, h.start())
+	const large = 8 << 20
+	var mu sync.Mutex
+	silent := "in/large.bin"
+	pulled := make(chan string, 10)
+	h.remote.SetHook(func(ev testserver.Event) testserver.Fault {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case ev.Op != "pull":
+			return testserver.Fault{}
+		case ev.Path == silent:
+			pulled <- ev.Path
+			return testserver.Fault{Silent: true}
+		case ev.Path == "in/failed.pdf":
+			return testserver.Fault{Reply: `{"err":"boom"}`}
+		}
+		return testserver.Fault{}
+	})
+	requireNoError(t, h.remote.SetFileBody("in/large.bin", make([]byte, large)))
+	<-pulled
+	index := filepath.Join(h.root, ".ob1", "api-cache", "index.json")
+	var saved []byte
+	waitFor(t, testTimeout, func() bool {
+		saved, _ = os.ReadFile(index)
+		return strings.Contains(string(saved), `"begun"`)
+	})
+	h.stop()
+	requireNoError(t, os.WriteFile(index, saved, 0o600)) // as if it had been killed
+	mu.Lock()
+	silent = "in/slow.pdf"
+	mu.Unlock()
+	requireNoError(t, h.remote.SetFileBody("in/failed.pdf", []byte(pdf)))
+	h.startLimited(WriteLimit{})
+	waitFor(t, testTimeout, func() bool { return h.manager.Report().Mirror.Unavailable.Count == 2 })
+	requireNoError(t, h.remote.SetFileBody("in/slow.pdf", []byte(pdf)))
+	<-pulled
+	waitFor(t, testTimeout, func() bool { _, there := h.manager.fileEntry("in/slow.pdf"); return there })
+
+	c := h.c
+	for path, wait := range map[string]string{"in/slow.pdf": "retry_after_seconds: 5", "in/failed.pdf": "retry_after_seconds: 3", "in/large.bin": "retry_after_seconds: 3"} {
+		c.refused("get_download_url", args{"paths": []string{path}}, "not available yet", `"`+path+`"`, "Try again later", "No URL was made", wait)
+	}
+	c.refused("get_download_url", args{"paths": []string{"in/a.pdf", "in/slow.pdf"}}, `not downloaded it: "in/slow.pdf"`, "Try again later")
+	for _, separate := range []bool{false, true} {
+		c.refused("get_download_url", args{"folder": "in", "separate": separate}, "not available yet", `"in/failed.pdf", "in/large.bin", "in/slow.pdf"`, "Try again later")
+	}
+	if len(h.server.transfers.tickets) != 0 {
+		t.Fatal("a refused call has issued a URL")
+	}
+	h.do(http.MethodGet, h.download(args{"paths": []string{"in/a.pdf"}}).url, nil).require(t, http.StatusOK, "%PDF")
+
+	// A copy can also get lost after the URL was made.
+	paths, err := h.server.transfers.issue(&ticket{path: "in/slow.pdf", name: "slow.pdf"}, &ticket{paths: []string{"in/a.pdf", "in/large.bin", "in/slow.pdf"}, name: "notes-copy.tar"})
+	requireNoError(t, err)
+	for i, names := range []string{`\"in/slow.pdf\"`, `\"in/large.bin\", \"in/slow.pdf\"`} {
+		resp := h.do(http.MethodGet, h.httpServer.URL+paths[i], nil)
+		resp.require(t, http.StatusServiceUnavailable, "not available yet", names, "Nothing was transferred", "Try again later", "run the same command again")
+		if resp.header.Get("Retry-After") == "" {
+			t.Errorf("%v", resp.header)
+		}
+	}
+}
+
+func TestSomeNames(t *testing.T) {
+	names := strings.Split("abcdefghijkl", "")
+	if got := someNames(names[:2]); got != `"a", "b"` {
+		t.Error(got)
+	}
+	if got := someNames(names); !strings.HasSuffix(got, `"j" and 2 more`) {
+		t.Error(got)
+	}
 }
 
 // digest takes a body in small pieces, so that the test itself does not need memory for it.

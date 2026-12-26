@@ -153,6 +153,8 @@ shell. An agent in a sandbox without network can use all other tools, but not th
 - **Upload**: one file for each URL, of at most 64 MiB, and not empty. The checks are those of all other
   changes. The URL works for one upload that was stored, or whose outcome is not known. After a
   refusal, which changes nothing, it can be used again.
+- A file that the server has not downloaded itself yet is refused, also if it is one of several. The
+  error names such files, up to ten of them, and says when to try again.
 - What is downloaded is a copy. A change to it does not reach the vault.
 - At most two transfers run at the same time. Another one waits for 5 seconds, and then gets `503`.
 
