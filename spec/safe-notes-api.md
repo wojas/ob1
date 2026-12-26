@@ -951,6 +951,9 @@ them. It is a second front of the same functions, not of the REST API:
 - The token is checked first, as for `/api`. Before that, a request with an `Origin` header
   whose host is not `localhost` or a loopback address gets `403`. The SDK refuses requests to
   a loopback address with any other name in `Host`.
+- Results only have text, and images from `read_note`: no `structuredContent`, and no `outputSchema` in
+  the list of tools. Clients differ in which of the two they show to the agent, so with both, a part of them
+  would miss what is only in one. Versions, URLs and commands are on lines of their own, after a label.
 - A refused call is a result with `isError`. Its text has the error, the hint, and the
   additional fields of the REST reply, such as `retry_after_seconds`. Protocol errors are only
   for calls of unknown tools and malformed messages.

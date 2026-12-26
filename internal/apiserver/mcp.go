@@ -39,12 +39,11 @@ const mcpInstructions = `These tools read and change the real notes of a person:
 - "overwrote" in a result means that your change replaced one of another device. Tell the user: that version is in the history of the note in Obsidian.
 - "rejected_changes" in a result means that somebody edited files of the server without these tools. That was undone.`
 
-// answer is what a tool returns. text is for the agent. fields has the same in a
-// structured form, if that is not mostly the text of notes again.
+// answer is what a tool returns. All of it is in the text: there is no structured content,
+// because some clients show only that to the agent, and others only the text.
 type answer struct {
-	text   string
-	fields map[string]any
-	image  *mcp.ImageContent // after the text
+	text  string
+	image *mcp.ImageContent // after the text
 }
 
 // mcpTool is a tool and what it needs to know apart from its input.
@@ -116,6 +115,7 @@ func addTool[In any](s *Server, server *mcp.Server, tool mcpTool, run func(conte
 			tool.description += " Only possible inside " + limit.names() + "."
 		}
 	}
+	// With any as the type of the output, the tool has no output schema.
 	definition := &mcp.Tool{Name: tool.name, Description: tool.description, Annotations: &tool.hints, InputSchema: inputSchema[In]()}
 	mcp.AddTool(server, definition, func(ctx context.Context, req *mcp.CallToolRequest, in In) (result *mcp.CallToolResult, _ any, _ error) {
 		started := time.Now()
@@ -190,12 +190,6 @@ func (m *Manager) toolResult(tool mcpTool, out answer, err error, notices []stri
 	result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 	if out.image != nil {
 		result.Content = append(result.Content, out.image)
-	}
-	if out.fields != nil {
-		if len(notices) != 0 {
-			out.fields["notices"] = notices // some clients show only the fields
-		}
-		result.StructuredContent = out.fields
 	}
 	return result
 }

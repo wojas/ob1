@@ -453,9 +453,13 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request, ticket *ticket)
 		return out
 	}
 	spent = "The file was stored with that upload, as version " + result.Hash + ". Do not upload it again. For another change, call get_upload_url with that version."
-	reply := stored("Stored", result, false, false).fields
-	reply["ok"] = true
-	reply["size"] = result.Size
+	reply := map[string]any{"ok": true, "path": result.Path, "version": result.Hash, "size": result.Size}
+	if result.MirrorPending {
+		reply["hint"] = pendingHint
+	}
+	if over := result.Overwrote; over != nil {
+		reply["overwrote"] = overwroteReply(over, overwroteHint(over, result.Path))
+	}
 	for name, value := range s.rejectedChanges() {
 		reply[name] = value
 	}

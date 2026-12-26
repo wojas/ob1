@@ -94,6 +94,9 @@ is an example of what you can add: when to change notes, and how to report that.
 | `get_upload_url` | `path`, `version` | A `curl` command that stores one local file. Without `version`, it never replaces a file. |
 | `notes_status` | | State of the synchronization, write limit, rejected changes. |
 
+- Every result is text, and has all there is to say, also for the transfer of files. Values to copy
+  have a line of their own, such as `version: ...`, `url: ...` and `command: ...`. There is no
+  structured content and no output schema, because some clients show the agent only that, and others only the text.
 - Paths are those of the vault, without any encoding.
 - `version` is the ETag of the REST API. Changes return the new one.
 - A refused call has `isError` set, and its text says why and what to do. If it begins with
@@ -109,6 +112,7 @@ is an example of what you can add: when to change notes, and how to report that.
   moment, and that this version was replaced. It is in the version history of the note in
   Obsidian. For `append_to_note` and `edit_note`, the server first tries to make the change again
   on top of that version, and then says `merged_with_concurrent_change`.
+- The result of a call that is repeated with its `idempotency_key` has the version of the first call.
 - A key that was used over REST is refused by the tools, and the reverse.
 - With an `idempotency_key`, the same call can be repeated after an unknown outcome. It is refused
   if the note was changed since and it cannot be told whether the first call was stored, and also

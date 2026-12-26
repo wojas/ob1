@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -69,6 +70,9 @@ func (c *mcpClient) call(tool string, in args) *mcp.CallToolResult {
 	result, err := c.session.CallTool(c.t.Context(), &mcp.CallToolParams{Name: tool, Arguments: in})
 	if err != nil {
 		c.t.Fatalf("%s: %v", tool, err)
+	}
+	if result.StructuredContent != nil {
+		c.t.Errorf("%s %v: some clients show only the structured content: %v", tool, in, result.StructuredContent)
 	}
 	if text := resultText(result); text == "" || result.IsError && restWords.MatchString(text) {
 		c.t.Errorf("%s %v: %q has %q", tool, in, text, restWords.FindString(text))
@@ -192,11 +196,8 @@ func TestMCPTools(t *testing.T) {
 
 			c.refused("rename_note", args{"from": "inbox/idea.md", "to": "new/seeds.md", "version": etagOf("idea\n")}, "target exists")
 			c.refused("rename_note", args{"from": "inbox/idea.md", "to": "idea.md", "version": ""}, "version is required")
-			result := c.call("rename_note", args{"from": "inbox/idea.md", "to": "new/idea.md", "version": etagOf("idea\n")})
-			fields, _ := json.Marshal(result.StructuredContent)
-			if result.IsError || !strings.Contains(string(fields), `"version":"`+etagOf("idea\n")) || !strings.Contains(string(fields), `"from":"inbox/idea.md"`) {
-				t.Fatalf("rename: %s, %s", fields, resultText(result))
-			}
+			c.ok("rename_note", args{"from": "inbox/idea.md", "to": "new/idea.md", "version": etagOf("idea\n")},
+				"Renamed inbox/idea.md to new/idea.md\nversion: "+etagOf("idea\n")+"\n", "Links in other notes were not updated")
 
 			c.refused("delete_note", args{"path": "new/idea.md"}, "version is required")
 			c.refused("delete_note", args{"path": "new/idea.md", "version": etagOf("x")}, "Nothing was deleted")
@@ -204,9 +205,8 @@ func TestMCPTools(t *testing.T) {
 			c.ok("delete_note", args{"path": "new/idea.md", "version": etagOf("idea\n")}, "Deleted")
 			c.ok("delete_note", args{"path": "inbox"}, "Deleted")
 
-			c.ok("notes_status", nil, "state: live", "can change all files", "rejected changes in the last 24 hours: none")
-			if fields, _ := json.Marshal(c.call("notes_status", nil).StructuredContent); strings.Contains(string(fields), ".ob1") || !strings.Contains(string(fields), `"writes":"all"`) {
-				t.Fatalf("status %s", fields)
+			if text := c.ok("notes_status", nil, "state: live", "last sync: ", "can change all files", "rejected changes in the last 24 hours: none"); strings.Contains(text, ".ob1") {
+				t.Fatalf("status %s", text)
 			}
 			h.requireContents(map[string]string{
 				"projects/My plan.md": "# Plan\n- [x] call Ann\n", "pic.png": "\xff\xfe\x00", "daily/x.md": "one\ntwo", "new/seeds.md": "Buy peas.\n",
@@ -215,6 +215,21 @@ func TestMCPTools(t *testing.T) {
 				t.Fatal("the folder is still there")
 			}
 		})
+	}
+}
+
+// requireSameVersion compares the path and the version of a changed file in a reply of REST
+// with those in the text of a tool.
+func requireSameVersion(t *testing.T, resp apiResponse, text string) {
+	t.Helper()
+	var reply struct{ Etag string }
+	if json.Unmarshal([]byte(resp.body), &reply) != nil || reply.Etag == "" {
+		return // it has none: a list, a note, or a deletion
+	}
+	path, err := url.PathUnescape(resp.header.Get("X-Ob1-Path"))
+	requireNoError(t, err)
+	if !strings.Contains(text, " "+path+"\nversion: "+reply.Etag) || path == "" {
+		t.Errorf("REST has version %s of %s, MCP %s", reply.Etag, path, text)
 	}
 }
 
@@ -337,6 +352,8 @@ func TestRESTAndMCPAgree(t *testing.T) {
 			if !restWords.MatchString(body.Error) && !strings.HasPrefix(text, "Error: "+body.Error+"\n") && !strings.HasPrefix(tc.tool, "search") {
 				t.Errorf("%s %v: REST %q, MCP %s", tc.tool, tc.in, body.Error, text)
 			}
+		} else {
+			requireSameVersion(t, resp, text)
 		}
 		if want, got := fmt.Sprint(rest.remote.Contents()), fmt.Sprint(tools.remote.Contents()); want != got {
 			t.Fatalf("%s %v: REST made %s, MCP %s", tc.tool, tc.in, want, got)
@@ -475,13 +492,11 @@ func TestRESTAndMCPAgreeAboutOtherDevices(t *testing.T) {
 				t.Fatalf("REST %d %s", resp.status, resp.body)
 			}
 			if !result.IsError {
-				encoded, _ := json.Marshal(result.StructuredContent)
+				requireSameVersion(t, resp, text)
 				for _, name := range []string{overwrote, merged} {
 					want := slices.Contains(tc.fields, name)
-					for _, reply := range []string{resp.body, string(encoded)} {
-						if strings.Contains(reply, `"`+name+`"`) != want {
-							t.Errorf("%s is not %v in %s", name, want, reply)
-						}
+					if strings.Contains(resp.body, `"`+name+`"`) != want {
+						t.Errorf("%s is not %v in %s", name, want, resp.body)
 					}
 					if strings.Contains(text, "\n"+name+": ") != want {
 						t.Errorf("%s is not %v in %s", name, want, text)
@@ -999,9 +1014,8 @@ func TestMCPNotices(t *testing.T) {
 	requireNoError(t, os.WriteFile(file, []byte("by the agent"), 0o600))
 	const notice = "rejected_changes: 1 in the last 24 hours"
 	result := c.call("replace_note", args{"path": "a.md", "text": "beta", "version": etagOf("alpha")})
-	fields, _ := json.Marshal(result.StructuredContent)
-	if !strings.Contains(resultText(result), notice) || !strings.Contains(string(fields), notice) {
-		t.Fatalf("%s %s", resultText(result), fields)
+	if text := resultText(result); !strings.HasPrefix(text, notice+". "+rejectedToolHint+"\n") {
+		t.Fatal(text)
 	}
 	c.refused("create_note", args{"path": "a.md", "text": "x"}, notice)
 	c.ok("notes_status", nil, "rejected changes in the last 24 hours: 1", "a.md (changed)")
@@ -1106,6 +1120,9 @@ func TestMCPContextBudget(t *testing.T) {
 	tools := h.requestWithHeaders(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), map[string]string{
 		"Authorization": "Bearer " + testAPIToken, "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
 	}).body
+	if strings.Contains(tools, "outputSchema") {
+		t.Errorf("a tool promises structured content: %s", tools)
+	}
 	if strings.Contains(tools, `"null"`) {
 		t.Errorf("a type is a union: %s", tools)
 	}

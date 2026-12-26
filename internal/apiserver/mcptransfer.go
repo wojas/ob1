@@ -235,16 +235,13 @@ func (s *Server) toolDownload(ctx context.Context, in downloadInput) (answer, er
 		return answer{}, err
 	}
 	var lines []string
-	downloads := make([]map[string]any, len(files))
 	targets := localNames(files)
 	for i, file := range files {
 		command := "curl -fsS " + curlName("-o", targets[i]) + " " + shellQuote(urls[i])
 		if folder := path.Dir(targets[i]); folder != "." {
 			command = "mkdir -p " + shellQuote(folder) + " && " + command
 		}
-		kind := contentType(file.Path)
-		lines = append(lines, "path: "+file.Path, "version: "+file.ETag, "type: "+kind, fmt.Sprintf("size: %d bytes", file.Size), "command: "+command)
-		downloads[i] = map[string]any{"path": file.Path, "version": file.ETag, "type": kind, "size": file.Size, "url": urls[i], "command": command}
+		lines = append(lines, "path: "+file.Path, "version: "+file.ETag, "type: "+contentType(file.Path), fmt.Sprintf("size: %d bytes", file.Size), "url: "+urls[i], "command: "+command)
 	}
 	run := "Run this"
 	if len(files) > 1 {
@@ -254,11 +251,7 @@ func (s *Server) toolDownload(ctx context.Context, in downloadInput) (answer, er
 		run+" in your shell within "+s.validity()+". "+secretURL,
 		"If curl fails, do not use what it saved. After error 503, wait a few seconds and run it again. After any other, the file has changed or the URL has expired: call get_download_url again.",
 		copyNote)
-	fields := downloads[0]
-	if len(downloads) > 1 {
-		fields = map[string]any{"files": downloads}
-	}
-	return answer{text: strings.Join(lines, "\n"), fields: fields}, nil
+	return answer{text: strings.Join(lines, "\n")}, nil
 }
 
 const copyNote = "What you get is a copy for reading. A change to it does not reach the vault: make changes with these tools."
@@ -335,13 +328,14 @@ func (s *Server) archiveURL(ctx context.Context, files []EntryDTO) (answer, erro
 	text := []string{
 		fmt.Sprintf("files: %d", len(files)),
 		fmt.Sprintf("size: %d bytes", size),
+		"url: " + urls[0],
 		"command: " + command,
 		"Run this in your shell within " + s.validity() + ". " + secretURL,
 		"It puts the files in the folder notes-copy, under their paths in the vault, each in its current version.",
 		"If curl fails, there is no complete archive. After error 503, wait a few seconds and run it again. After any other, a file is gone or the URL has expired: call get_download_url again.",
 		copyNote,
 	}
-	return answer{text: strings.Join(text, "\n"), fields: map[string]any{"files": len(files), "size": size, "url": urls[0], "command": command}}, nil
+	return answer{text: strings.Join(text, "\n")}, nil
 }
 
 func (s *Server) toolUpload(ctx context.Context, in uploadInput) (answer, error) {
@@ -379,10 +373,11 @@ func (s *Server) toolUpload(ctx context.Context, in uploadInput) (answer, error)
 	text := []string{
 		"path: " + vaultPath,
 		effect,
+		"url: " + urls[0],
 		"command: " + command,
 		"Run this in your shell within " + s.validity() + ", with your local file instead of " + name + ". It can have at most " + fmt.Sprintf("%d MiB", maxBodySize>>20) + ". " + secretURL,
-		`It prints JSON: {"ok": true, "path": ..., "version": ..., "size": ...}. Only then is the file stored. Otherwise there is an "error", and a "hint" that says what to do.`,
-		"After an upload that was stored, the URL does not work any more.",
+		`It prints JSON: {"ok": true, "path": ..., "version": ..., "size": ...}. Only then is the file stored. Otherwise there is an "error", and a "hint" that says what to do. If there is no JSON at all, find out with get_download_url for this path which version is there, before you try again.`,
+		"The URL works for one upload that was stored. After that, call get_upload_url again for another one.",
 	}
-	return answer{text: strings.Join(text, "\n"), fields: map[string]any{"path": vaultPath, "url": urls[0], "command": command}}, nil
+	return answer{text: strings.Join(text, "\n")}, nil
 }

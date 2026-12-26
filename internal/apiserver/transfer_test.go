@@ -116,7 +116,17 @@ func (h *transferHarness) startLimited(limit WriteLimit) {
 
 type issued struct {
 	text, url, command string
-	fields             map[string]any
+}
+
+// labelled returns the rest of every line of a result that begins with a label.
+func labelled(text string, label string) []string {
+	var values []string
+	for _, line := range strings.Split(text, "\n") {
+		if value, ok := strings.CutPrefix(line, label+": "); ok {
+			values = append(values, value)
+		}
+	}
+	return values
 }
 
 func (h *transferHarness) issue(tool string, in args) issued {
@@ -129,9 +139,16 @@ func (h *transferHarness) issue(tool string, in args) issued {
 	for _, match := range regexp.MustCompile(`/transfer/([^/]+)/`).FindAllStringSubmatch(out.text, -1) {
 		h.tokens = append(h.tokens, match[1])
 	}
-	out.fields, _ = result.StructuredContent.(map[string]any)
-	out.url, _ = out.fields["url"].(string)
-	out.command, _ = out.fields["command"].(string)
+	urls, commands := labelled(out.text, "url"), labelled(out.text, "command")
+	if len(urls) == 0 || len(urls) != len(commands) {
+		h.t.Fatalf("%s %v: %s", tool, in, out.text)
+	}
+	for i, url := range urls {
+		if !strings.Contains(commands[i], " "+shellQuote(url)) {
+			h.t.Errorf("another URL than %s in %s", url, commands[i])
+		}
+	}
+	out.url, out.command = urls[0], commands[0]
 	return out
 }
 
@@ -1063,17 +1080,13 @@ func TestSeparateDownloads(t *testing.T) {
 	commands := func(in args) []string {
 		in["separate"] = true
 		got := h.download(in)
-		var out []string
-		list, _ := got.fields["files"].([]any)
-		for _, item := range list {
-			fields := item.(map[string]any)
-			command := fields["command"].(string)
-			if !strings.Contains(got.text, "\ncommand: "+command+"\n") || fields["version"] != etagOf(string(files[fields["path"].(string)])) {
-				t.Errorf("%v: %s", fields, got.text)
+		versions := labelled(got.text, "version")
+		for i, path := range labelled(got.text, "path") {
+			if versions[i] != etagOf(string(files[path])) {
+				t.Errorf("%s: %s", path, got.text)
 			}
-			out = append(out, command)
 		}
-		return out
+		return labelled(got.text, "command")
 	}
 	list := commands(args{"paths": []string{"a/cat.jpg", "b/dog.jpg"}})
 	if len(list) != 2 || !strings.HasPrefix(list[0], "curl -fsS -o 'cat.jpg' '") || !strings.HasPrefix(list[1], "curl -fsS -o 'dog.jpg' '") {
@@ -1139,12 +1152,12 @@ func TestArchiveWithNamesThatAreEqualElsewhere(t *testing.T) {
 	requireCurl(t)
 	for _, folder := range []string{"c", "u", "e"} {
 		dir, want := t.TempDir(), map[string]bool{}
-		list, _ := h.download(args{"folder": folder, "separate": true}).fields["files"].([]any)
-		for _, item := range list {
-			fields := item.(map[string]any)
-			want[string(files[fields["path"].(string)])] = true
-			if out, err := h.sh(dir, fields["command"].(string)); err != nil || out != "" {
-				t.Fatalf("%v: %v %s", fields, err, out)
+		text := h.download(args{"folder": folder, "separate": true}).text
+		list := labelled(text, "command")
+		for i, path := range labelled(text, "path") {
+			want[string(files[path])] = true
+			if out, err := h.sh(dir, list[i]); err != nil || out != "" {
+				t.Fatalf("%s: %v %s", path, err, out)
 			}
 		}
 		for _, body := range readFolder(t, dir) {
@@ -1202,7 +1215,7 @@ func TestTransfersAgreeWithREST(t *testing.T) {
 		if result := tools.c.call("get_upload_url", args{"path": tc.path, "version": tc.version}); result.IsError {
 			got = apiResponse{status: 400, body: resultText(result)}
 		} else {
-			url := result.StructuredContent.(map[string]any)["url"].(string)
+			url := labelled(resultText(result), "url")[0]
 			tools.tokens = append(tools.tokens, strings.Split(url, "/")[4])
 			got = tools.putBody(url, tc.body)
 		}

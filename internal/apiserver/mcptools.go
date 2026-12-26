@@ -343,21 +343,15 @@ const mergedToolHint = "Another device changed this note at the same moment. You
 // stored describes a file that the server has stored. merged is explained in
 // syncengine.AppendResult.
 func stored(what string, result syncengine.PutResult, repeated bool, merged bool) answer {
-	out := answer{
-		text:   what + " " + result.Path + "\nversion: " + result.Hash,
-		fields: map[string]any{"path": result.Path, "version": result.Hash},
-	}
+	out := answer{text: what + " " + result.Path + "\nversion: " + result.Hash}
 	if repeated {
-		out.text += "\nAn earlier call with this idempotency_key has already made the change. It was not made again."
-		out.fields["repeated"] = true
+		out.text += "\nAn earlier call with this idempotency_key has already made the change. It was not made again. The version is the one of that call: the note can have changed since."
 	}
 	if result.MirrorPending {
 		out.text += "\n" + pendingHint
-		out.fields["hint"] = pendingHint
 	}
 	if merged {
 		out.text += "\nmerged_with_concurrent_change: " + mergedToolHint
-		out.fields["merged_with_concurrent_change"] = true
 	}
 	if over := result.Overwrote; over != nil {
 		out.addOverwrote(over, overwroteHint(over, result.Path))
@@ -368,7 +362,6 @@ func stored(what string, result syncengine.PutResult, repeated bool, merged bool
 // addOverwrote says that a change has replaced a version of another device.
 func (a *answer) addOverwrote(over *syncengine.Overwritten, hint string) {
 	a.text += fmt.Sprintf("\noverwrote: %s (Device %q, %s.)", hint, over.Device, over.Time.Format(time.RFC3339))
-	a.fields["overwrote"] = overwroteReply(over, hint)
 }
 
 func (m *Manager) toolAppend(ctx context.Context, in appendInput) (answer, error) {
@@ -380,9 +373,7 @@ func (m *Manager) toolAppend(ctx context.Context, in appendInput) (answer, error
 	if result.Created {
 		what = "Created"
 	}
-	out := stored(what, result.PutResult, result.Repeated, result.Merged)
-	out.fields["created"] = result.Created
-	return out, nil
+	return stored(what, result.PutResult, result.Repeated, result.Merged), nil
 }
 
 func (m *Manager) toolEdit(ctx context.Context, in editInput) (answer, error) {
@@ -423,7 +414,6 @@ func (m *Manager) toolRename(ctx context.Context, in renameInput) (answer, error
 	}
 	out := stored("Renamed "+result.From+" to", result.PutResult, false, false)
 	out.text += "\nLinks in other notes were not updated."
-	out.fields["from"] = result.From
 	return out, nil
 }
 
@@ -432,7 +422,7 @@ func (m *Manager) toolDelete(ctx context.Context, in deleteInput) (answer, error
 	if err != nil {
 		return answer{}, err
 	}
-	out := answer{text: "Deleted " + in.Path, fields: map[string]any{"path": in.Path, "deleted": true}}
+	out := answer{text: "Deleted " + in.Path}
 	if over != nil {
 		out.addOverwrote(over, deletedUnreadHint)
 	}
@@ -476,9 +466,5 @@ func (m *Manager) toolStatus(context.Context, struct{}) (answer, error) {
 			lines = append(lines, fmt.Sprintf("  %s: %s (%s)", change.At.Format(time.RFC3339), change.Path, change.Kind))
 		}
 	}
-	fields := map[string]any{"state": report.State, "writes": report.Writes, "rejected_changes": mirror.Foreign.LastDay}
-	if last := report.Sync.LastSync; !last.IsZero() {
-		fields["last_sync"] = last
-	}
-	return answer{text: m.withoutPlaces(strings.Join(lines, "\n")), fields: fields}, nil
+	return answer{text: m.withoutPlaces(strings.Join(lines, "\n"))}, nil
 }
