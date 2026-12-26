@@ -136,7 +136,8 @@ convention; ob1 does not read these variables.
 - To replace the token, stop the API, delete `.ob1/api-auth.json`, start the API, and
   hand out the new one.
 - Tell the agent to start with `GET /api`, which returns the instructions, or give it
-  [`safe-notes-api-agent-guide.md`](safe-notes-api-agent-guide.md).
+  [`safe-notes-api-agent-guide.md`](safe-notes-api-agent-guide.md). Or give it the command
+  [`note`](../contrib/README.md), which reads the two variables from a file.
 
 ## Coming from `ob1 get` and `ob1 put`
 

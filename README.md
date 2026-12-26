@@ -101,6 +101,8 @@ a complete local mirror synchronized while running and serves reads/searches
 from that mirror. Agents should receive the bearer token from their operator or
 environment and must never read or modify `.ob1/` state directly. See
 `doc/safe-notes-api-agent-guide.md` for agent usage and recovery instructions.
+`contrib/note` is an example of a command line for agents on top of the API, see
+`contrib/README.md`.
 Operator diagnostics are written as JSON lines under `.ob1/api-cache/logs/`, at most
 10 files of 10 MiB and 30 days old (`--log-max-files`, `--log-max-mib`,
 `--log-max-age`).

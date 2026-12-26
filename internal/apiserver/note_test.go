@@ -1,0 +1,153 @@
+package apiserver
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/wojas/ob1/internal/testserver"
+)
+
+// These tests run contrib/note against the API.
+
+type noteCommand struct {
+	h      *apiHarness
+	config string
+}
+
+func newNoteCommand(t *testing.T, files map[string][]byte) *noteCommand {
+	t.Helper()
+	for _, name := range []string{"bash", "curl", "jq", "git"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skip(name + " is required")
+		}
+	}
+	requireRipgrep(t)
+	h := newAPIHarness(t, files)
+	config := filepath.Join(t.TempDir(), "ob1-api.env")
+	requireNoError(t, os.WriteFile(config, []byte("OB1_SAFE_NOTES_URL="+h.httpServer.URL+"\nOB1_SAFE_NOTES_TOKEN="+testAPIToken+"\n"), 0o600))
+	return &noteCommand{h, config}
+}
+
+func (n *noteCommand) run(input string, args ...string) (stdout string, stderr string, err error) {
+	n.h.t.Helper()
+	cmd := exec.Command("../../contrib/note", args...)
+	cmd.Env = append(os.Environ(), "NOTE_ENV="+n.config, "NOTE_RECONNECT_WAIT=1", "TMPDIR="+filepath.Dir(n.config))
+	cmd.Stdin = strings.NewReader(input)
+	var out, errs strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errs
+	err = cmd.Run()
+	return out.String(), errs.String(), err
+}
+
+func (n *noteCommand) ok(want string, input string, args ...string) string {
+	n.h.t.Helper()
+	stdout, stderr, err := n.run(input, args...)
+	if err != nil || !strings.Contains(stdout, want) {
+		n.h.t.Fatalf("note %q: %v\n%s%s", args, err, stdout, stderr)
+	}
+	return stdout
+}
+
+func (n *noteCommand) fails(want string, input string, args ...string) {
+	n.h.t.Helper()
+	stdout, stderr, err := n.run(input, args...)
+	if err == nil || stdout != "" || !strings.Contains(stderr, want) {
+		n.h.t.Fatalf("note %q: %v\n%s%s", args, err, stdout, stderr)
+	}
+}
+
+func TestNoteCommands(t *testing.T) {
+	n := newNoteCommand(t, map[string][]byte{"Garden/My plan?.md": []byte("# Plan\n- [ ] call Ann\n"), "Garden/b.md": []byte("b\nb\n"), "a.md": []byte("a")})
+	const plan = "Garden/My plan?.md"
+	if out := n.ok(plan, "", "find", "garden"); out != plan+"\nGarden/b.md\n" {
+		t.Fatalf("find: %q", out)
+	}
+	if out := n.ok("", "", "grep", "CALL"); out != plan+":2: - [ ] call Ann\n" {
+		t.Fatalf("grep: %q", out)
+	}
+	if out := n.ok("", "", "grep", "CALL", "ignore_case=false"); out != "" {
+		t.Fatalf("grep: %q", out)
+	}
+	n.ok("INCOMPLETE: There is more", "", "grep", "b", "path=Garden/b.md", "limit=1")
+	n.ok(plan, "", "grep", "call", "files_only=true")
+	if out := n.ok("", "", "cat", plan); out != "# Plan\n- [ ] call Ann\n" {
+		t.Fatalf("cat: %q", out)
+	}
+	n.ok("replaced: ", "", "replace", plan, "- [ ] call", "- [x] \"call\"\n")
+	n.ok("appended: ", "- more\n", "append", plan)
+	n.ok("created: ", "new\n", "new", "new/n.md", "-")
+	n.ok("renamed: ", "", "mv", "new/n.md", "moved/n.md")
+	n.ok("deleted: new", "", "rm", "new")
+	n.ok("deleted: ", "", "rm", "a.md")
+	file := strings.TrimSpace(n.ok("", "", "edit", "Garden/b.md"))
+	requireNoError(t, os.WriteFile(file, []byte("b\nc\n"), 0o600))
+	n.ok("saved: ", "", "save", file)
+	requireNoError(t, os.WriteFile(file, []byte("b\nd\n"), 0o600))
+	n.ok("saved: ", "", "save", file) // again, with the ETag of the first time
+	want := map[string]string{plan: "# Plan\n- [x] \"call\"\n Ann\n- more\n", "Garden/b.md": "b\nd\n", "moved/n.md": "new\n"}
+	n.h.requireContents(want)
+
+	n.fails("FAILED 404", "", "cat", "missing.md")
+	n.fails("FAILED 409", "", "replace", plan, "nothing", "x")
+	n.fails("FAILED 412", "x", "new", "moved/n.md", "-")
+	n.fails("no text", "", "new", "empty.md", "-")
+	n.fails("FAILED 400", "", "append", plan)
+	n.fails("FAILED 409", "", "rm", "Garden")
+	n.fails("one by one", "", "mv", "Garden", "x")
+	n.fails("is a folder", "", "edit", "Garden")
+	n.fails("does not come from", "", "save", n.config)
+	n.fails("note find", "", "replace", plan, "x")
+	n.fails("note find", "", "delete", plan)
+	requireNoError(t, os.WriteFile(file, nil, 0o600))
+	n.fails("empty", "", "save", file)
+	requireNoError(t, os.Chmod(n.config, 0o644))
+	n.fails("chmod 600", "", "cat", plan)
+	n.h.requireContents(want)
+}
+
+func TestNoteSaveMergesWhatOthersWrote(t *testing.T) {
+	n := newNoteCommand(t, map[string][]byte{"a.md": []byte("1\n2\n3\n4\n5\n")})
+	file := strings.TrimSpace(n.ok("", "", "edit", "a.md"))
+	requireNoError(t, os.WriteFile(file, []byte("mine\n2\n3\n4\n5\n"), 0o600))
+	requireNoError(t, n.h.remote.SetFileBody("a.md", []byte("1\n2\n3\n4\ntheirs\n")))
+	n.h.sync()
+	n.fails("without conflicts", "", "save", file)
+	n.h.requireContents(map[string]string{"a.md": "1\n2\n3\n4\ntheirs\n"})
+	n.ok("saved: a.md", "", "save", file)
+	n.h.requireContents(map[string]string{"a.md": "mine\n2\n3\n4\ntheirs\n"})
+
+	requireNoError(t, os.WriteFile(file, []byte("mine 2\n2\n3\n4\ntheirs\n"), 0o600))
+	requireNoError(t, n.h.remote.SetFileBody("a.md", []byte("other\n2\n3\n4\ntheirs\n")))
+	n.h.sync()
+	n.fails("WITH CONFLICT MARKERS", "", "save", file)
+	n.fails("conflict markers", "", "save", file)
+	n.h.requireContents(map[string]string{"a.md": "other\n2\n3\n4\ntheirs\n"})
+
+	// If git cannot merge, the next save must not replace their version.
+	requireNoError(t, os.WriteFile(file, []byte("mine\x00"), 0o600))
+	requireNoError(t, n.h.remote.SetFileBody("a.md", []byte("binary\x00")))
+	n.h.sync()
+	n.fails("cannot merge", "", "save", file)
+	n.fails("cannot merge", "", "save", file)
+	n.h.requireContents(map[string]string{"a.md": "binary\x00"})
+}
+
+func TestNoteRepeatsAfterALostReply(t *testing.T) {
+	n := newNoteCommand(t, map[string][]byte{"a.md": []byte("a\n")})
+	for _, args := range [][]string{{"append", "a.md"}, {"replace", "a.md", "a", "aa"}} {
+		var once sync.Once
+		n.h.remote.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+			if ev.Op == "chunk" {
+				once.Do(func() { fault = testserver.Fault{LoseReply: true} })
+			}
+			return fault
+		})
+		n.ok(": a.md", "b\n", args...)
+	}
+	n.h.remote.SetHook(nil)
+	n.h.requireContents(map[string]string{"a.md": "aa\nb\n"})
+}
