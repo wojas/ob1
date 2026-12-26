@@ -64,6 +64,8 @@ type Config struct {
 
 	// ProbeNames finds out which names the mirror filesystem confuses.
 	ProbeNames func(files *os.Root) (NameRules, error)
+
+	writeError func(size int64) error // for tests, see mirror
 }
 
 func (c Config) withDefaults() Config {

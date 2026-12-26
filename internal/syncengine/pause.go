@@ -27,7 +27,7 @@ func (e *Engine) mirrorFailed(ent *entry, err error) {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	ent.local = true
+	ent.local, e.dirty = true, true // the next run has to test this file first, too
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 		if size := max(ent.remote.size, 1); e.noRoom == 0 || size < e.noRoom {
 			e.noRoom = size
@@ -57,6 +57,7 @@ func (e *Engine) pauseLocked(err error) {
 			e.blockLocked(ent)
 		}
 	}
+	e.saveSoonLocked()
 	e.wakeLocked()
 }
 

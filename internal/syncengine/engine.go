@@ -172,6 +172,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		return errors.Join(err, lock.Unlock())
 	}
 	m.lock = lock
+	m.writeError = e.cfg.writeError
 	e.files = place.dir
 	e.mirror = m
 	e.started = time.Now()
@@ -659,11 +660,7 @@ func (e *Engine) onReady(s *session, version int64) error {
 		e.knownSince = e.lastFull
 		e.needFull = false
 		e.listed = true
-		// So that a restart from now on does not ask for it again.
-		select {
-		case e.saveNow <- struct{}{}:
-		default:
-		}
+		e.saveSoonLocked() // so that a restart from now on does not ask for it again
 	} else {
 		if version > 0 && cursor < e.state.cursor {
 			// The server was set back, or is another one. There can be changes that have a
@@ -773,6 +770,14 @@ func (e *Engine) setLocked(path string, v version, source Source) *entry {
 	}
 	e.dirty = true
 	return ent
+}
+
+// saveSoonLocked has the index saved at once instead of after IndexInterval, if it changed.
+func (e *Engine) saveSoonLocked() {
+	select {
+	case e.saveNow <- struct{}{}:
+	default:
+	}
 }
 
 func (e *Engine) indexLoop(ctx context.Context) {

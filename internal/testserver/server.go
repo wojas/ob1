@@ -649,7 +649,7 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 				if !handle {
 					continue
 				}
-				if err := s.handlePull(c, req, fault.MidPull); err != nil {
+				if err := s.handlePull(c, req, fault); err != nil {
 					_ = c.sendJSON(map[string]any{"res": "err", "msg": err.Error()})
 					return
 				}
@@ -735,7 +735,8 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handlePull(c *client, req pullRequest, midPull func()) error {
+func (s *Server) handlePull(c *client, req pullRequest, fault Fault) error {
+	midPull := fault.MidPull
 	s.mu.Lock()
 	current, ok := s.entriesByID[req.UID]
 	s.mu.Unlock()
@@ -746,7 +747,12 @@ func (s *Server) handlePull(c *client, req pullRequest, midPull func()) error {
 		return c.sendJSON(map[string]any{"deleted": true})
 	}
 
-	encrypted, err := vaultcrypto.EncodeFileBody(s.rawKey, s.vault.EncryptionVersion, current.Body)
+	contents := current.Body
+	if fault.Corrupt && len(contents) != 0 {
+		contents = bytes.Clone(contents)
+		contents[0] ^= 1
+	}
+	encrypted, err := vaultcrypto.EncodeFileBody(s.rawKey, s.vault.EncryptionVersion, contents)
 	if err != nil {
 		return err
 	}

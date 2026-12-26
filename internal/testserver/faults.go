@@ -97,6 +97,8 @@ type Fault struct {
 	// LoseReply handles the request, so an upload is committed, but closes the
 	// connection instead of replying.
 	LoseReply bool
+	// Corrupt makes a pull send other contents of the same size.
+	Corrupt bool
 	// MidPull runs between the first and second piece of a pull; the body is
 	// split if it has only one. A vault change made here arrives as a push
 	// frame between the pieces. It does nothing for an empty file.
