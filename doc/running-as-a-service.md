@@ -39,6 +39,11 @@ least a line per request; empty it now and then, or give it a line in
 
 ## Linux: systemd
 
+There are two examples. The user service below is quicker to set up. The system service
+after it is safer, see there.
+
+### A user service
+
 Copy [`ob1-api.service`](service/ob1-api.service) to `~/.config/systemd/user/` and
 adjust the paths. Then:
 
@@ -48,6 +53,64 @@ systemctl --user enable --now ob1-api
 loginctl enable-linger          # also run while you are not logged in
 journalctl --user -u ob1-api -f
 ```
+
+ob1 exits with status 0 after `SIGTERM`, whoever sent it. So the examples have
+`Restart=always`: with `Restart=on-failure`, the API stays down after an out-of-memory
+helper such as earlyoom has terminated it. `systemctl stop` and `launchctl bootout` stop
+it all the same, and nothing starts it again after them.
+
+### A system service with its own user
+
+An agent that runs as the same user as the API can open `.ob1/`, whatever its
+instructions say: the account login, the key of the vault, and the token. It can also
+change the mirror. If the API has a Unix user of its own, an agent can do neither. It can
+read the mirror, and everything else goes through the API with its checks. This holds as
+long as the agent cannot become `root` or `ob1`, for example with `sudo` or as a member of
+the group `docker`.
+
+As root, with `agent` for the user that the agents run as:
+
+```sh
+useradd --system --user-group --home-dir /var/lib/ob1 --shell /usr/sbin/nologin ob1
+groupadd --system notes-readers
+usermod -aG notes-readers agent          # counts from the next login of agent
+install -d -o ob1 -g ob1 -m 0700 /var/lib/ob1 /var/lib/ob1/vault
+install -d -o ob1 -g notes-readers -m 0750 /srv/notes-mirror
+install -o root -g root -m 0755 ob1 /usr/local/bin/ob1
+
+cd /var/lib/ob1/vault
+sudo -u ob1 -H ob1 login                 # writes /var/lib/ob1/.ob1/user.json
+sudo -u ob1 -H ob1 vault list
+sudo -u ob1 -H ob1 vault setup <vault-id>
+```
+
+| Path | Owner | Mode | Who gets in |
+|---|---|---|---|
+| `/var/lib/ob1` | `ob1:ob1` | `0700` | Only the API. It has the login, and in `vault/.ob1/` the key, the token and the logs. |
+| `/srv/notes-mirror` | `ob1:notes-readers` | `0750` | The API, and members of `notes-readers`, who can only read. |
+| in `/srv/notes-mirror` | `ob1:ob1` | `0755`, files `0444` | Set by ob1. The mode of the folder itself keeps others out. |
+| `/usr/local/bin/ob1` | `root:root` | `0755` | Nobody but root can replace the program. |
+
+Then copy [`ob1-api-system.service`](service/ob1-api-system.service) to
+`/etc/systemd/system/ob1-api.service`, and start it:
+
+```sh
+systemctl daemon-reload
+systemctl enable --now ob1-api
+journalctl -u ob1-api -f
+```
+
+Give the agents the token in a file of their own, not in `/var/lib/ob1`:
+
+```sh
+install -o agent -g agent -m 0600 /dev/null /home/agent/ob1-api.env
+{ echo OB1_SAFE_NOTES_URL=http://127.0.0.1:27123
+  echo "OB1_SAFE_NOTES_TOKEN=$(jq -r .token /var/lib/ob1/vault/.ob1/api-auth.json)"
+} > /home/agent/ob1-api.env
+```
+
+Run other `ob1` commands for this vault as `ob1` too, with `sudo -u ob1 -H` in
+`/var/lib/ob1/vault`.
 
 ## Giving an agent the token
 
@@ -67,12 +130,34 @@ such as an `EnvironmentFile=` of its systemd unit with mode `0600`. The names ar
 convention; ob1 does not read these variables.
 
 - An agent that runs as the same user can still open `.ob1/`. Deny that path in the
-  permission settings of the agent. A separate user account for the agent is safer:
+  permission settings of the agent. Separate user accounts for the agent and the API are
+  safer, see "A system service with its own user":
   `.ob1/` has mode `0700`, and the API and a `--mirror` folder keep working.
 - To replace the token, stop the API, delete `.ob1/api-auth.json`, start the API, and
   hand out the new one.
 - Tell the agent to start with `GET /api`, which returns the instructions, or give it
   [`safe-notes-api-agent-guide.md`](safe-notes-api-agent-guide.md).
+
+## Coming from `ob1 get` and `ob1 put`
+
+If agents have worked in a local copy of the vault until now, as in
+[`agent-workflow.md`](agent-workflow.md):
+
+1. Bring the old copy in order: `ob1 status` shows what was not uploaded. Upload or drop
+   that, because the API never looks at the old copy.
+2. Set up the API with a new working directory and a new mirror folder. The old copy cannot
+   become the mirror: ob1 refuses a folder with files that it did not put there, also with
+   `--mirror-moved`, because it would move away whatever is not in the vault.
+3. Take the old way from the agents when you switch. Otherwise they go on using it, and
+   nothing checks an ETag there. Remove `~/.ob1/user.json` and the `.ob1/` of the old copy
+   from their account, and all instructions, skills and permissions that mention `ob1 put`,
+   `ob1 get` or the path of the old copy. Keep the old copy itself, without `.ob1/`, in a
+   place that agents do not read, until you are sure that you do not need it.
+
+To go back, stop the API first, and take the token from the agents. The sync server always
+has the current vault, so nothing has to be copied back from the mirror: run `ob1 login`,
+`ob1 vault setup` and `ob1 pull` in a new, empty folder. Do not go on with the old copy,
+which misses every change since the switch.
 
 ## Watching it
 

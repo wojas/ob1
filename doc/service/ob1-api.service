@@ -15,12 +15,19 @@ ExecStart=%h/go/bin/ob1 api --listen 127.0.0.1:27123 --mirror %h/notes-mirror
 # Search needs rg.
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 
-Restart=on-failure
+# "always", because ob1 exits with 0 after SIGTERM, also if something else than
+# systemd sent it, such as earlyoom. `systemctl --user stop` still stops it.
+Restart=always
 # Together with the limit of 12 connections in 10 minutes that ob1 keeps itself,
 # this spares the sync server in a crash loop.
 RestartSec=60
 # Time to finish requests and close the mirror after SIGTERM.
 TimeoutStopSec=40
+
+# Limits for the memory, if you want them; ob1-api-system.service explains them.
+#MemoryHigh=768M
+#MemoryMax=1G
+#Environment=GOMEMLIMIT=600MiB
 
 [Install]
 WantedBy=default.target

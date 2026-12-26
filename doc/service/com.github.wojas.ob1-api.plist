@@ -32,6 +32,8 @@
 
   <key>RunAtLoad</key>
   <true/>
+  <!-- Start again after every exit, also one with status 0, which ob1 has after SIGTERM.
+       `launchctl bootout` still stops it. -->
   <key>KeepAlive</key>
   <true/>
   <!-- Seconds between two starts, to spare the sync server in a crash loop. -->
