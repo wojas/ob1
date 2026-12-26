@@ -512,6 +512,75 @@ func TestMCPAccess(t *testing.T) {
 	h.request(http.MethodPost, "/mcp/x", nil, testAPIToken).require(t, http.StatusNotFound)
 }
 
+// What the MCP client of Hermes Agent sends when it connects. Before the handshake it probes
+// the URL, and gives up if that does not look like an MCP server.
+func TestMCPConnectionOfHermes(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
+	const initialize = `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"hermes","version":"1"}}}`
+	isMCP := func(resp apiResponse) bool {
+		kind, _, _ := strings.Cut(resp.header.Get("Content-Type"), ";")
+		return kind == "application/json" || kind == "text/event-stream"
+	}
+	for _, token := range []string{testAPIToken, "wrong"} {
+		send := func(method string, body string, headers ...string) apiResponse {
+			set := map[string]string{"Authorization": "Bearer " + token}
+			for i := 0; i < len(headers); i += 2 {
+				set[headers[i]] = headers[i+1]
+			}
+			return h.requestWithHeaders(method, "/mcp", strings.NewReader(body), set)
+		}
+		post := func(body string) apiResponse {
+			return send(http.MethodPost, body, "Content-Type", "application/json", "Accept", "application/json, text/event-stream", "MCP-Protocol-Version", "2025-06-18")
+		}
+		probe := func() bool {
+			resp := send(http.MethodHead, "")
+			if resp.status == http.StatusMethodNotAllowed || resp.status == http.StatusNotImplemented {
+				resp = send(http.MethodGet, "")
+			}
+			if resp.status/100 != 2 || isMCP(resp) {
+				return true // a server that refuses this can still be one
+			}
+			resp = send(http.MethodPost, initialize, "Content-Type", "application/json", "Accept", "application/json, text/event-stream")
+			return resp.status/100 == 2 && isMCP(resp)
+		}
+		if !probe() {
+			t.Fatalf("token %q: the probe fails", token)
+		}
+		// The handshake. The first request has no version in a header yet.
+		first := send(http.MethodPost, initialize, "Content-Type", "application/json", "Accept", "application/json, text/event-stream")
+		if token != testAPIToken {
+			first.require(t, http.StatusUnauthorized, "invalid bearer token")
+			post(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`).require(t, http.StatusUnauthorized)
+			continue
+		}
+		first.require(t, http.StatusOK, `"protocolVersion":"2025-06-18"`, `"instructions"`)
+		if !isMCP(first) || first.header.Get("Mcp-Session-Id") != "" {
+			t.Fatalf("initialize: %v", first.header)
+		}
+		if resp := post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`); resp.status != http.StatusAccepted {
+			t.Fatalf("initialized: %d %s", resp.status, resp.body)
+		}
+		post(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`).require(t, http.StatusOK, `"read_note"`)
+		post(`{"jsonrpc":"2.0","id":2,"method":"ping"}`).require(t, http.StatusOK, `"result":{}`)
+		post(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_note","arguments":{"path":"a.md"}}}`).require(t, http.StatusOK, "alpha")
+	}
+}
+
+// Clients can ask before every call of a tool that is not marked as read-only.
+func TestReadOnlyHints(t *testing.T) {
+	h := newAPIHarness(t, nil)
+	var marked []string
+	for _, tool := range h.mcp().tools() {
+		if tool.Annotations != nil && tool.Annotations.ReadOnlyHint {
+			marked = append(marked, tool.Name)
+		}
+	}
+	slices.Sort(marked)
+	if want := []string{"find_notes", "notes_status", "read_note", "search_notes"}; !slices.Equal(marked, want) {
+		t.Fatalf("read-only are %v", marked)
+	}
+}
+
 // argumentsFor fills in what a tool requires, for a change of a.md.
 func argumentsFor(t *testing.T, tool *mcp.Tool) args {
 	t.Helper()
