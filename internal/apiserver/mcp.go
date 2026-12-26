@@ -210,6 +210,9 @@ func errorLines(tool mcpTool, err error) []string {
 	described := describe(err)
 	if errors.As(err, &unknown) && !errors.As(err, &partial) {
 		described.toolHint = tool.unknown
+		if described.extra["created_folders"] != nil {
+			described.toolHint += " " + createdFoldersHint
+		}
 	}
 	message, hint := described.message, described.hint
 	if described.toolMessage != "" {

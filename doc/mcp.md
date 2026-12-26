@@ -96,6 +96,10 @@ is an example of what you can add: when to change notes, and how to report that.
 - `version` is the ETag of the REST API. Changes return the new one.
 - A refused call has `isError` set, and its text says why and what to do. If it begins with
   `OUTCOME UNKNOWN`, the change may or may not be stored.
+- `created_folders` in an error: the parent folders that were created before the note was refused.
+  They are not removed.
+- `rename_note` never takes an unrelated note for its result: if the source is gone, and the target
+  has the same text, it only says "Renamed" if the server has started that rename itself.
 - A result has a line `Sync state: ...` whenever the local copy is not up to date. The results
   of changes have `rejected_changes` if files of the server were edited without the tools in
   the last 24 hours.

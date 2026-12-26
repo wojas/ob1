@@ -301,6 +301,8 @@ func TestRESTAndMCPAgree(t *testing.T) {
 		{rename("a.md", "a.md", a), "rename_note", args{"from": "a.md", "to": "a.md", "version": a}},
 		{rename("a.md", "x.md", a), "rename_note", args{"from": "a.md", "to": "x.md", "version": a}},
 		{rename("x.md", "same.md", etagOf("x")), "rename_note", args{"from": "x.md", "to": "same.md", "version": etagOf("x")}},
+		{rename("none.md", "x.md", etagOf("x")), "rename_note", args{"from": "none.md", "to": "x.md", "version": etagOf("x")}},
+		{rename("none.md", "x.md", a), "rename_note", args{"from": "none.md", "to": "x.md", "version": a}},
 		{rename("dir", "dir2", ""), "rename_note", args{"from": "dir", "to": "dir2", "version": ""}},
 
 		{remove("a.md", ""), "delete_note", args{"path": "a.md"}},
@@ -380,7 +382,16 @@ func TestRESTAndMCPAgreeAboutOtherDevices(t *testing.T) {
 		requireNoError(t, os.RemoveAll(name))
 		requireNoError(t, os.MkdirAll(filepath.Join(name, "x"), 0o700))
 	}
+	// refused lets the server take the folders of a new note, but not the note.
+	refused := func(fault testserver.Fault) func(h *apiHarness) {
+		return func(h *apiHarness) { h.remote.SetHook(faultOn("push", "new/deep/b.md", fault)) }
+	}
+	boom, drop := refused(testserver.Fault{Reply: `{"err":"boom"}`}), refused(testserver.Fault{Drop: true})
+	create := func(h *apiHarness) apiResponse {
+		return h.put("new/deep/b.md", "x", map[string]string{"If-None-Match": "*"})
+	}
 	ifMatch := map[string]string{"If-Match": etag}
+	const folders = `created_folders: ["new","new/deep"]`
 	const overwrote, merged = "overwrote", "merged_with_concurrent_change"
 	const history = "It is still in the version history|Their version is still in the version history"
 	for _, tc := range []struct {
@@ -421,6 +432,19 @@ func TestRESTAndMCPAgreeAboutOtherDevices(t *testing.T) {
 			"append_to_note", args{"path": "a.md", "text": "x", "idempotency_key": "k"}, nil, []string{"cannot be recorded", "Nothing was changed", "Without idempotency_key", "retry_after_seconds: 60"}, false},
 		{"edit without a record", noKeys, func(h *apiHarness) apiResponse { return h.edit("a.md", "two", "2", "Idempotency-Key", "k") },
 			"edit_note", args{"path": "a.md", "old": "two", "new": "2", "idempotency_key": "k"}, nil, []string{"cannot be recorded", "Nothing was changed", "Tell the user"}, false},
+		{"refused create", boom, create, "create_note", args{"path": "new/deep/b.md", "text": "x"}, nil, []string{"boom", folders, createdFoldersHint}, false},
+		{"create with an unknown outcome", drop, create, "create_note", args{"path": "new/deep/b.md", "text": "x"}, nil, []string{"OUTCOME UNKNOWN", "make the same call again", folders, createdFoldersHint}, false},
+		{"refused append", boom, func(h *apiHarness) apiResponse { return h.post("/api/append/new/deep/b.md", "x") },
+			"append_to_note", args{"path": "new/deep/b.md", "text": "x"}, nil, []string{"boom", folders, createdFoldersHint}, false},
+		{"append with an unknown outcome and folders", drop, func(h *apiHarness) apiResponse { return h.post("/api/append/new/deep/b.md", "x") },
+			"append_to_note", args{"path": "new/deep/b.md", "text": "x"}, nil, []string{"OUTCOME UNKNOWN", "look for your text", folders, createdFoldersHint}, false},
+		{"refused rename", boom, func(h *apiHarness) apiResponse { return h.rename("a.md", "new/deep/b.md", etag) },
+			"rename_note", args{"from": "a.md", "to": "new/deep/b.md", "version": etag}, nil, []string{"boom", folders, createdFoldersHint}, false},
+		{"rename without a source", func(h *apiHarness) {
+			requireNoError(t, h.remote.SetFileBody("b.md", files["a.md"]))
+			requireNoError(t, h.remote.DeleteFile("a.md"))
+		}, func(h *apiHarness) apiResponse { return h.rename("a.md", "b.md", etag) },
+			"rename_note", args{"from": "a.md", "to": "b.md", "version": etag}, nil, []string{"source does not exist", "same contents", "Nothing was changed", "read_note"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rest, tools := newAPIHarness(t, files), newAPIHarness(t, files)
@@ -441,6 +465,9 @@ func TestRESTAndMCPAgreeAboutOtherDevices(t *testing.T) {
 			text := resultText(result)
 			if refused := resp.status >= 400; refused != result.IsError || refused != (tc.fields == nil) {
 				t.Fatalf("REST %d %s, MCP %s", resp.status, resp.body, text)
+			}
+			if inREST, inMCP := strings.Contains(resp.body, `"created_folders"`), strings.Contains(text, "created_folders: "); inREST != inMCP {
+				t.Errorf("created_folders: REST %s, MCP %s", resp.body, text)
 			}
 			if tc.again && resp.status != http.StatusConflict {
 				t.Fatalf("REST %d %s", resp.status, resp.body)

@@ -960,8 +960,8 @@ them. It is a second front of the same functions, not of the REST API:
   Calls that do not fit the schema of the tool are answered by the SDK, without either line.
 - With `--read-only`, changing tools are not registered, so a call is a protocol error. With
   `--write-path`, their descriptions name the folders. The sync engine checks every write again.
-- `rename_note` has no `resume`. The engine remembers an interrupted rename, so the same call
-  completes it. After a restart, the hint says to delete the source if both have the same version.
+- `rename_note` has no `resume`. The engine remembers an interrupted rename for a day, so the same
+  call completes it. After that, the hint says to delete the source if both have the same version.
 - Text with half of a surrogate pair, or that is not UTF-8, is refused, because decoding would
   replace it.
 - No tool leaves a note without text: a change is refused if the result would be empty or have

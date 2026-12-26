@@ -613,6 +613,9 @@ func describe(err error) httpError {
 	if errors.As(err, &created) {
 		extra["created_folders"] = created.Folders
 		out.hint = strings.TrimSpace(out.hint + " " + createdFoldersHint)
+		if out.toolHint != "" {
+			out.toolHint += " " + createdFoldersHint
+		}
 	}
 	maps.Copy(extra, out.extra)
 	out.extra = extra

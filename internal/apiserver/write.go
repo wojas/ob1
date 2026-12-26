@@ -340,7 +340,8 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, resume boo
 		err = errHTTP(http.StatusConflict, err.Error(), "Nothing was changed. If the source is a copy that is not needed, DELETE it with its ETag. If an earlier rename of these two paths was interrupted, send the request again with \"resume\": true in the JSON, which deletes the source. Otherwise choose another target.").
 			tools("", "Nothing was changed. If the source is a copy that is not needed, or an earlier rename of these two paths was interrupted, use read_note on both. If both have the same version, delete_note the source. Otherwise choose another target.")
 	case errors.Is(err, syncengine.ErrSourceGone):
-		err = errHTTP(http.StatusNotFound, "the source does not exist (any more), but the target does, with the same contents", "Nothing was changed, and the API does not know of a rename that made the target: it can be another note with the same text. GET the target to see whether it is the note that you want. Only if you know that an earlier request for this rename was interrupted, send it again with \"resume\": true, which accepts the target.")
+		err = errHTTP(http.StatusNotFound, "the source does not exist (any more), but the target does, with the same contents", "Nothing was changed, and the API does not know of a rename that made the target: it can be another note with the same text. GET the target to see whether it is the note that you want. Only if you know that an earlier request for this rename was interrupted, send it again with \"resume\": true, which accepts the target.").
+			tools("", "Nothing was changed, and no rename is known that made the target: it can be another note with the same text. Use read_note on the target to see whether it is the note that you want, and tell the user that the source is gone.")
 	case errors.Is(err, syncengine.ErrSamePath):
 		err = errHTTP(http.StatusConflict, "source and target are the same path", "Nothing was changed. Accented letters in new names are always composed (NFC), so a rename to the decomposed form is not possible.")
 	}
@@ -366,8 +367,7 @@ func errRename(partial *syncengine.RenameError) error {
 		status:  http.StatusInternalServerError,
 		message: partial.Error(),
 		hint:    "Nothing is lost. Wait about ten seconds and send the same request with the same If-Match again, with \"resume\": true added to the JSON: that completes the rename. The source is only deleted if the target has the same contents.",
-		// The engine knows which rename was interrupted. After a restart, the same call
-		// says that the target has the same contents, and what to do.
+		// The engine knows which rename was interrupted, also after a restart.
 		toolHint: "Nothing is lost. Wait about ten seconds and make the same call again: that completes the rename.",
 		extra: map[string]any{"paths": map[string]syncengine.Existence{
 			partial.From: partial.FromExists,
