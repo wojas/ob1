@@ -39,7 +39,8 @@ func (own *ownWrite) matches(v version) bool {
 
 // Put creates or replaces a file, and creates its parent folders. Without an
 // error, the server has confirmed that it stored the file. An existing file is
-// only replaced under its exact path, see OtherNameError.
+// only replaced under its exact path, see OtherNameError. If ctx ends before the
+// upload starts, Put returns its error and has written nothing.
 func (e *Engine) Put(ctx context.Context, path string, body []byte, check Check) (PutResult, error) {
 	if err := e.beginWrite(ctx); err != nil {
 		return PutResult{}, err
@@ -146,7 +147,10 @@ func (e *Engine) send(ctx context.Context, path string, want version, body []byt
 		return "", e.notReady("the connection is busy or was lost: " + err.Error())
 	}
 	defer s.release()
-	if err := s.ping(); err != nil {
+	if err := s.ping(ctx); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", e.notReady(err.Error())
 	}
 
@@ -171,6 +175,11 @@ func (e *Engine) send(ctx context.Context, path string, want version, body []byt
 			req, err = s.codec.FilePush(own.path, own.want.hash, len(encrypted), own.want.ctime, own.want.mtime)
 		}
 		if err != nil {
+			return "", err
+		}
+		// Nobody waits for the result any more. A push that was sent is not given
+		// up like this, because its outcome would be unknown.
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		e.action("push", "path", own.path, "folder", own.want.folder, "deleted", own.want.deleted, "bytes", len(payload))

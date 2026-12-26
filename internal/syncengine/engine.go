@@ -248,7 +248,7 @@ func (e *Engine) WaitSynced(ctx context.Context) error {
 			return firstErr
 		case s != nil && s != asked:
 			if err := s.acquire(ctx); err == nil {
-				if s.ping() == nil {
+				if s.ping(ctx) == nil {
 					asked = s
 				}
 				s.release()
@@ -414,7 +414,7 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 		case <-keepalive.C:
 			// A request in progress has a deadline of its own.
 			if s.quietFor() >= e.cfg.KeepaliveInterval/2 && s.tryAcquire() {
-				_ = s.ping()
+				_ = s.ping(ctx)
 				s.release()
 			}
 		case <-due.C:

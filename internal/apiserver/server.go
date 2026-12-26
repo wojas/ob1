@@ -2,6 +2,7 @@ package apiserver
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -583,6 +584,8 @@ func fromEngine(err error) error {
 			out.retryAfter = max(time.Until(notMirrored.RetryAt), out.retryAfter)
 		}
 		return out
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return errHTTP(http.StatusServiceUnavailable, "the request was cancelled before the change was sent", "The file was not changed. Send the same request again if you still want the change.")
 	case errors.Is(err, syncengine.ErrDamaged):
 		return httpError{
 			status:     http.StatusServiceUnavailable,

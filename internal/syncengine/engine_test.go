@@ -256,6 +256,57 @@ func TestCloseLetsAWriteFinish(t *testing.T) {
 	}
 }
 
+// A write that nobody waits for any more must not happen later.
+func TestCancelledWriteIsNotSent(t *testing.T) {
+	const delay = 150 * time.Millisecond
+	for _, tc := range []struct{ name, op, path string }{
+		{"while another write runs", "chunk", "other.md"},
+		{"while the connection is used", "pull", "remote.md"},
+		{"during the check", "ping", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, map[string]string{"a.md": "old"}, nil)
+			busy := make(chan struct{})
+			var once sync.Once
+			h.server.SetHook(on(tc.op, tc.path, testserver.Fault{Before: func() { once.Do(func() { close(busy) }) }, Delay: delay}))
+			var others sync.WaitGroup
+			switch tc.op {
+			case "chunk":
+				others.Go(func() { _, _ = h.engine.Put(h.ctx, tc.path, []byte("x"), anything) })
+				<-busy
+			case "pull":
+				h.setRemote(tc.path, "x")
+				<-busy
+			}
+			ctx, cancel := context.WithCancel(h.ctx)
+			go func() {
+				<-busy
+				time.Sleep(delay / 5)
+				cancel()
+			}()
+			started := time.Now()
+			_, err := h.engine.Put(ctx, "dir/a.md", []byte("late"), anything)
+			if !errors.Is(err, context.Canceled) || time.Since(started) > delay {
+				t.Fatalf("PUT returned %v after %s", err, time.Since(started))
+			}
+			others.Wait()
+
+			// The pong for the cancelled write must not pass for that of the next.
+			var remote sync.Once
+			h.server.SetHook(on("ping", "", testserver.Fault{Before: func() { remote.Do(func() { h.setRemote("a.md", "theirs") }) }}))
+			if _, err := h.engine.Put(h.ctx, "a.md", []byte("mine"), ifHash("old")); !errors.Is(err, errStale) {
+				t.Fatalf("the next PUT returned %v", err)
+			}
+			h.sync()
+			h.requireEqual()
+			if _, exists := h.server.Contents()["dir/a.md"]; exists {
+				t.Fatal("the cancelled write was stored")
+			}
+			h.requireConnections(1)
+		})
+	}
+}
+
 func TestLostReplyToAnUpload(t *testing.T) {
 	h := newHarness(t, map[string]string{"a.md": "old"}, nil)
 	h.server.SetHook(on("chunk", "a.md", testserver.Fault{LoseReply: true}))

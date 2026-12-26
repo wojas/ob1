@@ -506,6 +506,10 @@ A write goes over the connection that also delivers the changes of other devices
    sent, it closes the connection to cancel the upload and repeats the check.
 5. It reports success only after the acknowledgement of every piece.
 
+If the client goes away while the write waits for its turn, for the connection or for the
+pong, nothing is sent, except for parent folders that were created already. From the
+first message of the upload on, the write runs to its end.
+
 The sync protocol has no compare-and-swap for `push` or delete operations. A change
 that the server accepts from another device after it sent the last message that the
 API has seen, and before it has the last piece of the upload, is overwritten. That

@@ -45,8 +45,8 @@ type session struct {
 	mu    sync.Mutex
 	err   error // why it ended
 	cur   *request
-	pong  chan struct{} // closed by the next pong; nil if none is expected
-	heard time.Time     // when the last frame arrived
+	pongs []chan struct{} // one per ping without an answer, closed in order by the pongs
+	heard time.Time       // when the last frame arrived
 
 	// The replay after connecting. Only used by the reader, with Engine.mu held.
 	listing    map[string]remotelist.Push // full listing by path; nil for a resume
@@ -229,9 +229,9 @@ func (s *session) run(h handler) {
 		case "pong":
 			h.onPong(s)
 			s.mu.Lock()
-			if s.pong != nil {
-				close(s.pong)
-				s.pong = nil
+			if len(s.pongs) != 0 {
+				close(s.pongs[0])
+				s.pongs = s.pongs[1:]
 			}
 			s.mu.Unlock()
 		default:
@@ -320,11 +320,12 @@ func (s *session) release() {
 }
 
 // ping returns once the server has answered. The server answers in order, so
-// every event it sent before is then handled.
-func (s *session) ping() error {
+// every event it sent before is then handled. If ctx ends first, the connection
+// stays usable: the pong that is still to come does not count for a later ping.
+func (s *session) ping(ctx context.Context) error {
 	pong := make(chan struct{})
 	s.mu.Lock()
-	s.pong = pong
+	s.pongs = append(s.pongs, pong)
 	s.mu.Unlock()
 	if err := s.sendText(map[string]string{"op": "ping"}); err != nil {
 		return err
@@ -336,6 +337,8 @@ func (s *session) ping() error {
 		return nil
 	case <-s.done:
 		return s.cause()
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-timer.C:
 		return s.timedOut("ping", s.cfg.PingTimeout)
 	}
