@@ -225,7 +225,7 @@ the vault.
 | `--git-branch <name>` | `ob1/<hostname>` | Must be new, or from an earlier run: its contents become those of the vault. Nothing else may commit to it. |
 | `--git-all` | off | Commit all files. Otherwise only text: valid UTF-8 without NUL bytes, at most 5 MiB. |
 | `--git-push <remote>` | off | Push the branch to a remote of the repository, a URL or a path. Never forced. |
-| `--git-ssh-key <file>` | ssh-agent | Private key for pushing over ssh: not encrypted, and with mode `0600` or `0400`. The host must be in `known_hosts`. |
+| `--git-ssh-key <file>` | ssh-agent | Private key for pushing over ssh: not encrypted, and with mode `0600` or `0400`. Not on Windows. The host must be in `known_hosts`. |
 | `--git-push-interval <duration>` | `1m` | Push at most this often. |
 | `--git-author-name`, `--git-author-email` | `ob1`, `ob1@localhost` | Author of the commits. |
 

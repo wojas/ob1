@@ -18,10 +18,17 @@ import (
 // maxKeySize is far more than any private key needs.
 const maxKeySize = 1 << 20
 
-// LoadSSHKey reads an unencrypted private key for Options.PushKey. It refuses a file that
-// anyone but its owner can access, except on Windows. The errors have neither the path
+// goos is a variable for tests.
+var goos = runtime.GOOS
+
+// LoadSSHKey reads an unencrypted private key for Options.PushKey. It refuses a file whose
+// mode lets anyone but its owner access it, which is also all that ssh looks at. On Windows
+// it refuses every file, because the mode says nothing there. The errors have neither the path
 // nor anything from the file.
 func LoadSSHKey(path string) (ssh.Signer, error) {
+	if goos == "windows" {
+		return nil, errors.New("--git-ssh-key is not supported on Windows, because ob1 cannot check there who else can read the file; use an ssh-agent")
+	}
 	info, err := os.Stat(path) // first, because opening a named pipe blocks
 	if err != nil {
 		return nil, withoutPath(err)
@@ -37,7 +44,7 @@ func LoadSSHKey(path string) (ssh.Signer, error) {
 	if info, err = f.Stat(); err != nil {
 		return nil, withoutPath(err)
 	}
-	if mode := info.Mode().Perm(); runtime.GOOS != "windows" && mode&0o077 != 0 {
+	if mode := info.Mode().Perm(); mode&0o077 != 0 {
 		return nil, fmt.Errorf("its mode %04o lets other users access the private key; run chmod 600 on it", mode)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxKeySize))

@@ -575,7 +575,8 @@ when and what to commit.
   reported if the branch had a commit before, because the config can be missing for now.
 - An ssh push uses the key of `--git-ssh-key`, or else an ssh-agent. A key file that is
   encrypted, that others can access, or that has no private key is refused at startup, and
-  so is a key for a remote that is not ssh. It is read once. The key and its path are not in
+  so is a key for a remote that is not ssh, and every key file on Windows. Access is judged by
+  the mode of the file, as ssh does it, not by ACLs. It is read once. The key and its path are not in
   the status, the logs or the errors. Host keys are only checked against `known_hosts`.
 
 ### Before the first sync

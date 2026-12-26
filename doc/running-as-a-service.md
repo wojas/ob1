@@ -365,7 +365,8 @@ or a path. ob1 runs neither git nor ssh for this, so not everything that works f
   `git --git-dir PATH remote add nas https://...`, then `--git-push nas`.
 - `--git-ssh-key FILE` is for a service without an ssh-agent. ob1 reads the file once, at
   startup, and does not start if the key is encrypted or if anyone but the owner of the file
-  has access to it. Make a key only for this, and allow it to write to that repository only
+  has access to it, by its mode; like ssh, it does not look at ACLs. On Windows it always
+  refuses this flag. Make a key only for this, and allow it to write to that repository only
   (a deploy key). See the example below.
 - ob1 never adds a host key. If the host is not in `known_hosts`, `push.last_error` has
   `knownhosts: key is unknown`, or `unable to find any valid known_hosts file` if there is no such

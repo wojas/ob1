@@ -214,8 +214,9 @@ people; nothing is ever read back from it into the vault.
   - --git-ssh-key FILE is a private key for an ssh remote, for a service without an
     ssh-agent. The key must not be encrypted, because there is no way to give a
     passphrase, and only its owner may have access to FILE (mode 0600 or 0400).
-    Otherwise ob1 does not start. FILE is read once, at startup. Use a key that can do
-    nothing but push to that repository.
+    Otherwise ob1 does not start. Like ssh, ob1 only looks at the mode, not at ACLs. On
+    Windows this flag is refused: use an ssh-agent there. FILE is read once, at startup.
+    Use a key that can do nothing but push to that repository.
   - For ssh, with either kind of key, the host key of the server must be in
     ~/.ssh/known_hosts of the user that runs ob1, or in /etc/ssh/ssh_known_hosts; ob1
     never adds it. If it is not, "push" in GET /api/status has the state "failing" and
@@ -396,7 +397,7 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
 	cmd.Flags().StringVar(&git.Branch, "git-branch", "", "the branch for these commits, which nothing else may write to (default \"ob1/<hostname>\")")
 	cmd.Flags().BoolVar(&git.All, "git-all", false, "commit all files, instead of only text")
 	cmd.Flags().StringVar(&git.PushRemote, "git-push", "", "push the branch to this remote of the repository, or to this URL")
-	cmd.Flags().StringVar(&git.SSHKey, "git-ssh-key", "", "unencrypted private key file for pushing over ssh, instead of an ssh-agent")
+	cmd.Flags().StringVar(&git.SSHKey, "git-ssh-key", "", "unencrypted private key file for pushing over ssh, instead of an ssh-agent; not on Windows")
 	cmd.Flags().DurationVar(&git.PushInterval, "git-push-interval", time.Minute, "push at most this often")
 	cmd.Flags().StringVar(&git.AuthorName, "git-author-name", "ob1", "author of the commits")
 	cmd.Flags().StringVar(&git.AuthorEmail, "git-author-email", "ob1@localhost", "email address of the author")

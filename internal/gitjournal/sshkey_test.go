@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +43,20 @@ func writeKey(t *testing.T, passphrase string) (string, ssh.PublicKey) {
 	return path, must(ssh.NewPublicKey(public))(t)
 }
 
+// The mode of a file does not say there who can read it.
+func TestLoadSSHKeyOnWindows(t *testing.T) {
+	good, _ := writeKey(t, "")
+	defer func(before string) { goos = before }(goos)
+	goos = "windows"
+	if key, err := LoadSSHKey(good); key != nil || err == nil || !strings.Contains(err.Error(), "not supported on Windows") || !strings.Contains(err.Error(), "ssh-agent") {
+		t.Fatalf("%v", err)
+	}
+}
+
 func TestLoadSSHKey(t *testing.T) {
+	if goos == "windows" {
+		t.Skip("not supported")
+	}
 	good, public := writeKey(t, "")
 	for _, mode := range []os.FileMode{0o600, 0o400} {
 		if err := os.Chmod(good, mode); err != nil {
@@ -65,13 +77,11 @@ func TestLoadSSHKey(t *testing.T) {
 			t.Errorf("the error tells too much: %v", err)
 		}
 	}
-	if runtime.GOOS != "windows" {
-		for _, mode := range []os.FileMode{0o640, 0o604, 0o620, 0o644} {
-			if err := os.Chmod(good, mode); err != nil {
-				t.Fatal(err)
-			}
-			refused(good, "chmod 600")
+	for _, mode := range []os.FileMode{0o640, 0o604, 0o620, 0o644} {
+		if err := os.Chmod(good, mode); err != nil {
+			t.Fatal(err)
 		}
+		refused(good, "chmod 600")
 	}
 	encrypted, _ := writeKey(t, "x")
 	refused(encrypted, "encrypted")
@@ -94,6 +104,9 @@ func TestLoadSSHKey(t *testing.T) {
 }
 
 func TestPushKeyNeedsSSH(t *testing.T) {
+	if goos == "windows" {
+		t.Skip("not supported")
+	}
 	path, _ := writeKey(t, "")
 	key := must(LoadSSHKey(path))(t)
 	for _, remote := range []string{"/some/path", "https://host.invalid/x"} {
@@ -162,6 +175,9 @@ func serveSSH(conn net.Conn, config *ssh.ServerConfig, repo string) {
 }
 
 func TestPushOverSSH(t *testing.T) {
+	if goos == "windows" {
+		t.Skip("not supported")
+	}
 	remote := bareRemote(t)
 	keyFile, public := writeKey(t, "")
 	otherFile, other := writeKey(t, "")
