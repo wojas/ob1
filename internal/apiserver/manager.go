@@ -195,24 +195,42 @@ func (m *Manager) Resolve(vaultPath string) string {
 	return m.engine.Resolve(vaultPath)
 }
 
+// List returns the direct children of a folder, or with recursive everything below
+// it whose path matches pattern. An empty prefix is the root of the vault.
 func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([]EntryDTO, error) {
 	if err := m.engine.Available(false); err != nil {
 		return nil, err
 	}
 	entries := m.engine.Entries()
+	prefix = m.engine.Resolve(prefix)
 	if recursive {
 		out := make([]EntryDTO, 0, len(entries))
+		found := prefix == ""
 		for _, entry := range entries {
+			if prefix != "" {
+				if entry.Path == prefix {
+					if !entry.Folder {
+						return nil, errHTTP(http.StatusBadRequest, "path is a file", "Send the path of a folder, or GET /api/notes/"+escapePath(prefix)+" to read the file.")
+					}
+					found = true
+				}
+				if !strings.HasPrefix(entry.Path, prefix+"/") {
+					continue
+				}
+				found = true
+			}
 			if pattern != nil && !pattern.MatchString(entry.Path) {
 				continue
 			}
 			out = append(out, dtoFromEntry(entry))
 		}
+		if !found {
+			return nil, errHTTP(http.StatusNotFound, "folder does not exist", "Letter case matters in path. Leave path out and send ignore_case=true with regexp to look for the folder.")
+		}
 		sortDTOs(out)
 		return out, nil
 	}
 
-	prefix = m.engine.Resolve(prefix)
 	children := make(map[string]syncengine.Entry)
 	foundFolder := prefix == ""
 	for _, entry := range entries {

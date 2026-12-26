@@ -271,18 +271,34 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	params := newParams(r, "regexp", "ignore_case", "path")
+	folder, ignoreCase := params.one("path"), params.bool("ignore_case")
+	if folder != "" {
+		var err error
+		if folder, err = validateVaultPath(folder, false); err != nil && params.err == nil {
+			params.err = err
+		}
+	}
 	var pattern *regexp.Regexp
-	rawPattern := strings.TrimSpace(r.URL.Query().Get("regexp"))
-	if rawPattern != "" {
-		compiled, err := regexp.Compile(rawPattern)
+	if rawPattern := strings.TrimSpace(params.one("regexp")); rawPattern != "" {
+		flags := ""
+		if ignoreCase {
+			flags = "(?i)"
+		}
+		compiled, err := regexp.Compile(flags + rawPattern)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid regexp", "Use Go regexp syntax, or omit the regexp parameter and filter the JSON response locally.")
-			return
+			params.fail("invalid regexp: "+err.Error(), `Use Go regexp syntax, and put a backslash before characters that you mean literally, such as \. and \(.`)
 		}
 		pattern = compiled
+	} else if ignoreCase {
+		params.fail("ignore_case needs regexp", "Send the part of the path to look for in regexp, or leave ignore_case out.")
+	}
+	if params.err != nil {
+		writeHTTPError(w, params.err)
+		return
 	}
 
-	entries, err := s.manager.List("", true, pattern)
+	entries, err := s.manager.List(folder, true, pattern)
 	if err != nil {
 		writeHTTPError(w, err)
 		return

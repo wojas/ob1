@@ -20,7 +20,7 @@ base=http://127.0.0.1:27123   # from the operator
 | Request | Effect |
 |---|---|
 | `GET /api/notes/<path>` | The bytes of a file, or the direct children of a folder as JSON. `GET /api/notes` lists the root. |
-| `GET /api/list?regexp=<re>` | Every file and folder, or those whose path matches a Go regexp. |
+| `GET /api/list?regexp=<re>` | Every file and folder, or those whose path matches a Go regexp. `ignore_case=true` ignores letter case, `path=<folder>` lists only what is inside that folder. |
 | `GET /api/ripgrep?q=<re>` | Search in the text, see below. |
 | `PUT /api/notes/<path>` | Create or replace a file with the request body. |
 | `POST /api/append/<path>` | Add text at the end of a file. |

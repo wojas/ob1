@@ -480,11 +480,17 @@ If `{path}` is a folder, returns a JSON direct-child listing.
 
 ### `GET /api/list?regexp=...`
 
-Returns a recursive JSON listing of vault files and folders.
+Returns a recursive JSON listing of vault files and folders. Without parameters, that is
+every known entry.
 
-- Without `regexp`, returns every known entry.
-- With `regexp`, matches against full vault paths using Go regexp syntax.
-- Invalid regexps return `400`.
+| Parameter | Meaning |
+|---|---|
+| `regexp` | Only entries whose full vault path matches this Go regexp, anywhere in the path. |
+| `ignore_case=true` | Ignore letter case in `regexp`, without which it returns `400`. |
+| `path` | Vault path of a folder: only what is inside it, at any depth. `404` if it does not exist, `400` if it is a file. |
+
+Other parameters, a repeated one, and invalid regexps return `400`, because a listing that
+silently ignores them is the whole vault.
 
 ### `PUT /api/notes/{path}`
 

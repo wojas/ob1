@@ -179,7 +179,7 @@ Useful endpoints:
 | `GET /api` | Agent instructions with examples and constraints. |
 | `GET /api/status` | State of the synchronization and the mirror, as JSON. |
 | `GET /api/notes/<path>` | Return a file body with `ETag` and `X-Ob1-ETag`, or list a folder. |
-| `GET /api/list?regexp=<re>` | List the whole vault, optionally filtered by Go regexp. |
+| `GET /api/list?regexp=<re>` | List the whole vault, optionally filtered by Go regexp (`ignore_case=true` ignores letter case) and to one folder (`path=<folder>`). |
 | `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`; `If-None-Match: *` creates only. |
 | `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. |
 | `POST /api/rename` | Rename or move a file: `{"from": "a.md", "to": "b.md"}`. Requires `If-Match` with the ETag of the source. |

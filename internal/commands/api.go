@@ -61,7 +61,10 @@ note that was deleted or renamed returns 412 instead of recreating it. A PUT wit
 
 Requests, with paths as in the vault; GET /api explains them for agents:
   GET    /api/notes/<path>    read a file, or list a folder
-  GET    /api/list?regexp=    list all files and folders, filtered by path
+  GET    /api/list?regexp=    list all files and folders whose path matches a Go
+                              regular expression. ignore_case=true ignores letter
+                              case, path=FOLDER lists only what is inside a folder.
+                              Without parameters, the whole vault. Others are refused.
   GET    /api/ripgrep?q=      search in the text of notes
   PUT    /api/notes/<path>    create or replace a file
   POST   /api/append/<path>   add text at the end of a file, or create it; no ETag
