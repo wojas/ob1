@@ -57,8 +57,10 @@ func (v version) sameContent(other version) bool {
 type localCopy struct {
 	hash  string
 	size  int64
-	mtime int64
+	mtime int64 // of the note, as the server has it
 	side  bool
+
+	modified int64 // time of the local file in nanoseconds, to notice changes
 }
 
 type entry struct {

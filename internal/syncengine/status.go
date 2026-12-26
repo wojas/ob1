@@ -1,6 +1,8 @@
 package syncengine
 
 import (
+	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 )
@@ -46,6 +48,14 @@ type Status struct {
 	Pending     Problems // the current version is still being downloaded
 	Unavailable Problems // the current version cannot be mirrored; retried later
 	Collisions  Problems // the local name is taken; only reachable through Read
+
+	// Foreign are changes of the mirror that something else made. The count is of
+	// all time, the list has the last ones, oldest first.
+	ForeignCount int
+	Foreign      []ForeignChange
+	RejectedDir  string    // where the files of those changes are kept
+	LastScan     time.Time // when the mirror was last checked for them
+	ScanError    string    // why that was not possible, or not completely
 
 	// AuthRejected is set while the server refuses the connection, most likely
 	// because of the account token.
@@ -121,6 +131,11 @@ func (e *Engine) Status() Status {
 		StaleAfter:   e.cfg.StaleAfter,
 		AuthRejected: e.refused,
 		LastError:    e.lastErr,
+		ForeignCount: e.foreignCount,
+		Foreign:      slices.Clone(e.foreign),
+		RejectedDir:  filepath.Join(e.cfg.Dir, rejectedDirName),
+		LastScan:     e.lastScan,
+		ScanError:    e.scanErr,
 		Connections: ConnectionStatus{
 			Used:        len(e.budget.opened),
 			Max:         e.budget.max,

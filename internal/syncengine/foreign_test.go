@@ -1,0 +1,376 @@
+package syncengine
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/wojas/ob1/internal/testserver"
+)
+
+// newVisibleHarness has a mirror outside of the cache directory.
+func newVisibleHarness(t *testing.T, files map[string]string, configure func(*Config)) *harness {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "mirror")
+	h := newHarness(t, files, func(cfg *Config) {
+		cfg.MirrorDir = dir
+		cfg.ScanInterval = 20 * time.Millisecond
+		if configure != nil {
+			configure(cfg)
+		}
+	})
+	h.eventually("the first scan", func() bool { return !h.engine.Status().LastScan.IsZero() })
+	return h
+}
+
+func (h *harness) waitForScan() {
+	h.t.Helper()
+	before := time.Now()
+	h.eventually("a scan", func() bool { return h.engine.Status().LastScan.After(before) })
+}
+
+func (h *harness) file(path string) string {
+	return filepath.Join(h.engine.FilesDir(), filepath.FromSlash(path))
+}
+
+// tamper replaces a file as an editor does, which the read-only mode does not
+// prevent.
+func (h *harness) tamper(path string, body string) {
+	h.t.Helper()
+	name := h.file(path)
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(name+".new", []byte(body), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Rename(name+".new", name); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// rejected returns the contents of all files that were moved aside, by path.
+func (h *harness) rejected() map[string][]string {
+	h.t.Helper()
+	out := make(map[string][]string)
+	root := filepath.Join(h.cfg.Dir, rejectedDirName)
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(root, name)
+		_, path, _ := strings.Cut(filepath.ToSlash(rel), "/")
+		body := ""
+		if entry.Type().IsRegular() {
+			raw, err := os.ReadFile(name)
+			if err != nil {
+				return err
+			}
+			body = string(raw)
+		} else {
+			body, _ = os.Readlink(name)
+		}
+		out[path] = append(out[path], body)
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		h.t.Fatal(err)
+	}
+	return out
+}
+
+func (h *harness) requireRejected(want map[string]string) {
+	h.t.Helper()
+	got := h.rejected()
+	flat := make(map[string]string)
+	for path, bodies := range got {
+		flat[path] = strings.Join(bodies, "|")
+	}
+	if fmt.Sprint(flat) != fmt.Sprint(want) {
+		h.t.Fatalf("rejected files %q, want %q", flat, want)
+	}
+}
+
+func (h *harness) kinds() map[string]ForeignKind {
+	out := make(map[string]ForeignKind)
+	for _, change := range h.engine.Status().Foreign {
+		out[change.Path] = change.Kind
+	}
+	return out
+}
+
+func TestVisibleMirrorIsReadOnly(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	h := newVisibleHarness(t, map[string]string{"dir/sub/a.md": "a"}, nil)
+	h.put("dir/sub/a.md", "a2")
+	h.put("new/b.md", "b")
+	h.requireEqual()
+	if h.engine.FilesDir() == filepath.Join(h.cfg.Dir, filesDirName) {
+		t.Fatal("the mirror is in the cache directory")
+	}
+	for name, want := range map[string]os.FileMode{
+		".": 0o755, "dir": 0o755, "dir/sub": 0o755, "dir/sub/a.md": 0o444, "new": 0o755, "new/b.md": 0o444,
+	} {
+		info, err := os.Stat(h.file(name))
+		if err != nil || info.Mode().Perm() != want {
+			t.Fatalf("%s: %v %v, want %v", name, info.Mode(), err, want)
+		}
+	}
+	// Nothing is wrong with the contents of this one.
+	if err := os.Chmod(h.file("dir/sub/a.md"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("the mode is back", func() bool {
+		info, err := os.Stat(h.file("dir/sub/a.md"))
+		return err == nil && info.Mode().Perm() == 0o444
+	})
+	if status := h.engine.Status(); status.ForeignCount != 0 {
+		t.Fatalf("foreign changes %+v", status.Foreign)
+	}
+}
+
+func TestForeignChangesAreMovedAsideAndUndone(t *testing.T) {
+	files := map[string]string{"a.md": "a", "dir/b.md": "b", "dir/c.md": "c", "dir2/d.md": "d", "e.md": "e"}
+	damage := func(h *harness) {
+		h.tamper("a.md", "A") // the same size
+		h.tamper("dir/b.md", "changed")
+		h.tamper("dir/new.md", "added")
+		h.tamper("folder/x/y.md", "in a folder")
+		h.tamper(".hidden", "hidden")
+		h.tamper("dir/.DS_Store", "Finder")
+		h.tamper(".ob1-tmp-0123456789abcdef", "a leftover")
+		h.tamper(".ob1-tmp-mine", "not a leftover")
+		for _, err := range []error{
+			os.Remove(h.file("dir/c.md")),
+			os.RemoveAll(h.file("dir2")),
+			os.Symlink("dir", h.file("dir2")),
+			os.Remove(h.file("e.md")),
+			os.MkdirAll(h.file("e.md/inside"), 0o755),
+			os.WriteFile(h.file("e.md/inside/f.md"), []byte("f"), 0o644),
+			os.MkdirAll(h.file("empty/folder"), 0o755),
+		} {
+			if err != nil {
+				h.t.Fatal(err)
+			}
+		}
+	}
+	check := func(h *harness) {
+		t := h.t
+		t.Helper()
+		h.eventually("all is found", func() bool { return h.engine.Status().ForeignCount >= 10 })
+		h.sync()
+		if err := os.Remove(h.file("dir/.DS_Store")); err != nil {
+			t.Fatal(err)
+		}
+		h.requireEqual()
+		h.requireRejected(map[string]string{
+			"a.md": "A", "dir/b.md": "changed", "dir/new.md": "added", "folder/x/y.md": "in a folder", ".hidden": "hidden",
+			".ob1-tmp-mine": "not a leftover", "dir2": "dir", "e.md/inside/f.md": "f",
+		})
+		want := map[string]ForeignKind{
+			"a.md": ForeignChanged, "dir/b.md": ForeignChanged, "dir/new.md": ForeignAdded, "folder": ForeignAdded,
+			".hidden": ForeignAdded, ".ob1-tmp-mine": ForeignAdded, "dir2": ForeignAdded, "dir2/d.md": ForeignRemoved,
+			"dir/c.md": ForeignRemoved, "e.md": ForeignChanged,
+		}
+		if got := h.kinds(); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("changes %v\nwant %v", got, want)
+		}
+		for _, change := range h.engine.Status().Foreign {
+			if _, err := os.Lstat(change.KeptAs); (change.Kind != ForeignRemoved) != (err == nil) {
+				t.Fatalf("%+v: %v", change, err)
+			}
+		}
+		if len(h.server.Contents()) != len(files)+2 { // the folders
+			t.Fatalf("something was uploaded: %v", h.server.Contents())
+		}
+	}
+
+	for _, crossDevice := range []bool{false, true} {
+		t.Run(fmt.Sprintf("running, other filesystem=%v", crossDevice), func(t *testing.T) {
+			h := newVisibleHarness(t, files, func(cfg *Config) { cfg.ScanInterval = 200 * time.Millisecond })
+			if crossDevice {
+				h.engine.mirrorMu.Lock()
+				h.engine.mirror.rename = func(string, string) error { return syscall.EXDEV }
+				h.engine.mirrorMu.Unlock()
+			}
+			h.waitForScan()
+			damage(h)
+			check(h)
+		})
+	}
+	t.Run("not running", func(t *testing.T) {
+		h := newVisibleHarness(t, files, nil)
+		h.stop()
+		damage(h)
+		// Also without a connection.
+		h.server.SetHook(func(ev testserver.Event) testserver.Fault { return testserver.Fault{Drop: ev.Op == "init"} })
+		h.start()
+		h.requireRejectedOffline()
+		h.server.SetHook(nil)
+		// Files that are missing at the start are just downloaded again.
+		h.engine.mu.Lock()
+		h.engine.foreignCount += 2
+		h.engine.foreign = append(h.engine.foreign, ForeignChange{Path: "dir/c.md", Kind: ForeignRemoved}, ForeignChange{Path: "dir2/d.md", Kind: ForeignRemoved})
+		h.engine.mu.Unlock()
+		check(h)
+	})
+}
+
+func (h *harness) requireRejectedOffline() {
+	h.t.Helper()
+	if got := h.rejected(); got["a.md"] == nil || got["folder/x/y.md"] == nil {
+		h.t.Fatalf("rejected right after the start: %q", got)
+	}
+	if _, err := os.Lstat(h.file("a.md")); !os.IsNotExist(err) {
+		h.t.Fatalf("the changed file is still in the mirror: %v", err)
+	}
+}
+
+// A foreign file must also survive if the engine writes to that name, or removes
+// it, before a scan has found it.
+func TestForeignChangesBetweenScans(t *testing.T) {
+	h := newVisibleHarness(t, map[string]string{"edit.md": "1", "delete.md": "1", "dir/x.md": "1", "api.md": "1", "read.md": "1"}, func(cfg *Config) {
+		cfg.ScanInterval = time.Hour
+	})
+	h.tamper("edit.md", "agent 1")
+	h.tamper("delete.md", "agent 2")
+	h.tamper("api.md", "agent 3")
+	h.tamper("created.md", "agent 4")
+	h.tamper("place", "agent 5")
+	h.tamper("same.md", "same")
+	h.tamper("read.md", "agent 6")
+	h.tamper("swap.md/inside.md", "agent 7")
+	h.setRemote("edit.md", "2")
+	if err := h.server.DeleteFile("delete.md"); err != nil {
+		t.Fatal(err)
+	}
+	h.put("api.md", "2")
+	h.setRemote("created.md", "2")
+	h.setRemote("place/file.md", "2")
+	h.setRemote("same.md", "same")
+	h.setRemote("swap.md", "2")
+	if _, err := h.engine.Read("read.md"); err == nil {
+		t.Fatal("a changed file was read")
+	}
+	h.sync()
+	h.requireEqual()
+	h.requireRejected(map[string]string{
+		"edit.md": "agent 1", "delete.md": "agent 2", "api.md": "agent 3", "created.md": "agent 4",
+		"place": "agent 5", "read.md": "agent 6", "swap.md/inside.md": "agent 7",
+	})
+	if got := h.engine.Status().ForeignCount; got != 7 {
+		t.Fatalf("%d foreign changes: %+v", got, h.engine.Status().Foreign)
+	}
+	h.restart()
+	if got := h.engine.Status(); got.ForeignCount != 7 || len(got.Foreign) != 7 {
+		t.Fatalf("after a restart: %+v", got)
+	}
+}
+
+func TestReplacedMirrorFolder(t *testing.T) {
+	h := newVisibleHarness(t, map[string]string{"a.md": "a", "dir/b.md": "b"}, nil)
+	dir := h.engine.FilesDir()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("the files are back", func() bool { return h.diff() == "" })
+	if err := os.Rename(dir, dir+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	h.put("c.md", "c")
+	h.eventually("the files are back again", func() bool { return h.diff() == "" })
+	if err := os.WriteFile(filepath.Join(dir+".moved", "note.md"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.waitForScan()
+	if _, err := os.Stat(filepath.Join(dir+".moved", "note.md")); err != nil {
+		t.Fatalf("the folder that was moved away is still in use: %v", err)
+	}
+}
+
+// After a crash the index does not know the last downloads. They are not foreign,
+// and do not have to be downloaded again.
+func TestMirrorAfterACrash(t *testing.T) {
+	for _, visible := range []bool{false, true} {
+		t.Run(fmt.Sprintf("visible=%v", visible), func(t *testing.T) {
+			h := newVisibleHarness(t, map[string]string{"a.md": "a", "b.md": "b", "gone.md": "x"}, func(cfg *Config) {
+				cfg.IndexInterval = time.Hour
+				if !visible {
+					cfg.MirrorDir = ""
+				}
+			})
+			h.stop()
+			h.start()
+			index, err := os.ReadFile(filepath.Join(h.cfg.Dir, indexFileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.sync()
+			h.setRemote("a.md", "a2")
+			h.setRemote("dir/new.md", "new")
+			h.sync()
+			h.stop()
+			if err := os.WriteFile(filepath.Join(h.cfg.Dir, indexFileName), index, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			h.tamper("b.md", "agent")
+			h.tamper("foreign.md", "agent")
+
+			pulls := h.countOps("pull")
+			h.start()
+			h.sync()
+			h.waitForScan()
+			h.sync()
+			h.requireEqual()
+			if got := pulls(); got != 1 {
+				t.Fatalf("%d downloads, want one for the changed file", got)
+			}
+			h.requireRejected(map[string]string{"b.md": "agent", "foreign.md": "agent"})
+		})
+	}
+}
+
+func TestCorruptIndexKeepsTheMirror(t *testing.T) {
+	h := newVisibleHarness(t, map[string]string{"a.md": "a", "dir/b.md": "b"}, nil)
+	h.stop()
+	if err := os.WriteFile(filepath.Join(h.cfg.Dir, indexFileName), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pulls := h.countOps("pull")
+	h.start()
+	h.sync()
+	h.waitForScan()
+	h.requireEqual()
+	if got := pulls(); got != 0 {
+		t.Fatalf("%d downloads", got)
+	}
+	h.requireRejected(map[string]string{})
+}
+
+func TestFailedMoveAsideKeepsTheFile(t *testing.T) {
+	h := newVisibleHarness(t, map[string]string{"a.md": "a"}, nil)
+	h.engine.mirrorMu.Lock()
+	h.engine.mirror.rename = func(string, string) error { return syscall.ENOSPC }
+	h.engine.mirrorMu.Unlock()
+	h.tamper("a.md", "agent")
+	h.setRemote("a.md", "a2")
+	h.eventually("the problem is reported", func() bool { return h.engine.Status().ScanError != "" })
+	h.eventually("the note is unavailable", func() bool { return h.engine.Status().Unavailable.Count == 1 })
+	if body, err := os.ReadFile(h.file("a.md")); err != nil || string(body) != "agent" {
+		t.Fatalf("the foreign file has %q, %v", body, err)
+	}
+	h.engine.mirrorMu.Lock()
+	h.engine.mirror.rename = os.Rename
+	h.engine.mirrorMu.Unlock()
+	h.eventually("it is repaired", func() bool { return h.diff() == "" })
+	if got := h.rejected(); !slices.Contains(got["a.md"], "agent") {
+		t.Fatalf("rejected %q", got)
+	}
+}

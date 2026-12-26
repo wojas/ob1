@@ -154,7 +154,7 @@ func (e *Engine) look(ent *entry) (version, localCopy) {
 // discard removes the copy of an entry. The caller holds mirrorMu.
 func (e *Engine) discard(ent *entry) error {
 	_, has := e.look(ent)
-	if err := e.mirror.remove(ent.path, has.side); err != nil {
+	if err := e.removeCopy(ent, has.side); err != nil {
 		return err
 	}
 	e.mu.Lock()
@@ -176,13 +176,14 @@ func (e *Engine) move(ent *entry, side bool) error {
 	if err != nil || vaultcrypto.PlaintextHash(body) != has.hash {
 		return e.discard(ent)
 	}
-	if err := e.store(ent, body, side); err != nil {
+	modified, err := e.store(ent, body, side)
+	if err != nil {
 		return err
 	}
-	if err := e.mirror.remove(ent.path, has.side); err != nil {
+	if err := e.removeCopy(ent, has.side); err != nil {
 		e.logger.Warn("cannot remove a moved mirror file", "path", ent.path, "error", err)
 	}
-	has.side = side
+	has.side, has.modified = side, modified
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.state.setCopy(ent, has)
@@ -192,9 +193,12 @@ func (e *Engine) move(ent *entry, side bool) error {
 }
 
 // store writes a body for ent, after moving or removing what is in the way. The
-// caller holds mirrorMu.
-func (e *Engine) store(ent *entry, body []byte, side bool) error {
+// result is for localCopy.modified. The caller holds mirrorMu.
+func (e *Engine) store(ent *entry, body []byte, side bool) (int64, error) {
 	if !side {
+		if err := e.mirror.reopen(); err != nil {
+			return 0, err
+		}
 		folder := e.mirror.isFolder(ent.path)
 		var blocking []*entry
 		e.mu.Lock()
@@ -210,11 +214,14 @@ func (e *Engine) store(ent *entry, body []byte, side bool) error {
 				err = e.discard(other)
 			}
 			if err != nil {
-				return fmt.Errorf("make room for %q: %w", other.path, err)
+				return 0, fmt.Errorf("make room for %q: %w", other.path, err)
 			}
 			e.mu.Lock()
 			e.settleLocked(other.path)
 			e.mu.Unlock()
+		}
+		if err := e.makeWay(ent, vaultcrypto.PlaintextHash(body)); err != nil {
+			return 0, err
 		}
 	}
 	return e.mirror.write(ent.path, side, body)
@@ -236,12 +243,14 @@ func (e *Engine) install(path string, uid int64, body []byte) error {
 	has, side := ent.copy, e.state.collides(ent)
 	e.mu.Unlock()
 
+	modified := has.modified
 	if has.hash != hash || has.side != side {
-		if err := e.store(ent, body, side); err != nil {
+		var err error
+		if modified, err = e.store(ent, body, side); err != nil {
 			return err
 		}
 		if has.hash != "" && has.side != side {
-			if err := e.mirror.remove(path, has.side); err != nil {
+			if err := e.removeCopy(ent, has.side); err != nil {
 				e.logger.Warn("cannot remove an old mirror file", "path", path, "error", err)
 			}
 		}
@@ -252,7 +261,7 @@ func (e *Engine) install(path string, uid int64, body []byte) error {
 	if ent.remote.hash == "" && ent.remote.uid == uid {
 		ent.remote.hash = hash
 	}
-	e.state.setCopy(ent, localCopy{hash: hash, size: int64(len(body)), mtime: ent.remote.mtime, side: side})
+	e.state.setCopy(ent, localCopy{hash: hash, size: int64(len(body)), mtime: ent.remote.mtime, side: side, modified: modified})
 	ent.clearProblem()
 	e.dirty = true
 	if has.hash != hash {
@@ -264,6 +273,9 @@ func (e *Engine) install(path string, uid int64, body []byte) error {
 
 // download gets the current version of a file and puts it in the mirror.
 func (e *Engine) download(ctx context.Context, s *session, path string) {
+	if e.adopt(path) {
+		return
+	}
 	if err := s.acquire(ctx); err != nil {
 		e.mu.Lock()
 		e.settleLocked(path)

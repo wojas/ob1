@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,13 +45,14 @@ func TestSoak(t *testing.T) {
 	for _, echo := range []bool{true, false} {
 		for _, probe := range []func(*os.Root) (NameRules, error){nil, folding} {
 			t.Run(fmt.Sprintf("echo=%v,folding=%v", echo, probe != nil), func(t *testing.T) {
-				soak(t, duration, seed, echo, probe)
+				soak(t, duration, seed, echo, probe, false)
 			})
 		}
 	}
+	t.Run("foreign changes", func(t *testing.T) { soak(t, duration, seed, true, nil, true) })
 }
 
-func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe func(*os.Root) (NameRules, error)) {
+func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe func(*os.Root) (NameRules, error), foreign bool) {
 	const deadline = 60 * time.Millisecond
 	h := newHarness(t, map[string]string{"a.md": "a", "x/y/b.md": "b", "z.md": "z"}, func(cfg *Config) {
 		cfg.RequestTimeout, cfg.PingTimeout, cfg.TransferTimeout = deadline, deadline, deadline
@@ -59,6 +61,10 @@ func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe fu
 		cfg.IndexInterval = 10 * time.Millisecond
 		cfg.MaxConnections = 1_000_000
 		cfg.ProbeNames = probe
+		if foreign {
+			cfg.MirrorDir = filepath.Join(t.TempDir(), "mirror")
+			cfg.ScanInterval = 20 * time.Millisecond
+		}
 	})
 	h.server.SetEcho(echo)
 
@@ -132,6 +138,29 @@ func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe fu
 			time.Sleep(time.Duration(r.IntN(6000)) * time.Microsecond)
 		}
 	})
+	if foreign {
+		workers.Go(func() {
+			r := rand.New(rand.NewPCG(seed, 10))
+			for time.Now().Before(stop) {
+				// Errors are fine here too.
+				name := filepath.Join(h.engine.FilesDir(), filepath.FromSlash(random(r)))
+				switch r.IntN(6) {
+				case 0:
+					_ = os.RemoveAll(name)
+				case 1:
+					_ = os.Rename(name, filepath.Join(h.engine.FilesDir(), filepath.FromSlash(random(r))))
+				case 2:
+					_ = os.Symlink("a.md", name)
+				case 3:
+					_ = os.MkdirAll(name, 0o755)
+				default:
+					_ = os.Remove(name)
+					_ = os.WriteFile(name, body(r), 0o644)
+				}
+				time.Sleep(time.Duration(r.IntN(6000)) * time.Microsecond)
+			}
+		})
+	}
 	for worker := range 3 {
 		workers.Go(func() {
 			r := rand.New(rand.NewPCG(seed, 3+uint64(worker)))

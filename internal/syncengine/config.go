@@ -11,7 +11,7 @@ import (
 // Config says what to mirror. Only Dir, Token and Vault are required; every
 // other zero value means the default.
 type Config struct {
-	Dir    string // holds files/, collisions/, index.json and connections.json
+	Dir    string // holds the mirror, unless MirrorDir is set, and everything else
 	Token  string
 	Vault  vaultstore.VaultState
 	Logger *slog.Logger
@@ -23,6 +23,15 @@ type Config struct {
 	// before the first connection, is not reported. A slow observer delays
 	// nothing but its next batch, and Close waits for it for CloseGrace.
 	Observer func([]Change)
+
+	// MirrorDir is a folder for the mirror outside of Dir, where others may read
+	// it. It must be empty or not exist the first time. MirrorMoved confirms that
+	// the mirror is in another place than before: either it was moved there, or
+	// that place is empty.
+	MirrorDir   string
+	MirrorMoved bool
+	// Protected are folders that must neither contain MirrorDir nor be in it.
+	Protected []string
 
 	RequestTimeout  time.Duration // for connecting and for each reply (60 s)
 	PingTimeout     time.Duration // for the reply to a ping (20 s)
@@ -41,6 +50,7 @@ type Config struct {
 
 	StaleAfter       time.Duration // the mirror is stale this long after the last sync (2 min)
 	FullSyncInterval time.Duration // compare with the full listing this often (24 h)
+	ScanInterval     time.Duration // look this often for foreign changes of the mirror (5 min)
 	FileRetryMin     time.Duration // first wait after a failed download (1 min)
 	FileRetryMax     time.Duration // the wait doubles up to this (1 h)
 	IndexInterval    time.Duration // write a changed index at most this often (5 s)
@@ -68,6 +78,7 @@ func (c Config) withDefaults() Config {
 		{&c.ConnectionWindow, 10 * time.Minute},
 		{&c.StaleAfter, 2 * time.Minute},
 		{&c.FullSyncInterval, 24 * time.Hour},
+		{&c.ScanInterval, 5 * time.Minute},
 		{&c.FileRetryMin, time.Minute},
 		{&c.FileRetryMax, time.Hour},
 		{&c.IndexInterval, 5 * time.Second},

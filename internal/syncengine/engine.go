@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -26,6 +27,7 @@ import (
 type Engine struct {
 	cfg    Config
 	logger *slog.Logger
+	files  string // the directory of mirror
 	mirror *mirror
 	budget budget
 
@@ -52,6 +54,15 @@ type Engine struct {
 	diskProblem  error // why the filesystem takes no files at all
 	diskFailures int
 	diskRetryAt  time.Time
+
+	// unclean says that the earlier run did not end with Close, or lost its index.
+	// Files in the mirror that are not in the index can then be its own, so the
+	// first scan waits until everything is up to date.
+	unclean      bool
+	foreign      []ForeignChange // the last ones
+	foreignCount int
+	lastScan     time.Time
+	scanErr      string
 
 	own     *ownWrite
 	changes []Change // not yet passed to the observer
@@ -101,37 +112,57 @@ func New(cfg Config) *Engine {
 }
 
 // FilesDir returns the directory that holds the mirrored files under their own
-// names.
+// names. Call it after Start.
 func (e *Engine) FilesDir() string {
-	return filepath.Join(e.cfg.Dir, filesDirName)
+	return e.files
 }
 
 // Start loads the mirror and starts to synchronize in the background. It does
 // not wait for the network. Cancelling ctx ends everything at once; Close is the
 // clean way to stop, and is needed in either case.
 func (e *Engine) Start(ctx context.Context) error {
-	m, err := openMirror(e.cfg.Dir, e.cfg.ProbeNames)
+	if err := os.MkdirAll(e.cfg.Dir, dirPerm); err != nil {
+		return err
+	}
+	index, err := e.readIndex()
 	if err != nil {
 		return err
 	}
+	place, lock, err := e.setLocation(index)
+	if err != nil {
+		return err
+	}
+	m, err := openMirror(e.cfg.Dir, place.dir, place.visible, e.cfg.ProbeNames)
+	if err != nil {
+		return errors.Join(err, lock.Unlock())
+	}
+	m.lock = lock
+	e.files = place.dir
 	e.mirror = m
 	e.started = time.Now()
 	e.state = newState(m.rules)
-	if err := e.loadIndex(); err != nil {
+	if err := e.loadIndex(index); err != nil {
 		_ = m.close()
 		return err
 	}
+	if !e.unclean {
+		e.scan()
+	}
 	e.budget.load(time.Now())
-	e.action("mirror_opened", "folds_case", m.rules.FoldsCase, "folds_unicode", m.rules.FoldsUnicode)
+	e.action("mirror_opened", "path", e.files, "folds_case", m.rules.FoldsCase, "folds_unicode", m.rules.FoldsUnicode)
 
 	for path := range e.state.entries {
 		e.settleLocked(path)
 	}
 	sort.Strings(e.settling)
+	// From now on the index on disk must not say that the last run ended well.
 	e.dirty = true
+	if err := e.saveIndex(false); err != nil {
+		e.logger.Warn("cannot save the index; trying again later", "error", err)
+	}
 
 	ctx, e.cancel = context.WithCancel(ctx)
-	for _, loop := range []func(context.Context){e.connectLoop, e.workLoop, e.indexLoop} {
+	for _, loop := range []func(context.Context){e.connectLoop, e.workLoop, e.indexLoop, e.scanLoop} {
 		e.running.Go(func() { loop(ctx) })
 	}
 	go e.notifyLoop()
@@ -172,7 +203,7 @@ func (e *Engine) Close() error {
 	e.mu.Lock()
 	e.dirty = true // for the time of the last sync
 	e.mu.Unlock()
-	err := e.saveIndex()
+	err := e.saveIndex(idle && !e.unclean)
 	if !idle {
 		return errors.Join(err, errors.New("sync engine did not stop in time"))
 	}
@@ -578,7 +609,7 @@ func (e *Engine) indexLoop(ctx context.Context) {
 			e.dirty = true
 		}
 		e.mu.Unlock()
-		if err := e.saveIndex(); err != nil {
+		if err := e.saveIndex(false); err != nil {
 			e.logger.Warn("cannot save the index; trying again later", "error", err)
 		}
 	}

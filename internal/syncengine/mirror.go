@@ -10,55 +10,120 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"regexp"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
+	"time"
+
+	"github.com/wojas/ob1/internal/filelock"
 )
 
 const (
-	filesDirName = "files"
-	sideDirName  = "collisions"
-	dirPerm      = 0o700
-	filePerm     = 0o600
+	filesDirName    = "files"
+	sideDirName     = "collisions"
+	rejectedDirName = "rejected"
+	dirPerm         = 0o700
+	filePerm        = 0o600
+
+	// Permissions of a mirror outside of the cache directory, which others may
+	// read. They are set regardless of the umask.
+	visibleDirPerm  = 0o755
+	visibleFilePerm = 0o444
 )
 
 // mirror is the local copy of the file bodies. Bodies are not flushed to disk:
 // the engine checks them against their hashes at startup.
+//
+// Its methods delete nothing that the engine did not write, except where they
+// say so. What may be foreign goes through setAside.
 type mirror struct {
-	files *os.Root // files under their own names
-	side  *os.Root // files whose name is taken by another one, named by hash
-	rules NameRules
+	dir      string                  // of the files under their own names
+	files    atomic.Pointer[os.Root] // the same; see reopen
+	side     *os.Root                // files whose name is taken by another one, named by hash
+	rejected string                  // where foreign files go
+	rules    NameRules
+	visible  bool // outside of the cache directory
+	lock     *filelock.Lock
 
-	writeError func() error // makes write fail in tests
+	// For tests.
+	writeError func() error
+	rename     func(from, to string) error
 }
 
-func openMirror(dir string, probe func(*os.Root) (NameRules, error)) (*mirror, error) {
-	var roots [2]*os.Root
-	for i, name := range []string{filesDirName, sideDirName} {
-		full := filepath.Join(dir, name)
-		err := os.MkdirAll(full, dirPerm)
-		if err == nil {
-			roots[i], err = os.OpenRoot(full)
-		}
-		if err != nil {
-			if i == 1 {
-				_ = roots[0].Close()
-			}
-			return nil, fmt.Errorf("open mirror directory: %w", err)
-		}
+// openMirror opens the mirror in dir, which must exist if visible is set.
+func openMirror(cacheDir string, dir string, visible bool, probe func(*os.Root) (NameRules, error)) (*mirror, error) {
+	m := &mirror{dir: dir, rejected: filepath.Join(cacheDir, rejectedDirName), visible: visible, rename: os.Rename}
+	side := filepath.Join(cacheDir, sideDirName)
+	err := os.MkdirAll(side, dirPerm)
+	if err == nil && !visible {
+		err = os.MkdirAll(dir, dirPerm)
 	}
-	m := &mirror{files: roots[0], side: roots[1]}
-	rules, err := probe(m.files)
+	var files *os.Root
+	if err == nil {
+		files, err = os.OpenRoot(dir)
+	}
 	if err != nil {
+		return nil, fmt.Errorf("open mirror directory: %w", err)
+	}
+	m.files.Store(files)
+	if m.side, err = os.OpenRoot(side); err != nil {
+		_ = files.Close()
+		return nil, fmt.Errorf("open mirror directory: %w", err)
+	}
+	if m.rules, err = probe(files); err != nil {
 		_ = m.close()
 		return nil, err
 	}
-	m.rules = rules
 	return m, nil
 }
 
 func (m *mirror) close() error {
-	return errors.Join(m.files.Close(), m.side.Close())
+	return errors.Join(m.files.Load().Close(), m.side.Close(), m.lock.Unlock())
+}
+
+// reopen follows the mirror directory if something else replaced it. A missing
+// one is created again, but not its parent: that would hide that a disk is not
+// mounted.
+func (m *mirror) reopen() error {
+	root := m.files.Load()
+	there, err := os.Lstat(m.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err = os.Mkdir(m.dir, m.dirPerm()); err == nil {
+			there, err = os.Lstat(m.dir)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("mirror directory: %w", err)
+	}
+	if !there.IsDir() {
+		return fmt.Errorf("something else has replaced the mirror directory %s", m.dir)
+	}
+	if open, err := root.Stat("."); err == nil && os.SameFile(open, there) {
+		return nil
+	}
+	next, err := os.OpenRoot(m.dir)
+	if err != nil {
+		return fmt.Errorf("open mirror directory: %w", err)
+	}
+	m.files.Store(next)
+	_ = root.Close()
+	return nil
+}
+
+func (m *mirror) dirPerm() os.FileMode {
+	if m.visible {
+		return visibleDirPerm
+	}
+	return dirPerm
+}
+
+func (m *mirror) filePerm() os.FileMode {
+	if m.visible {
+		return visibleFilePerm
+	}
+	return filePerm
 }
 
 // locate returns where the copy of a vault path is stored.
@@ -67,7 +132,7 @@ func (m *mirror) locate(vaultPath string, side bool) (*os.Root, string) {
 		sum := sha256.Sum256([]byte(vaultPath))
 		return m.side, hex.EncodeToString(sum[:])
 	}
-	return m.files, vaultPath
+	return m.files.Load(), vaultPath
 }
 
 func (m *mirror) read(vaultPath string, side bool) ([]byte, error) {
@@ -75,93 +140,126 @@ func (m *mirror) read(vaultPath string, side bool) ([]byte, error) {
 	return root.ReadFile(name)
 }
 
-// verify checks that the copy is a regular file with the given hash.
-func (m *mirror) verify(vaultPath string, side bool, hash string) error {
+// stat is Lstat for a path without symbolic links in it. If a parent is not a
+// folder, there is no such file.
+func (m *mirror) stat(vaultPath string, side bool) (os.FileInfo, error) {
 	root, name := m.locate(vaultPath, side)
-	info, err := root.Lstat(name)
-	if err != nil {
-		return err
+	for _, parent := range parents(name) {
+		info, err := root.Lstat(parent)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%s is not a folder: %w", parent, fs.ErrNotExist)
+		}
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("not a regular file: %s", info.Mode())
-	}
-	file, err := root.Open(name)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	sum := sha256.New()
-	if _, err := io.Copy(sum, file); err != nil {
-		return err
-	}
-	if got := hex.EncodeToString(sum.Sum(nil)); got != hash {
-		return fmt.Errorf("file has hash %s, index says %q", got, hash)
-	}
-	return nil
+	return root.Lstat(name)
 }
 
-// write stores a copy atomically. Whatever is in the way of a real name is
-// removed: a folder with that name, or a file where a parent folder must be.
-func (m *mirror) write(vaultPath string, side bool, body []byte) error {
+// verify checks that the copy is a regular file with the given hash. The result
+// is its modification time for localCopy.
+func (m *mirror) verify(vaultPath string, side bool, hash string) (modified int64, err error) {
+	info, err := m.stat(vaultPath, side)
+	if err != nil {
+		return 0, err
+	}
+	got, err := m.hash(vaultPath, side, info)
+	if err != nil {
+		return 0, err
+	}
+	if got != hash {
+		return 0, fmt.Errorf("file has hash %s, index says %q", got, hash)
+	}
+	return info.ModTime().UnixNano(), nil
+}
+
+func (m *mirror) hash(vaultPath string, side bool, info os.FileInfo) (string, error) {
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file: %s", info.Mode())
+	}
+	root, name := m.locate(vaultPath, side)
+	file, err := root.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+// write stores a copy atomically, in place of the file with that name. The result
+// is its modification time for localCopy.
+func (m *mirror) write(vaultPath string, side bool, body []byte) (modified int64, err error) {
 	if m.writeError != nil {
 		if err := m.writeError(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	root, name := m.locate(vaultPath, side)
 	if dir := path.Dir(name); dir != "." {
-		for _, parent := range parents(name) {
-			info, err := root.Lstat(parent)
-			if errors.Is(err, fs.ErrNotExist) {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if !info.IsDir() {
-				if err := root.Remove(parent); err != nil {
-					return err
+		if err := root.MkdirAll(dir, m.dirPerm()); err != nil {
+			return 0, err
+		}
+		if m.visible {
+			for _, parent := range parents(name) {
+				if err := m.setPerm(parent, visibleDirPerm); err != nil {
+					return 0, err
 				}
-				break
 			}
-		}
-		if err := root.MkdirAll(dir, dirPerm); err != nil {
-			return err
-		}
-	}
-	if info, err := root.Lstat(name); err == nil && info.IsDir() {
-		if err := root.RemoveAll(name); err != nil {
-			return err
 		}
 	}
 
 	temp := tempName("tmp")
-	file, err := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
+	perm := m.filePerm()
+	file, err := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	_, err = file.Write(body)
+	if err == nil && m.visible {
+		err = file.Chmod(perm)
+	}
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
+	}
+	var info os.FileInfo
+	if err == nil {
+		info, err = root.Lstat(temp)
 	}
 	if err == nil {
 		err = root.Rename(temp, name)
 	}
 	if err != nil {
 		_ = root.Remove(temp)
+		return 0, err
 	}
-	return err
+	return info.ModTime().UnixNano(), nil
 }
 
-// remove deletes a copy, and the folders that are empty after that.
-func (m *mirror) remove(vaultPath string, side bool) error {
-	root, name := m.locate(vaultPath, side)
-	if info, err := root.Lstat(name); err == nil && info.IsDir() {
-		return nil // not the copy; it is replaced or pruned with the folder
+func (m *mirror) setPerm(name string, perm os.FileMode) error {
+	root := m.files.Load()
+	info, err := root.Lstat(name)
+	if err != nil || info.Mode().Perm() == perm {
+		return err
 	}
-	err := root.Remove(name)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+	return root.Chmod(name, perm)
+}
+
+// remove deletes a file, which the caller knows to be a copy, and the folders
+// that are empty after that.
+func (m *mirror) remove(vaultPath string, side bool) error {
+	info, err := m.stat(vaultPath, side)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && info.IsDir() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	root, name := m.locate(vaultPath, side)
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
@@ -173,53 +271,173 @@ func (m *mirror) remove(vaultPath string, side bool) error {
 }
 
 func (m *mirror) isFolder(vaultPath string) bool {
-	info, err := m.files.Lstat(vaultPath)
+	info, err := m.files.Load().Lstat(vaultPath)
 	return err == nil && info.IsDir()
 }
 
-// prune removes everything that keep does not want, and empty folders. keep
-// gets the key of a real name, or the name of a file in the side directory.
-func (m *mirror) prune(keep func(name string, side bool) bool) (removed []string, err error) {
-	for _, root := range []*os.Root{m.files, m.side} {
-		var folders []string
-		err := filepath.WalkDir(root.Name(), func(full string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			rel, err := filepath.Rel(root.Name(), full)
-			if err != nil {
-				return err
-			}
-			name := filepath.ToSlash(rel)
-			if entry.IsDir() {
-				if name != "." {
-					folders = append(folders, name)
-				}
-				return nil
-			}
-			key := name
-			if root == m.files {
-				key = m.rules.key(name)
-			}
-			if keep(key, root == m.side) {
-				return nil
-			}
-			if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("remove untracked mirror file %s: %w", name, err)
-			}
-			removed = append(removed, name)
-			return nil
-		})
-		if err != nil {
-			return removed, err
+// pruneSide removes the files in the side directory that keep does not want.
+// Only the engine knows their names, so there is nothing foreign.
+func (m *mirror) pruneSide(keep func(name string) bool) error {
+	entries, err := os.ReadDir(m.side.Name())
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if keep(entry.Name()) {
+			continue
 		}
-		// Subfolders first.
-		sort.Slice(folders, func(i, j int) bool {
-			return strings.Count(folders[i], "/") > strings.Count(folders[j], "/")
-		})
-		for _, folder := range folders {
-			_ = root.Remove(folder) // fails if it is not empty
+		if err := m.side.RemoveAll(entry.Name()); err != nil {
+			return fmt.Errorf("remove untracked mirror file: %w", err)
 		}
 	}
-	return removed, nil
+	return nil
+}
+
+var ownTempFile = regexp.MustCompile(`^\.ob1-(tmp|probe)-[0-9a-f]{16}`)
+
+// finderFile is what the macOS Finder leaves in every folder that somebody
+// looks at.
+const finderFile = ".DS_Store"
+
+// isLitter reports whether an untracked file has nothing in it that anybody could
+// miss.
+func isLitter(name string) bool {
+	name = path.Base(name)
+	return name == finderFile || ownTempFile.MatchString(name)
+}
+
+// removeEmpty removes a folder if it holds nothing but folders and litter, and
+// reports whether it did.
+func (m *mirror) removeEmpty(folder string) bool {
+	root := m.files.Load()
+	var files, folders []string
+	err := fs.WalkDir(root.FS(), folder, func(name string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case entry.IsDir():
+			folders = append(folders, name)
+		case isLitter(name):
+			files = append(files, name)
+		default:
+			return errors.New("not empty")
+		}
+		return nil
+	})
+	if err != nil {
+		return false
+	}
+	slices.Reverse(folders) // subfolders first
+	for _, name := range append(files, folders...) {
+		// Not RemoveAll: something could have been added by now.
+		if root.Remove(name) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// setAside moves a file or folder that is not a copy to the directory for
+// rejected files, and returns where it is now.
+func (m *mirror) setAside(name string, at time.Time) (string, error) {
+	root := m.files.Load()
+	info, err := root.Lstat(name)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() && info.Mode().Perm()&0o700 != 0o700 {
+		if err := root.Chmod(name, info.Mode().Perm()|0o700); err != nil {
+			return "", err
+		}
+	}
+
+	target := ""
+	for attempt := range 10 {
+		stamp := at.Add(time.Duration(attempt)).UTC().Format("20060102T150405.000000000Z")
+		target = filepath.Join(m.rejected, stamp, filepath.FromSlash(name))
+		if _, err = os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("no free name for %s", target)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), dirPerm); err != nil {
+		return "", err
+	}
+
+	// The first step stays below the root, so that a parent that is replaced by a
+	// symbolic link at this moment cannot make it move something else.
+	temp := tempName("aside")
+	if err := root.Rename(name, temp); err != nil {
+		return "", err
+	}
+	source := filepath.Join(m.dir, temp)
+	err = m.rename(source, target)
+	if errors.Is(err, syscall.EXDEV) {
+		if err = copyAll(source, target); err == nil {
+			_ = os.RemoveAll(source) // the next scan finds what remains
+			return target, nil
+		}
+		_ = os.RemoveAll(target)
+	}
+	if err != nil {
+		return "", errors.Join(err, root.Rename(temp, name))
+	}
+	return target, nil
+}
+
+// copyAll copies a file or a folder with everything in it to another filesystem.
+// Special files have no contents and are left out.
+func copyAll(source string, target string) error {
+	return filepath.WalkDir(source, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		to := target + strings.TrimPrefix(name, source)
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case entry.IsDir():
+			// To be able to read it now and to delete its contents after that.
+			if err := os.Chmod(name, info.Mode().Perm()|0o700); err != nil {
+				return err
+			}
+			return os.Mkdir(to, dirPerm)
+		case info.Mode()&os.ModeSymlink != 0:
+			link, err := os.Readlink(name)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, to)
+		case info.Mode().IsRegular():
+			return copyFile(name, to, info)
+		}
+		return nil
+	})
+}
+
+func copyFile(source string, target string, info os.FileInfo) error {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Sync()
+	}
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Chtimes(target, time.Time{}, info.ModTime())
 }

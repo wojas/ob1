@@ -25,8 +25,13 @@ type indexFile struct {
 	LastSync      time.Time `json:"last_sync"`
 	LastFullSync  time.Time `json:"last_full_sync"`
 	// Complete says that the first sync has come to its end.
-	Complete bool         `json:"complete"`
-	Entries  []indexEntry `json:"entries"`
+	Complete bool `json:"complete"`
+	// Clean says that this describes the mirror exactly, because the engine was
+	// closed after it.
+	Clean        bool            `json:"clean"`
+	Foreign      []ForeignChange `json:"foreign,omitempty"`
+	ForeignCount int             `json:"foreign_count,omitempty"`
+	Entries      []indexEntry    `json:"entries"`
 }
 
 type indexEntry struct {
@@ -46,17 +51,13 @@ type indexCopy struct {
 	Size  int64  `json:"size"`
 	MTime int64  `json:"mtime"`
 	Side  bool   `json:"side,omitempty"`
+	// The modification time is not here, because loadIndex reads every file.
 }
 
 // loadIndex restores the state of the previous run. Every copy is checked
-// against its hash; what is missing or damaged is downloaded again. Files that
-// belong to no entry are removed.
-func (e *Engine) loadIndex() error {
-	index, err := e.readIndex()
-	if err != nil {
-		return err
-	}
-
+// against its hash; what is missing or damaged is downloaded again. It leaves
+// damaged files, and those that belong to no entry, for scan.
+func (e *Engine) loadIndex(index indexFile) error {
 	missing, invalid := 0, 0
 	for _, saved := range index.Entries {
 		if err := CheckPath(saved.Path); err != nil {
@@ -81,23 +82,25 @@ func (e *Engine) loadIndex() error {
 		if !saved.Mirror.Side && e.state.slots[ent.key] != "" {
 			continue // two entries claim one file
 		}
-		err := e.mirror.verify(saved.Path, saved.Mirror.Side, saved.Mirror.Hash)
+		modified, err := e.mirror.verify(saved.Path, saved.Mirror.Side, saved.Mirror.Hash)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			missing++
 			e.action("load_index_missing_file", "path", saved.Path)
 		case err != nil:
 			invalid++
-			e.logger.Warn("mirrored file does not match the index; downloading it again", "path", saved.Path, "error", err)
+			e.logger.Warn("mirrored file does not match the index", "path", saved.Path, "error", err)
 			e.action("load_index_invalid_file", "path", saved.Path, "error", err.Error())
 		default:
-			e.state.setCopy(ent, localCopy{hash: saved.Mirror.Hash, size: saved.Mirror.Size, mtime: saved.Mirror.MTime, side: saved.Mirror.Side})
+			e.state.setCopy(ent, localCopy{hash: saved.Mirror.Hash, size: saved.Mirror.Size, mtime: saved.Mirror.MTime, side: saved.Mirror.Side, modified: modified})
 		}
 	}
 	e.state.cursor = index.Version
 	e.complete = index.Complete || index.SchemaVersion == 1
 	e.listed = e.complete || index.Version != 0 || len(index.Entries) != 0
 	e.lastSync, e.savedSync, e.lastFull = index.LastSync, index.LastSync, index.LastFullSync
+	e.unclean = !index.Clean
+	e.foreign, e.foreignCount = index.Foreign, index.ForeignCount
 
 	side := make(map[string]bool)
 	for _, ent := range e.state.entries {
@@ -106,13 +109,8 @@ func (e *Engine) loadIndex() error {
 			side[name] = true
 		}
 	}
-	removed, err := e.mirror.prune(func(name string, inSide bool) bool {
-		if inSide {
-			return side[name]
-		}
-		return e.state.slots[name] != ""
-	})
-	e.action("load_index", "version", index.Version, "entries", len(e.state.entries), "missing_files", missing, "invalid_files", invalid, "untracked_files_removed", len(removed))
+	err := e.mirror.pruneSide(func(name string) bool { return side[name] })
+	e.action("load_index", "version", index.Version, "entries", len(e.state.entries), "missing_files", missing, "invalid_files", invalid, "clean", index.Clean)
 	return err
 }
 
@@ -145,8 +143,9 @@ func (e *Engine) readIndex() (indexFile, error) {
 	return indexFile{}, nil
 }
 
-// saveIndex writes the index if anything changed since the last time.
-func (e *Engine) saveIndex() error {
+// saveIndex writes the index if anything changed since the last time. clean says
+// that nothing can change the mirror any more.
+func (e *Engine) saveIndex(clean bool) error {
 	e.mu.Lock()
 	if !e.dirty {
 		e.mu.Unlock()
@@ -160,6 +159,9 @@ func (e *Engine) saveIndex() error {
 		LastSync:      e.lastSync.UTC(),
 		LastFullSync:  e.lastFull.UTC(),
 		Complete:      e.complete,
+		Clean:         clean,
+		Foreign:       e.foreign,
+		ForeignCount:  e.foreignCount,
 		Entries:       make([]indexEntry, 0, len(e.state.entries)),
 	}
 	e.savedSync = e.lastSync

@@ -219,16 +219,19 @@ func (e *Engine) repair(ent *entry) bool {
 	if has.hash == "" {
 		return true
 	}
-	err := e.mirror.verify(ent.path, has.side, has.hash)
+	_, err := e.mirror.verify(ent.path, has.side, has.hash)
 	if err == nil {
 		return false
 	}
 	e.logger.Warn("mirrored file was changed or removed by something else; downloading it again", "path", ent.path, "error", err)
 	e.action("read_file_mismatch", "path", ent.path, "error", err.Error())
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.state.setCopy(ent, localCopy{})
-	e.settleLocked(ent.path)
-	e.dirty = true
+	if !has.side {
+		if err := e.mirror.reopen(); err != nil {
+			e.logger.Warn("cannot use the mirror", "error", err)
+		}
+		// If this fails, it is tried again before the file is written.
+		_ = e.makeWay(ent, "")
+	}
+	e.forget(ent)
 	return true
 }

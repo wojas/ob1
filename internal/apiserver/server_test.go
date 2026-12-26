@@ -452,6 +452,8 @@ func (h *apiHarness) sync() {
 	if err := h.manager.engine.WaitSynced(ctx); err != nil {
 		h.t.Fatalf("wait for the mirror: %v, status %+v", err, h.manager.Status())
 	}
+	// The first scan of a new mirror comes after the first sync.
+	waitFor(h.t, 10*time.Second, func() bool { return !h.manager.Status().LastScan.IsZero() })
 }
 
 func waitFor(t *testing.T, timeout time.Duration, ready func() bool) {
