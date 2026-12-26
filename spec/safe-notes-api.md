@@ -475,6 +475,11 @@ request can be sent again after `502`, `504` or a lost reply, and the text appea
   it would be. If another device has changed it since then, and the text is in it but was
   not there before, that counts as stored. If the text is not in it, the reply is `409`,
   because the text could have been stored and changed.
+- If the file does not exist any more, or was created and deleted since the first request,
+  the reply is `409` too, and nothing is created. Otherwise a deleted note would come
+  back, or the text would be in a renamed note and in a new one. The same goes for a file
+  that did not exist before if a full listing came in between, because that does not show
+  deleted files.
 - The same key with another path or text returns `409`.
 - The last 256 keys are kept in memory only. After a restart, a repeated request appends
   the text again.

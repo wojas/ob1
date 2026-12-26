@@ -112,6 +112,17 @@ func TestAppendAgainWithAKey(t *testing.T) {
 	resp.require(t, http.StatusOK, `"repeated": true`, etagOf("one\ntwo"))
 	h.post("/api/append/log.md", "three", "Idempotency-Key", "k1").require(t, http.StatusConflict, "another request")
 	h.requireContents(map[string]string{"log.md": "one\ntwo"})
+
+	h.remote.SetHook(faultOn("chunk", "log.md", testserver.Fault{Drop: true}))
+	h.post("/api/append/log.md", "four", "Idempotency-Key", "k2").require(t, http.StatusBadGateway)
+	h.remote.SetHook(nil)
+	requireNoError(t, h.remote.DeleteFile("log.md"))
+	waitFor(t, testTimeout, func() bool {
+		resp = h.post("/api/append/log.md", "four", "Idempotency-Key", "k2")
+		return resp.status != http.StatusServiceUnavailable
+	})
+	resp.require(t, http.StatusConflict, "deleted or renamed", "/api/list")
+	h.requireContents(map[string]string{})
 }
 
 func TestRenameEndpoint(t *testing.T) {

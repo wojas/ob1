@@ -49,6 +49,9 @@ var (
 	// ErrUnresolved is returned by Append if an earlier call with the key had an
 	// unknown outcome, and the file has changed too much since then to find out.
 	ErrUnresolved = errors.New("it cannot be determined whether the earlier append was stored, because the file was changed since")
+	// ErrUnresolvedMissing is an ErrUnresolved for a file that does not exist now, but
+	// did at some time since the earlier call began, or could have.
+	ErrUnresolvedMissing = fmt.Errorf("%w: it was deleted or renamed", ErrUnresolved)
 )
 
 // errChanged says that the file is not what the new text was made from.
@@ -61,8 +64,39 @@ type appendRecord struct {
 	done    bool
 	result  AppendResult // what it is, or would be
 	base    string       // hash of the file before; empty if there was none
+	before  snapshot
 	// had says that the file contained the text before.
 	had bool
+}
+
+// snapshot identifies what the server had for a path. As long as it is the same,
+// nobody has changed the file, or created and deleted one.
+type snapshot struct {
+	known       bool // the path is in the state, maybe as a deleted one
+	exists      bool
+	uid         int64
+	unconfirmed bool // the uid is not known, see version
+	// listed is when the state was last compared with the full listing, which has no
+	// deleted files. Only used for a file that does not exist.
+	listed time.Time
+}
+
+func (e *Engine) snapshotLocked(path string) snapshot {
+	ent := e.state.entries[path]
+	if ent == nil {
+		return snapshot{listed: e.lastFull}
+	}
+	if ent.remote.deleted {
+		return snapshot{known: true, uid: ent.remote.uid, listed: e.lastFull}
+	}
+	return snapshot{known: true, exists: true, uid: ent.remote.uid, unconfirmed: ent.remote.unconfirmed}
+}
+
+func (s snapshot) same(now snapshot) bool {
+	if s.exists && now.exists && s.unconfirmed {
+		return true // the uid can only have become known; the caller compares the contents
+	}
+	return s == now
 }
 
 type appendRecords struct {
@@ -127,14 +161,21 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 		// This is done for each attempt, because the state can be from before a
 		// reconnect. Only the check in send makes sure that it is current.
 		if earlier != nil {
+			e.mu.Lock()
+			untouched := earlier.before.same(e.snapshotLocked(target))
+			e.mu.Unlock()
 			switch {
-			case base == earlier.base:
+			case base == earlier.base && untouched:
 				// It was not stored, as far as known here.
-			case base == earlier.result.Hash || exists && !earlier.had && bytes.Contains(old, text):
+			case !exists:
+				// Either it was stored before the file went away, or not. Creating the file
+				// would bring back a deleted note, or add the text to a second one.
+				return AppendResult{}, ErrUnresolvedMissing
+			case base == earlier.result.Hash || !earlier.had && bytes.Contains(old, text):
 				earlier.done = true
 				earlier.result.Hash, earlier.result.Size = base, int64(len(old))
 				return earlier.repeat(), nil
-			case exists:
+			default:
 				return AppendResult{}, ErrUnresolved
 			}
 		}
@@ -157,6 +198,11 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 			case (current != nil) != exists, exists && current.Hash != base:
 				return errChanged
 			}
+			before := e.snapshotLocked(target)
+			if earlier != nil && !earlier.before.same(before) {
+				return errChanged
+			}
+			record.before = before
 			return nil
 		})
 		var unknown *UnknownOutcomeError

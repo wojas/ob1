@@ -231,6 +231,73 @@ func TestAppendWithAKey(t *testing.T) {
 		}
 	}
 
+	// The note goes away before the call is repeated. That must not bring it back, or
+	// put the text in a second note.
+	for _, path := range []string{"a.md", "new.md", "again.md"} {
+		for _, stored := range []bool{true, false} {
+			for _, how := range []string{"deleted", "renamed", "deleted, then a full listing", "deleted while the append is checked"} {
+				t.Run(fmt.Sprintf("unknown outcome, %s, stored=%v, %s", path, stored, how), func(t *testing.T) {
+					h := newHarness(t, map[string]string{"a.md": "a", "again.md": "x"}, nil)
+					h.delete("again.md")
+					var once sync.Once
+					h.server.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+						if ev.Op == "chunk" {
+							once.Do(func() { fault = testserver.Fault{Drop: !stored, LoseReply: stored} })
+						}
+						return fault
+					})
+					var unknown *UnknownOutcomeError
+					if err := appendErr(h, path, text); !errors.As(err, &unknown) {
+						t.Fatalf("append: %v", err)
+					}
+					if path != "a.md" && !stored {
+						h.setRemote(path, "somebody else")
+					}
+					var remove sync.Once
+					goAway := func() {
+						remove.Do(func() {
+							if how == "renamed" {
+								must(t, h.server.RenameFile(path, "moved.md"))
+							} else {
+								must(t, h.server.DeleteFile(path))
+							}
+						})
+					}
+					switch how {
+					case "deleted, then a full listing":
+						goAway()
+						h.sync()
+						h.engine.mu.Lock()
+						h.engine.resyncLocked("test")
+						h.engine.mu.Unlock()
+						h.sync()
+					case "deleted while the append is checked":
+						h.server.SetHook(on("ping", "", testserver.Fault{Before: goAway}))
+					default:
+						goAway()
+					}
+					for range 2 {
+						result, err := retry(h, path)
+						if how == "deleted while the append is checked" && (err == nil && result.Repeated || errors.Is(err, ErrUnresolved)) {
+							break // the note was there when it was looked for
+						}
+						if !errors.Is(err, ErrUnresolvedMissing) || !errors.Is(err, ErrUnresolved) {
+							t.Fatalf("retry: %+v, %v", result, err)
+						}
+					}
+					goAway()
+					h.server.SetHook(nil)
+					h.sync()
+					contents := h.server.Contents()
+					if _, exists := contents[path]; exists {
+						t.Fatalf("the note is back: %v", contents)
+					}
+					h.requireEqual()
+				})
+			}
+		}
+	}
+
 	t.Run("two calls at once", func(t *testing.T) {
 		h := newHarness(t, map[string]string{"a.md": "a"}, nil)
 		var calls sync.WaitGroup
@@ -255,6 +322,13 @@ func TestAppendWithAKey(t *testing.T) {
 			t.Fatalf("%d records, %d in order", len(records.byKey), len(records.order))
 		}
 	})
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCancelledAppend(t *testing.T) {

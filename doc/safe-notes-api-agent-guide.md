@@ -91,6 +91,8 @@ api -X POST -H "Idempotency-Key: $(uuidgen)" --data-binary $'- 14:05 called Ann\
 - The file is created if it does not exist. `?must_exist=true` prevents that.
 - With an `Idempotency-Key`, you can repeat the same request after a failure, and the text
   appears once. Use a new key for each text. Keys are forgotten when the API restarts.
+  A `409` can mean that the note was changed, deleted or renamed in the meantime: look for
+  your text first, as the hint says.
 - Text files only.
 
 ## Rename
