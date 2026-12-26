@@ -273,7 +273,8 @@ func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	args := []string{"--json", "--glob", "*.md"}
+	// Ignore files around the mirror are none of its business.
+	args := []string{"--json", "--no-ignore-parent", "--glob", "*.md"}
 	if boolParam(query, "ignore_case") {
 		args = append(args, "--ignore-case")
 	}

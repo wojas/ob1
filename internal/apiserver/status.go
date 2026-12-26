@@ -43,12 +43,26 @@ type ConnectionReport struct {
 }
 
 type MirrorReport struct {
-	Path        string        `json:"path"`
+	Path string `json:"path"`
+	// Readable says that agents may read the files at Path directly. Nobody may
+	// ever change them.
+	Readable    bool          `json:"readable"`
 	Files       int           `json:"files"`
 	Folders     int           `json:"folders"`
 	Pending     ProblemReport `json:"pending"`
 	Unavailable ProblemReport `json:"unavailable"`
 	Collisions  ProblemReport `json:"collisions"`
+	Foreign     ForeignReport `json:"foreign_changes"`
+	LastScan    time.Time     `json:"last_scan,omitzero"`
+	ScanError   string        `json:"scan_error,omitempty"`
+}
+
+// ForeignReport is about changes of the mirror that something else made. All of
+// them were undone, and what was changed or added is kept in RejectedDir.
+type ForeignReport struct {
+	Count       int                        `json:"count"`
+	RejectedDir string                     `json:"rejected_dir"`
+	Recent      []syncengine.ForeignChange `json:"recent"` // newest last
 }
 
 // ProblemReport has the number of files and the first ones by path.
@@ -91,11 +105,19 @@ func (m *Manager) Report() StatusReport {
 		},
 		Mirror: MirrorReport{
 			Path:        m.engine.FilesDir(),
+			Readable:    m.config.MirrorDir != "",
 			Files:       status.Files,
 			Folders:     status.Folders,
 			Pending:     problemReport(status.Pending),
 			Unavailable: problemReport(status.Unavailable),
 			Collisions:  problemReport(status.Collisions),
+			Foreign: ForeignReport{
+				Count:       status.ForeignCount,
+				RejectedDir: status.RejectedDir,
+				Recent:      append([]syncengine.ForeignChange{}, status.Foreign...),
+			},
+			LastScan:  status.LastScan.UTC(),
+			ScanError: status.ScanError,
 		},
 	}
 	if m.journalStatus != nil {

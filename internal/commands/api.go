@@ -93,6 +93,12 @@ are not.
 			if opts.StaleAfter <= 0 {
 				return errors.New("--stale-after must be positive")
 			}
+			if opts.ScanInterval < time.Second {
+				return errors.New("--scan-interval must be at least 1s")
+			}
+			if cmd.Flags().Changed("mirror") && strings.TrimSpace(opts.MirrorDir) == "" {
+				return errors.New("--mirror needs a folder")
+			}
 			if logMaxMiB < 1 || logMaxMiB > 1<<20 || opts.Log.MaxFiles < 1 || opts.Log.MaxAge <= 0 {
 				return errors.New("--log-max-mib (at most 1048576), --log-max-files and --log-max-age must be positive")
 			}
@@ -149,6 +155,9 @@ are not.
 	cmd.Flags().StringVar(&listenAddr, "listen", "", "explicit HOST:PORT to listen on; loopback is required unless --allow-non-loopback is set")
 	cmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "allow binding the API server to a non-loopback host")
 	cmd.Flags().DurationVar(&opts.StaleAfter, "stale-after", 2*time.Minute, "report the state \"stale\" when the last sync is longer ago than this")
+	cmd.Flags().StringVar(&opts.MirrorDir, "mirror", "", "keep the mirror in this folder, where agents may read it, instead of in .ob1; must be empty or not exist the first time")
+	cmd.Flags().BoolVar(&opts.MirrorMoved, "mirror-moved", false, "confirm that the mirror is in another place than before")
+	cmd.Flags().DurationVar(&opts.ScanInterval, "scan-interval", 5*time.Minute, "check this often whether something else changed files in the mirror")
 	cmd.Flags().Int64Var(&logMaxMiB, "log-max-mib", 10, "start a new action log file at this size in MiB")
 	cmd.Flags().IntVar(&opts.Log.MaxFiles, "log-max-files", 10, "keep at most this many action log files")
 	cmd.Flags().DurationVar(&opts.Log.MaxAge, "log-max-age", 30*24*time.Hour, "delete action log files that were last written longer ago than this")

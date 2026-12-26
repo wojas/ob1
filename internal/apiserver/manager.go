@@ -41,6 +41,12 @@ type Options struct {
 	// StaleAfter is how long after the last sync the state becomes "stale".
 	StaleAfter time.Duration
 	Log        LogLimits
+	// MirrorDir and MirrorMoved are explained in syncengine.Config. Without
+	// MirrorDir the mirror is private to the API.
+	MirrorDir   string
+	MirrorMoved bool
+	// ScanInterval is how often the mirror is checked for foreign changes.
+	ScanInterval time.Duration
 }
 
 // NewManager returns a manager for the vault that is set up in root.
@@ -62,6 +68,11 @@ func NewManager(root string, logger *slog.Logger, userToken string, vaultState v
 		Logger:     logger,
 		Action:     m.logAction,
 		StaleAfter: opts.StaleAfter,
+
+		MirrorDir:    opts.MirrorDir,
+		MirrorMoved:  opts.MirrorMoved,
+		Protected:    []string{root, filepath.Join(root, configDirName)},
+		ScanInterval: opts.ScanInterval,
 	}
 	return m
 }

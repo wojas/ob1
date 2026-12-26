@@ -1,0 +1,89 @@
+package apiserver
+
+import (
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wojas/ob1/internal/syncengine"
+)
+
+func TestMirrorOutsideOfTheStateDirectory(t *testing.T) {
+	requireRipgrep(t)
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "dir/b.md": []byte("beta")})
+	if report := h.status(); report.Mirror.Readable {
+		t.Fatalf("status %+v", report.Mirror)
+	}
+	h.stop()
+	h.root = t.TempDir()
+	// A git repository around the mirror that ignores it.
+	around := t.TempDir()
+	for _, name := range []string{".gitignore", ".ignore"} {
+		if err := os.WriteFile(filepath.Join(around, name), []byte("*\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(around, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(around, "mirror")
+	h.configure = func(cfg *syncengine.Config) {
+		cfg.MirrorDir = dir
+		cfg.ScanInterval = 20 * time.Millisecond
+		// As on a filesystem that ignores letter case.
+		cfg.ProbeNames = func(*os.Root) (syncengine.NameRules, error) { return syncengine.NameRules{FoldsCase: true}, nil }
+	}
+	if err := h.start(); err != nil {
+		t.Fatal(err)
+	}
+
+	h.waitForState(syncengine.StateLive)
+	h.requireReads(http.StatusOK, syncengine.StateLive)
+	search := func(q string) string {
+		return h.request(http.MethodGet, "/api/ripgrep?q="+q, nil, testAPIToken).body
+	}
+	if got := search("beta"); !strings.Contains(got, "dir/b.md") {
+		t.Fatalf("search %s", got)
+	}
+	if resp := h.put("A.md", "collides", nil); resp.status != http.StatusOK {
+		t.Fatalf("PUT: %d %s", resp.status, resp.body)
+	}
+	h.sync()
+	if h.get("A.md").body != "collides" || h.get("a.md").body != "alpha" {
+		t.Fatal("one of two colliding files is wrong")
+	}
+	report := h.status().Mirror
+	if !report.Readable || filepath.Base(report.Path) != "mirror" || report.Collisions.Count != 1 || report.LastScan.IsZero() || report.ScanError != "" {
+		t.Fatalf("status %+v", report)
+	}
+
+	name := filepath.Join(dir, "dir", "b.md")
+	if err := os.WriteFile(name, []byte("agent"), 0o600); !os.IsPermission(err) && os.Getuid() != 0 {
+		t.Fatalf("writing to the mirror: %v", err)
+	}
+	draft := filepath.Join(around, "draft")
+	if err := os.WriteFile(draft, []byte("agent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(draft, name); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return h.status().Mirror.Foreign.Count == 1 })
+	h.sync()
+	if h.get("dir/b.md").body != "beta" || strings.Contains(search("agent"), "b.md") {
+		t.Fatal("the edit is still visible")
+	}
+	foreign := h.status().Mirror.Foreign
+	change := foreign.Recent[0]
+	if body, err := os.ReadFile(change.KeptAs); err != nil || string(body) != "agent" || change.Path != "dir/b.md" ||
+		change.Kind != syncengine.ForeignChanged || !strings.HasPrefix(change.KeptAs, foreign.RejectedDir) ||
+		foreign.RejectedDir != filepath.Join(h.root, ".ob1", "api-cache", "rejected") {
+		t.Fatalf("foreign changes %+v: %q %v", foreign, body, err)
+	}
+	if body, _ := h.remote.FileBody("dir/b.md"); string(body) != "beta" {
+		t.Fatalf("the server has %q", body)
+	}
+}

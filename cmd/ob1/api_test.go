@@ -204,3 +204,38 @@ func TestPortInUseFailsBeforeSyncing(t *testing.T) {
 		t.Fatalf("a mirror was created: %v", err)
 	}
 }
+
+func TestAPIWithAVisibleMirror(t *testing.T) {
+	server, cli := newAPITest(t, map[string]string{"a.md": "a"})
+	cli.write("mine.md", "of the owner")
+	before, _ := server.Connections()
+	for _, dir := range []string{".", "mirror", "..", cli.workDir, ".ob1/mirror"} {
+		result := cli.run("api", "--listen", "127.0.0.1:0", "--mirror", dir)
+		result.requireFailure(t)
+		if !strings.Contains(result.stderr, "--mirror "+dir) {
+			t.Fatalf("--mirror %s: %s", dir, result.stderr)
+		}
+	}
+	if after, _ := server.Connections(); after != before {
+		t.Fatal("it connected to the sync server")
+	}
+	if cli.read("mine.md") != "of the owner" {
+		t.Fatal("mine.md has changed")
+	}
+
+	mirror := filepath.Join(filepath.Dir(cli.workDir), "mirror")
+	api := cli.startAPI("--mirror", "../mirror")
+	api.waitForState("live")
+	if body, err := os.ReadFile(filepath.Join(mirror, "a.md")); err != nil || string(body) != "a" {
+		t.Fatalf("a.md in the mirror: %q, %v", body, err)
+	}
+	api.signal(syscall.SIGTERM)
+	if code := api.wait(); code != 0 {
+		t.Fatalf("exit code %d:\n%s", code, api.output.String())
+	}
+	result := cli.run("api", "--listen", "127.0.0.1:0")
+	result.requireFailure(t)
+	if !strings.Contains(result.stderr, "--mirror-moved") {
+		t.Fatal(result.stderr)
+	}
+}
