@@ -98,6 +98,7 @@ type Engine struct {
 	workerWake chan struct{}
 	notifyWake chan struct{}
 	resync     chan struct{}
+	scanNow    chan struct{}
 }
 
 // ErrStillRunning is returned by Close if something did not end in time, and can
@@ -125,6 +126,7 @@ func New(cfg Config) *Engine {
 		workerWake: make(chan struct{}, 1),
 		notifyWake: make(chan struct{}, 1),
 		resync:     make(chan struct{}, 1),
+		scanNow:    make(chan struct{}, 1),
 	}
 }
 

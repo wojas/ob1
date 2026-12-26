@@ -184,7 +184,16 @@ func (e *Engine) scanLoop(ctx context.Context) {
 		e.scan()
 		e.unclean = false
 	}
-	for sleep(ctx, e.cfg.ScanInterval) {
+	for {
+		timer := time.NewTimer(e.cfg.ScanInterval)
+		select {
+		case <-timer.C:
+		case <-e.scanNow:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+		timer.Stop()
 		e.scan()
 	}
 }

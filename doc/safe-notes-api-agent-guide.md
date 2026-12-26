@@ -137,7 +137,8 @@ search -d multiline=true -d files_only=true --data-urlencode 'q=\A---\n([^-\n].*
 | `max_count=1..1000` | Limit per file. |
 
 Always look at `truncated` and `warnings`: with `truncated: true` there is more than you
-see, so narrow the search, and `warnings` names files that were not searched.
+see, so narrow the search, and `warnings` names files that were not searched. A `503` says
+nothing about matches: wait for `Retry-After` and search again.
 
 ## When something fails
 

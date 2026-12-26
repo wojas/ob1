@@ -226,7 +226,19 @@ func (m *Manager) search(ctx context.Context, query search) (*SearchResult, erro
 			return nil, err
 		}
 	}
-	m.warnUnsearched(&query, result)
+	absent, err := m.engine.Absent(query.wants)
+	if err != nil {
+		return nil, err
+	}
+	if !mirrored && len(absent) != 0 {
+		return nil, httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    fmt.Sprintf("the local copy of %q is missing, so it cannot be searched", query.path),
+			hint:       "Do not conclude that nothing matches. The API restores the copy now. Wait for the time in Retry-After and send the same request again.",
+			retryAfter: 2 * time.Second,
+		}
+	}
+	m.warnUnsearched(&query, absent, result)
 	if !mirrored {
 		return result, nil
 	}
@@ -238,8 +250,9 @@ func findRipgrep() (string, error) {
 	return exec.LookPath("rg")
 }
 
-// warnUnsearched names the files that ripgrep cannot find.
-func (m *Manager) warnUnsearched(query *search, result *SearchResult) {
+// warnUnsearched names the files that ripgrep cannot find. absent is what
+// syncengine.Engine.Absent returned.
+func (m *Manager) warnUnsearched(query *search, absent []string, result *SearchResult) {
 	collisions, missing := m.engine.Unsearched()
 	for _, group := range []struct {
 		paths []string
@@ -247,6 +260,7 @@ func (m *Manager) warnUnsearched(query *search, result *SearchResult) {
 	}{
 		{collisions, "not searched, because the filesystem of the API cannot keep their names next to similar ones; read them with GET"},
 		{missing, "not searched, because they are not downloaded; see mirror.pending and mirror.unavailable in GET /api/status"},
+		{absent, "not searched, because something removed their local copies; the API restores them now, so search again in a few seconds"},
 	} {
 		var paths []string
 		for _, vaultPath := range group.paths {

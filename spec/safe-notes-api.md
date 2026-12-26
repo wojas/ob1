@@ -628,8 +628,12 @@ Other parameters, a repeated one except `glob`, and wrong values return `400`.
 - `truncated: true` says that there is more: the reply has at most 1000 matches with 4 MiB
   of text, or 10000 files, and a search is stopped after 30 seconds.
 - `warnings` is left out if there are none. It names files that were not searched, because
-  their name collides, they are not downloaded, or they cannot be read. One such file does
-  not make the search fail.
+  their name collides, they are not downloaded, they cannot be read, or something removed
+  them from the mirror. One such file does not make the search fail.
+- Before a search, the API looks if the files to search in are in the mirror. If some were
+  removed, it starts a scan at once, which restores them. If `path` itself is missing, the
+  reply is `503` with `Retry-After`. The same goes for all searches while the mirror folder
+  is gone or another one is in its place.
 
 ## Listing Shape
 

@@ -33,6 +33,13 @@ func TestMirrorFolderThatIsGone(t *testing.T) {
 	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
 		t.Fatalf("the folder was created: %v", err)
 	}
+	if _, err := findRipgrep(); err == nil {
+		// Another folder must not be searched either.
+		requireNoError(t, os.Mkdir(dir, 0o700))
+		requireNoError(t, os.WriteFile(filepath.Join(dir, "a.md"), []byte("needle"), 0o600))
+		h.rawSearch("q", "needle").require(t, http.StatusServiceUnavailable, "replaced", "operator")
+		requireNoError(t, os.RemoveAll(dir))
+	}
 
 	requireNoError(t, os.Rename(dir+".away", dir))
 	h.waitForState(syncengine.StateLive)

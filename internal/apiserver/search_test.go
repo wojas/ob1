@@ -337,6 +337,61 @@ func TestSearchWarnings(t *testing.T) {
 	}
 }
 
+// Nothing else than the search itself shows between two scans that files are gone.
+func TestSearchForRemovedFiles(t *testing.T) {
+	requireRipgrep(t)
+	files := map[string][]byte{"a.md": []byte("needle"), "b.md": []byte("needle"), "dir/c.md": []byte("needle"), "dir/d.txt": []byte("needle"), "dir2/e.md": []byte("needle")}
+	for _, tc := range []struct {
+		remove  string
+		params  []string
+		status  int
+		paths   string // of the matches
+		warning string // empty for none
+	}{
+		{"a.md", []string{"path", "a.md"}, http.StatusServiceUnavailable, "", ""},
+		{"dir", []string{"path", "dir"}, http.StatusServiceUnavailable, "", ""},
+		{"dir", []string{"path", "dir/c.md"}, http.StatusServiceUnavailable, "", ""},
+		{"a.md", nil, http.StatusOK, "b.md dir/c.md dir2/e.md", "a.md"},
+		{"dir", nil, http.StatusOK, "a.md b.md dir2/e.md", "dir/c.md"},
+		{"dir/c.md", []string{"path", "dir"}, http.StatusOK, "", "dir/c.md"},
+		{"dir/d.txt", []string{"path", "dir"}, http.StatusOK, "dir/c.md", ""}, // it would not be searched
+		{"a.md", []string{"path", "dir"}, http.StatusOK, "dir/c.md", ""},
+	} {
+		h := newAPIHarness(t, files)
+		searched := make(chan struct{}) // the files are restored after that
+		h.remote.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+			if ev.Op == "pull" {
+				fault.Before = func() { <-searched }
+			}
+			return fault
+		})
+		requireNoError(t, os.RemoveAll(h.mirrorPath(tc.remove)))
+		params := append([]string{"q", "needle"}, tc.params...)
+		resp := h.rawSearch(params...)
+		close(searched)
+		var result SearchResult
+		requireNoError(t, json.Unmarshal([]byte(resp.body), &result))
+		var paths []string
+		for _, match := range result.Matches {
+			paths = append(paths, match.Path)
+		}
+		if warnings := strings.Join(result.Warnings, "|"); resp.status != tc.status || strings.Join(paths, " ") != tc.paths || (tc.warning == "") != (warnings == "") || !strings.HasSuffix(warnings, tc.warning) {
+			t.Fatalf("%s removed, search %q: %d %s", tc.remove, params, resp.status, resp.body)
+		}
+		if tc.status != http.StatusOK && (resp.header.Get("Retry-After") == "" || !strings.Contains(resp.body, `"hint"`)) {
+			t.Fatalf("%v %s", resp.header, resp.body)
+		}
+		if tc.status == http.StatusOK && tc.warning == "" {
+			continue
+		}
+		// The next scan is only due in minutes.
+		waitFor(t, testTimeout, func() bool {
+			resp := h.rawSearch("q", "needle")
+			return resp.status == http.StatusOK && strings.Count(resp.body, `"path"`) == 4 && !strings.Contains(resp.body, "warnings")
+		})
+	}
+}
+
 func TestSearchWithoutRipgrep(t *testing.T) {
 	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("needle")})
 	t.Setenv("PATH", t.TempDir())

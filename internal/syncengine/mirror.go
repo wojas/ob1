@@ -96,7 +96,10 @@ func (m *mirror) close() error {
 type MirrorGoneError struct {
 	Dir    string
 	Reason string
+	err    error
 }
+
+func (e *MirrorGoneError) Unwrap() error { return e.err }
 
 func (e *MirrorGoneError) Error() string {
 	return fmt.Sprintf("the mirror folder %s %s; nothing is changed there. If the mirror is put back, that ends by itself, unless its disk was removed: then restart ob1", e.Dir, e.Reason)
@@ -109,16 +112,22 @@ func (e *MirrorGoneError) Error() string {
 //
 // Only in the cache directory, a folder that is missing is created again.
 func (m *mirror) check() error {
+	err := m.inPlace()
+	if !m.visible && errors.Is(err, fs.ErrNotExist) {
+		return m.createAgain()
+	}
+	return err
+}
+
+// inPlace is check without creating anything.
+func (m *mirror) inPlace() error {
 	root := m.files.Load()
 	gone := func(format string, args ...any) error {
 		return &MirrorGoneError{Dir: m.dir, Reason: fmt.Sprintf(format, args...)}
 	}
 	there, err := os.Lstat(m.dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		if m.visible {
-			return gone("does not exist any more")
-		}
-		return m.createAgain()
+		return &MirrorGoneError{Dir: m.dir, Reason: "does not exist any more", err: err}
 	}
 	if err != nil {
 		return gone("cannot be found: %v", err)
