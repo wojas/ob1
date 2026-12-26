@@ -1,0 +1,212 @@
+package syncengine
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+)
+
+const (
+	indexFileName = "index.json"
+
+	// indexSchema 1 is the listing of a mirror in which every file has the
+	// listed version. Since schema 2 each file says what the mirror has.
+	indexSchema = 2
+)
+
+type indexFile struct {
+	SchemaVersion int          `json:"schema_version"`
+	Version       int64        `json:"version"`
+	SavedAt       time.Time    `json:"saved_at"`
+	Entries       []indexEntry `json:"entries"`
+}
+
+type indexEntry struct {
+	Path        string     `json:"path"`
+	UID         int64      `json:"uid"`
+	Unconfirmed bool       `json:"unconfirmed,omitempty"`
+	Size        int64      `json:"size"`
+	CTime       int64      `json:"ctime"`
+	MTime       int64      `json:"mtime"`
+	Hash        string     `json:"hash"`
+	Folder      bool       `json:"folder"`
+	Mirror      *indexCopy `json:"mirror,omitempty"`
+}
+
+type indexCopy struct {
+	Hash  string `json:"hash"`
+	Size  int64  `json:"size"`
+	MTime int64  `json:"mtime"`
+	Side  bool   `json:"side,omitempty"`
+}
+
+// loadIndex restores the state of the previous run. Every copy is checked
+// against its hash; what is missing or damaged is downloaded again. Files that
+// belong to no entry are removed.
+func (e *Engine) loadIndex() error {
+	index, err := e.readIndex()
+	if err != nil {
+		return err
+	}
+
+	missing, invalid := 0, 0
+	for _, saved := range index.Entries {
+		if err := CheckPath(saved.Path); err != nil {
+			e.logger.Warn("skipping unsafe path in the index", "path", saved.Path, "error", err)
+			continue
+		}
+		ent, _ := e.state.set(saved.Path, version{
+			uid:         saved.UID,
+			unconfirmed: saved.Unconfirmed,
+			hash:        saved.Hash,
+			size:        saved.Size,
+			ctime:       saved.CTime,
+			mtime:       saved.MTime,
+			folder:      saved.Folder,
+		})
+		if index.SchemaVersion < 2 && !saved.Folder && saved.Hash != "" {
+			saved.Mirror = &indexCopy{Hash: saved.Hash, Size: saved.Size, MTime: saved.MTime}
+		}
+		if saved.Folder || saved.Mirror == nil || saved.Mirror.Hash == "" {
+			continue
+		}
+		if !saved.Mirror.Side && e.state.slots[ent.key] != "" {
+			continue // two entries claim one file
+		}
+		err := e.mirror.verify(saved.Path, saved.Mirror.Side, saved.Mirror.Hash)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			missing++
+			e.action("load_index_missing_file", "path", saved.Path)
+		case err != nil:
+			invalid++
+			e.logger.Warn("mirrored file does not match the index; downloading it again", "path", saved.Path, "error", err)
+			e.action("load_index_invalid_file", "path", saved.Path, "error", err.Error())
+		default:
+			e.state.setCopy(ent, localCopy{hash: saved.Mirror.Hash, size: saved.Mirror.Size, mtime: saved.Mirror.MTime, side: saved.Mirror.Side})
+		}
+	}
+	e.state.cursor = index.Version
+
+	side := make(map[string]bool)
+	for _, ent := range e.state.entries {
+		if ent.copy.side {
+			_, name := e.mirror.locate(ent.path, true)
+			side[name] = true
+		}
+	}
+	removed, err := e.mirror.prune(func(name string, inSide bool) bool {
+		if inSide {
+			return side[name]
+		}
+		return e.state.slots[name] != ""
+	})
+	e.action("load_index", "version", index.Version, "entries", len(e.state.entries), "missing_files", missing, "invalid_files", invalid, "untracked_files_removed", len(removed))
+	return err
+}
+
+func (e *Engine) readIndex() (indexFile, error) {
+	name := filepath.Join(e.cfg.Dir, indexFileName)
+	body, err := os.ReadFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return indexFile{}, nil
+	}
+	if err != nil {
+		return indexFile{}, fmt.Errorf("read api cache index: %w", err)
+	}
+
+	var index indexFile
+	err = json.Unmarshal(body, &index)
+	if err == nil && index.SchemaVersion > indexSchema {
+		err = fmt.Errorf("schema version %d is newer than this program", index.SchemaVersion)
+	}
+	if err == nil {
+		return index, nil
+	}
+	// The index only repeats what the server knows. Keep it for diagnosis and
+	// start from an empty mirror.
+	aside := name + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	if renameErr := os.Rename(name, aside); renameErr != nil {
+		return indexFile{}, fmt.Errorf("set aside corrupt api cache index (%w): %w", err, renameErr)
+	}
+	e.logger.Warn("api cache index is corrupt; downloading the vault again", "kept_as", aside, "error", err)
+	e.action("load_index_corrupt", "kept_as", aside, "error", err.Error())
+	return indexFile{}, nil
+}
+
+// saveIndex writes the index if anything changed since the last time.
+func (e *Engine) saveIndex() error {
+	e.mu.Lock()
+	if !e.dirty {
+		e.mu.Unlock()
+		return nil
+	}
+	e.dirty = false
+	index := indexFile{
+		SchemaVersion: indexSchema,
+		Version:       e.state.cursor,
+		SavedAt:       time.Now().UTC(),
+		Entries:       make([]indexEntry, 0, len(e.state.entries)),
+	}
+	for _, ent := range e.state.entries {
+		if ent.remote.deleted {
+			continue
+		}
+		saved := indexEntry{
+			Path:        ent.path,
+			UID:         ent.remote.uid,
+			Unconfirmed: ent.remote.unconfirmed,
+			Size:        ent.remote.size,
+			CTime:       ent.remote.ctime,
+			MTime:       ent.remote.mtime,
+			Hash:        ent.remote.hash,
+			Folder:      ent.remote.folder,
+		}
+		if ent.copy.hash != "" {
+			saved.Mirror = &indexCopy{Hash: ent.copy.hash, Size: ent.copy.size, MTime: ent.copy.mtime, Side: ent.copy.side}
+		}
+		index.Entries = append(index.Entries, saved)
+	}
+	e.mu.Unlock()
+	sort.Slice(index.Entries, func(i, j int) bool { return index.Entries[i].Path < index.Entries[j].Path })
+
+	body, err := json.MarshalIndent(index, "", " ")
+	if err == nil {
+		err = replaceFile(filepath.Join(e.cfg.Dir, indexFileName), append(body, '\n'))
+	}
+	if err != nil {
+		e.mu.Lock()
+		e.dirty = true
+		e.mu.Unlock()
+		e.action("write_index_error", "error", err.Error())
+		return fmt.Errorf("write api cache index: %w", err)
+	}
+	e.action("write_index", "version", index.Version, "entries", len(index.Entries))
+	return nil
+}
+
+func replaceFile(name string, body []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name()) // fails after the rename
+	_, err = file.Write(body)
+	if err == nil {
+		err = file.Chmod(filePerm)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), name)
+}

@@ -1,0 +1,636 @@
+// Package syncengine keeps a local mirror of an Obsidian Sync vault and changes
+// the vault on behalf of callers.
+//
+// All traffic goes over one long-lived websocket. The goroutine that reads it
+// applies every change to one state, in memory. A worker brings the mirror in
+// line with that state, downloading over the same connection. Writes use that
+// connection too, so that a write sees every change the server sent before it.
+//
+// Locks are taken in this order: writing, the token of the session, mirrorMu,
+// mu. No network call is made with mirrorMu or mu held.
+package syncengine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/wojas/ob1/internal/remotelist"
+)
+
+type Engine struct {
+	cfg    Config
+	logger *slog.Logger
+	mirror *mirror
+	budget budget
+
+	cancel   context.CancelFunc
+	running  sync.WaitGroup
+	stopping chan struct{} // closed when nothing can change the mirror any more
+	notified chan struct{} // closed when the observer has seen everything
+
+	writing  chan struct{} // holds a value during Put and Delete
+	mirrorMu sync.Mutex    // held while mirror files change
+
+	mu      sync.Mutex
+	state   *state
+	dirty   bool // the index file is out of date
+	closing bool
+
+	settling  []string        // paths to pass to settle
+	downloads []string        // paths to download
+	busy      bool            // the worker is handling a path
+	failing   map[string]bool // paths with a problem that wait for a retry
+
+	diskProblem  error // why the filesystem takes no files at all
+	diskFailures int
+	diskRetryAt  time.Time
+
+	own     *ownWrite
+	changes []Change // not yet passed to the observer
+
+	session     *session // nil unless connected and caught up
+	connected   bool
+	needFull    bool // the next connection asks for the full listing
+	everSynced  bool
+	refused     bool
+	exhausted   bool
+	lastErr     string
+	firstErr    error // set if the first connection failed
+	lastSync    time.Time
+	lastFull    time.Time
+	nextAttempt time.Time
+
+	changed    chan struct{} // closed and replaced when waiters should look again
+	workerWake chan struct{}
+	notifyWake chan struct{}
+	resync     chan struct{}
+}
+
+// errResync ends a connection to get the full listing on a new one.
+var errResync = errors.New("full listing needed")
+
+func New(cfg Config) *Engine {
+	cfg = cfg.withDefaults()
+	return &Engine{
+		cfg:        cfg,
+		logger:     cfg.Logger,
+		budget:     budget{max: cfg.MaxConnections, window: cfg.ConnectionWindow, file: filepath.Join(cfg.Dir, "connections.json")},
+		needFull:   true,
+		failing:    make(map[string]bool),
+		stopping:   make(chan struct{}),
+		notified:   make(chan struct{}),
+		writing:    make(chan struct{}, 1),
+		changed:    make(chan struct{}),
+		workerWake: make(chan struct{}, 1),
+		notifyWake: make(chan struct{}, 1),
+		resync:     make(chan struct{}, 1),
+	}
+}
+
+// FilesDir returns the directory that holds the mirrored files under their own
+// names.
+func (e *Engine) FilesDir() string {
+	return filepath.Join(e.cfg.Dir, filesDirName)
+}
+
+// Start loads the mirror and starts to synchronize in the background. It does
+// not wait for the network. Cancelling ctx ends everything at once; Close is the
+// clean way to stop, and is needed in either case.
+func (e *Engine) Start(ctx context.Context) error {
+	m, err := openMirror(e.cfg.Dir, e.cfg.ProbeNames)
+	if err != nil {
+		return err
+	}
+	e.mirror = m
+	e.state = newState(m.rules)
+	if err := e.loadIndex(); err != nil {
+		_ = m.close()
+		return err
+	}
+	e.budget.load(time.Now())
+	e.action("mirror_opened", "folds_case", m.rules.FoldsCase, "folds_unicode", m.rules.FoldsUnicode)
+
+	for path := range e.state.entries {
+		e.settleLocked(path)
+	}
+	sort.Strings(e.settling)
+	e.dirty = true
+
+	ctx, e.cancel = context.WithCancel(ctx)
+	for _, loop := range []func(context.Context){e.connectLoop, e.workLoop, e.indexLoop} {
+		e.running.Go(func() { loop(ctx) })
+	}
+	go e.notifyLoop()
+	return nil
+}
+
+// Close stops the engine and writes the index. A write in progress gets
+// CloseGrace to finish; everything else is cut off. It returns within a few
+// times CloseGrace, whatever the network does.
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	if e.closing || e.cancel == nil {
+		e.mu.Unlock()
+		return nil
+	}
+	e.closing = true
+	e.wakeLocked()
+	e.mu.Unlock()
+
+	idle := e.waitForWrite(e.cfg.CloseGrace)
+	e.cancel()
+	if !idle {
+		idle = e.waitForWrite(e.cfg.CloseGrace)
+	}
+	finished := make(chan struct{})
+	go func() {
+		e.running.Wait()
+		close(e.stopping)
+		<-e.notified
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(e.cfg.CloseGrace):
+		idle = false
+	}
+
+	err := e.saveIndex()
+	if !idle {
+		return errors.Join(err, errors.New("sync engine did not stop in time"))
+	}
+	return errors.Join(err, e.mirror.close())
+}
+
+func (e *Engine) waitForWrite(limit time.Duration) bool {
+	select {
+	case e.writing <- struct{}{}:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
+// WaitSynced waits until every change the server has now is known and in the
+// mirror, except for files that cannot be downloaded: those are retried later
+// and do not hold it up. It fails if the very first connection fails.
+func (e *Engine) WaitSynced(ctx context.Context) error {
+	var asked *session
+	for {
+		e.mu.Lock()
+		s, changed := e.session, e.changed
+		idle := len(e.settling) == 0 && len(e.downloads) == 0 && !e.busy && e.own == nil
+		closing, firstErr := e.closing, e.firstErr
+		e.mu.Unlock()
+
+		switch {
+		case closing:
+			return errors.New("sync engine is closed")
+		case firstErr != nil:
+			return firstErr
+		case s != nil && s != asked:
+			if err := s.acquire(ctx); err == nil {
+				if s.ping() == nil {
+					asked = s
+				}
+				s.release()
+			}
+			if asked != s && !sleep(ctx, 10*time.Millisecond) {
+				return ctx.Err()
+			}
+			continue
+		case s != nil && idle:
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// connectLoop keeps one connection open.
+func (e *Engine) connectLoop(ctx context.Context) {
+	attempt, refusals := 0, 0
+	for ctx.Err() == nil {
+		if !e.waitForBudget(ctx) {
+			return
+		}
+		started := time.Now()
+		err := e.connectOnce(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+
+		var refused *refusedError
+		var delay time.Duration
+		switch {
+		case errors.As(err, &refused):
+			refusals++
+			delay = retryDelay(refusals, e.cfg.RetryMax, e.cfg.RefusedRetryMax)
+		case errors.Is(err, errResync), errors.Is(err, errOvertaken):
+			delay = e.cfg.RetryMin
+		default:
+			refusals = 0
+			if time.Since(started) >= e.cfg.StableAfter {
+				attempt = 0
+			}
+			attempt++
+			delay = retryDelay(attempt, e.cfg.RetryMin, e.cfg.RetryMax)
+		}
+		level := slog.LevelWarn
+		if errors.Is(err, errResync) || time.Since(started) >= e.cfg.StableAfter {
+			level = slog.LevelInfo
+		}
+		e.logger.Log(ctx, level, "sync connection ended", "error", err, "retry_in", delay, "duration", time.Since(started).Round(time.Millisecond))
+		e.action("disconnected", "error", err.Error(), "refused", refused != nil, "retry_in", delay.String())
+
+		e.mu.Lock()
+		e.lastErr = err.Error()
+		e.refused = refused != nil
+		if !e.everSynced {
+			e.firstErr = err
+		}
+		e.nextAttempt = time.Now().Add(delay)
+		e.broadcastLocked()
+		e.mu.Unlock()
+		if !sleep(ctx, delay) {
+			return
+		}
+	}
+}
+
+func (e *Engine) waitForBudget(ctx context.Context) bool {
+	for {
+		e.mu.Lock()
+		now := time.Now()
+		wait := e.budget.wait(now)
+		e.exhausted = wait > 0
+		if wait == 0 {
+			e.nextAttempt = time.Time{}
+			opened := e.budget.take(now)
+			e.mu.Unlock()
+			if err := e.budget.save(opened); err != nil {
+				e.logger.Warn("cannot save the connection history", "error", err)
+			}
+			return true
+		}
+		e.nextAttempt = now.Add(wait)
+		e.mu.Unlock()
+		e.logger.Warn("too many new connections; waiting to spare the server", "max", e.cfg.MaxConnections, "window", e.cfg.ConnectionWindow, "retry_in", wait.Round(time.Second))
+		e.action("connection_budget_exhausted", "retry_in", wait.String())
+		if !sleep(ctx, wait) {
+			return false
+		}
+	}
+}
+
+// connectOnce opens a connection and uses it until it ends.
+func (e *Engine) connectOnce(ctx context.Context) error {
+	e.mu.Lock()
+	full := e.needFull || time.Since(e.lastFull) >= e.cfg.FullSyncInterval
+	version := e.state.cursor
+	if full {
+		version = 0
+	}
+	select {
+	case <-e.resync: // meant for the connection before
+	default:
+	}
+	e.mu.Unlock()
+
+	e.logger.Info("connecting to the sync server", "full_listing", full, "from_version", version)
+	e.action("connect", "full", full, "from_version", version)
+	s, err := connect(ctx, &e.cfg, e.logger, version, full)
+	if err != nil {
+		return err
+	}
+	if full {
+		s.listing = make(map[string]remotelist.Push)
+	}
+	e.mu.Lock()
+	e.connected = true
+	e.refused = false
+	e.mu.Unlock()
+	reading := make(chan struct{})
+	go func() {
+		defer close(reading)
+		s.run(e)
+	}()
+	defer func() {
+		s.close(errors.New("done")) // unless it has ended already
+		<-reading
+		e.mu.Lock()
+		e.connected = false
+		e.session = nil
+		e.broadcastLocked()
+		e.mu.Unlock()
+	}()
+
+	select {
+	case <-s.ready:
+	case <-s.done:
+		return s.cause()
+	}
+	keepalive := time.NewTicker(e.cfg.KeepaliveInterval)
+	defer keepalive.Stop()
+	e.mu.Lock()
+	due := time.NewTimer(time.Until(e.lastFull.Add(e.cfg.FullSyncInterval)))
+	e.mu.Unlock()
+	defer due.Stop()
+	for {
+		select {
+		case <-s.done:
+			return s.cause()
+		case <-keepalive.C:
+			// A request in progress has a deadline of its own.
+			if s.quietFor() >= e.cfg.KeepaliveInterval/2 && s.tryAcquire() {
+				_ = s.ping()
+				s.release()
+			}
+		case <-due.C:
+			e.mu.Lock()
+			e.resyncLocked("scheduled")
+			e.mu.Unlock()
+		case <-e.resync:
+			if err := s.acquire(ctx); err != nil {
+				return err
+			}
+			s.close(errResync)
+			s.release()
+		}
+	}
+}
+
+// resyncLocked asks for a comparison with the full listing on a new connection.
+// Writes and downloads stop until that is done.
+func (e *Engine) resyncLocked(reason string) {
+	e.logger.Info("full listing requested", "reason", reason)
+	e.action("full_listing_requested", "reason", reason)
+	e.needFull = true
+	e.session = nil
+	select {
+	case e.resync <- struct{}{}:
+	default:
+	}
+	e.broadcastLocked()
+}
+
+// onPush, onReady and onPong are called by the reader of a session.
+func (e *Engine) onPush(s *session, payload []byte) {
+	push, err := s.codec.DecodePush(payload)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	defer func() {
+		if isDone(s.ready) {
+			e.advanceLocked(push.Cursor)
+			e.lastSync = time.Now()
+		} else {
+			s.replayed = max(s.replayed, push.Cursor)
+		}
+	}()
+
+	if err != nil {
+		e.logger.Warn("cannot decode a remote entry", "uid", push.UID, "path", push.Path, "error", err)
+		e.action("undecodable_entry", "uid", push.UID, "path", push.Path, "error", err.Error())
+		if push.Path == "" {
+			s.unreadable++
+			return
+		}
+	}
+	if push.Path == "" && push.Deleted && push.UID != 0 {
+		// A delete that only names the uid.
+		for _, ent := range e.state.entries {
+			if ent.remote.uid == push.UID && !ent.remote.deleted {
+				push.Path = ent.path
+			}
+		}
+	}
+	if push.Path == "" {
+		return
+	}
+	if err := CheckPath(push.Path); err != nil {
+		e.logger.Warn("skipping unsafe remote path", "path", push.Path, "error", err)
+		e.action("skip_unsafe_remote_path", "path", push.Path, "error", err.Error())
+		return
+	}
+
+	if s.listing != nil {
+		if known, ok := s.listing[push.Path]; !ok || versionOf(push).uid >= versionOf(known).uid {
+			s.listing[push.Path] = push
+		}
+		return
+	}
+	e.applyLocked(push)
+}
+
+func (e *Engine) onReady(s *session, version int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if isDone(s.ready) {
+		e.advanceLocked(version)
+		return nil
+	}
+
+	full := s.listing != nil
+	cursor := max(version, s.replayed)
+	if full {
+		if len(s.listing) == 0 && s.unreadable != 0 {
+			return fmt.Errorf("none of the %d entries in the listing can be decoded", s.unreadable)
+		}
+		e.applyListingLocked(s.listing)
+		s.listing = nil
+		e.state.cursor = cursor
+		e.lastFull = time.Now()
+		e.needFull = false
+	} else {
+		e.advanceLocked(cursor)
+	}
+	e.dirty = true
+	e.session = s
+	e.everSynced = true
+	e.firstErr = nil
+	e.lastErr = ""
+	e.lastSync = time.Now()
+	e.logger.Info("caught up with the sync server", "full_listing", full, "version", e.state.cursor, "entries", len(e.state.entries))
+	e.action("caught_up", "full", full, "version", e.state.cursor, "entries", len(e.state.entries), "to_check", len(e.settling))
+	e.wakeLocked()
+	e.broadcastLocked()
+	return nil
+}
+
+func (e *Engine) onPong(s *session) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.session == s {
+		e.lastSync = time.Now()
+	}
+}
+
+func (e *Engine) advanceLocked(cursor int64) {
+	if cursor > e.state.cursor {
+		e.state.cursor = cursor
+		e.dirty = true
+	}
+}
+
+// applyLocked applies one change, unless something newer is known for the path.
+func (e *Engine) applyLocked(push remotelist.Push) {
+	v := versionOf(push)
+	known := e.state.entries[push.Path]
+	if known != nil && v.uid < known.remote.uid {
+		e.action("ignore_old_event", "path", push.Path, "uid", v.uid, "known_uid", known.remote.uid)
+		return
+	}
+	source := SourceSync
+	if own := e.own; own != nil && own.path == push.Path {
+		switch {
+		case own.matches(v):
+			own.echoed = true
+			source = SourceAPI
+		case known == nil || !known.remote.sameContent(v):
+			own.overtaken = true
+		}
+	}
+	e.action("remote_change", "path", push.Path, "uid", v.uid, "deleted", v.deleted, "folder", v.folder, "source", string(source))
+	e.setLocked(push.Path, v, source)
+}
+
+// applyListingLocked makes the state equal to a complete listing. The listing
+// was read on the only connection there is, so it is newer than anything known
+// from before, even in the unexpected case that it has a lower uid.
+func (e *Engine) applyListingLocked(listing map[string]remotelist.Push) {
+	paths := make([]string, 0, len(listing))
+	for path, push := range listing {
+		if !push.Deleted {
+			paths = append(paths, path)
+		}
+	}
+	sort.Strings(paths)
+	listed := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		listed[path] = true
+		v := versionOf(listing[path])
+		known := e.state.entries[path]
+		if known != nil && !known.remote.deleted && v.uid < known.remote.uid {
+			e.logger.Warn("the listing has an older version than known here", "path", path, "uid", v.uid, "known_uid", known.remote.uid)
+		}
+		if known == nil || known.remote != v {
+			e.setLocked(path, v, SourceSync)
+		}
+	}
+	for path, ent := range e.state.entries {
+		if listed[path] {
+			continue
+		}
+		if !ent.remote.deleted {
+			e.action("missing_in_listing", "path", path)
+			e.setLocked(path, version{uid: ent.remote.uid, deleted: true}, SourceSync)
+		}
+		ent.expired = true
+		e.settleLocked(path)
+	}
+}
+
+func (e *Engine) setLocked(path string, v version, source Source) *entry {
+	ent, affected := e.state.set(path, v)
+	ent.source = source
+	for _, path := range affected {
+		e.settleLocked(path)
+	}
+	e.dirty = true
+	return ent
+}
+
+func (e *Engine) indexLoop(ctx context.Context) {
+	for sleep(ctx, e.cfg.IndexInterval) {
+		if err := e.saveIndex(); err != nil {
+			e.logger.Warn("cannot save the index; trying again later", "error", err)
+		}
+	}
+}
+
+// notifyLoop passes changes to the observer until the engine has stopped.
+func (e *Engine) notifyLoop() {
+	defer close(e.notified)
+	for stopping := false; !stopping; {
+		select {
+		case <-e.notifyWake:
+		case <-e.stopping:
+			stopping = true
+		}
+		e.mu.Lock()
+		batch := e.changes
+		e.changes = nil
+		e.mu.Unlock()
+		if len(batch) != 0 {
+			e.cfg.Observer(batch)
+		}
+	}
+}
+
+func (e *Engine) reportLocked(change Change) {
+	if e.cfg.Observer == nil {
+		return
+	}
+	e.changes = append(e.changes, change)
+	select {
+	case e.notifyWake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) broadcastLocked() {
+	close(e.changed)
+	e.changed = make(chan struct{})
+}
+
+func (e *Engine) wakeLocked() {
+	select {
+	case e.workerWake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) action(name string, args ...any) {
+	if e.cfg.Action != nil {
+		e.cfg.Action(name, args...)
+	}
+}
+
+func isDone(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// sleep reports false if ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func retryDelay(attempt int, minDelay time.Duration, maxDelay time.Duration) time.Duration {
+	delay := minDelay
+	for ; attempt > 1 && delay < maxDelay; attempt-- {
+		delay *= 2
+	}
+	return max(minDelay, min(delay, maxDelay))
+}

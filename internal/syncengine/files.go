@@ -1,0 +1,202 @@
+package syncengine
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"time"
+
+	"github.com/wojas/ob1/internal/vaultcrypto"
+)
+
+// Entry describes a file or folder of the vault. For a file it describes the
+// version that Read returns. Hash is empty while there is none, because the file
+// was not downloaded yet.
+type Entry struct {
+	Path   string
+	Folder bool
+	Size   int64
+	MTime  int64
+	Hash   string
+}
+
+// File is a version of a file.
+type File struct {
+	Path string
+	Hash string // SHA-256 of Body
+	Body []byte
+}
+
+// Version is what a write would replace, as known after everything that the
+// server had sent.
+type Version struct {
+	Path string
+	Hash string // empty if the server did not tell, and it was not downloaded yet
+	// Mirrored says that Read returns this version already.
+	Mirrored bool
+}
+
+// Check decides whether a write may go ahead. current is nil if the file does
+// not exist. It is called with a lock held, possibly more than once, and must
+// not call the engine. Its error is returned from the write.
+type Check func(current *Version) error
+
+// PutResult describes a version that the server has stored.
+type PutResult struct {
+	Path string
+	Hash string
+	// MirrorPending says that Read does not return it yet, because writing the
+	// local copy failed. The engine repairs that by itself.
+	MirrorPending bool
+}
+
+var (
+	ErrIsFolder = errors.New("path is a folder")
+	// ErrDamaged is returned by Read for a copy that something else changed. It
+	// is downloaded again.
+	ErrDamaged = errors.New("local copy does not match the synchronized version")
+)
+
+// ParentIsFileError is returned by Put for a path below a file.
+type ParentIsFileError struct {
+	Parent string
+}
+
+func (e *ParentIsFileError) Error() string {
+	return fmt.Sprintf("parent path %q is a file", e.Parent)
+}
+
+// TooLargeError is returned by Put. Both sizes count encrypted bytes.
+type TooLargeError struct {
+	Size  int64
+	Limit int64
+}
+
+func (e *TooLargeError) Error() string {
+	return fmt.Sprintf("file has %d bytes after encryption, the server accepts %d", e.Size, e.Limit)
+}
+
+// NotReadyError means that a write was not attempted.
+type NotReadyError struct {
+	Reason     string
+	RetryAfter time.Duration
+}
+
+func (e *NotReadyError) Error() string {
+	return "not connected to the sync server: " + e.Reason
+}
+
+// UnknownOutcomeError means that the connection broke during a write. The server
+// may or may not have stored it. The mirror shows which after the reconnect.
+type UnknownOutcomeError struct {
+	Err     error
+	Timeout bool
+}
+
+func (e *UnknownOutcomeError) Error() string {
+	return "connection lost during the write, which may or may not be stored: " + e.Err.Error()
+}
+
+func (e *UnknownOutcomeError) Unwrap() error { return e.Err }
+
+// NotMirroredError is returned by Read for a file that was not downloaded yet.
+type NotMirroredError struct {
+	Path    string
+	Problem string    // why the last attempt failed; empty if there was none
+	RetryAt time.Time // when the next one is
+}
+
+func (e *NotMirroredError) Error() string {
+	if e.Problem != "" {
+		return "file cannot be downloaded: " + e.Problem
+	}
+	return "file is not downloaded yet"
+}
+
+// Entries returns all files and folders by path.
+func (e *Engine) Entries() []Entry {
+	e.mu.Lock()
+	out := make([]Entry, 0, len(e.state.entries))
+	for _, ent := range e.state.entries {
+		switch {
+		case ent.remote.deleted:
+		case ent.remote.folder:
+			out = append(out, Entry{Path: ent.path, Folder: true, MTime: ent.remote.mtime})
+		case ent.copy.hash == "":
+			out = append(out, Entry{Path: ent.path, Size: ent.remote.size, MTime: ent.remote.mtime})
+		default:
+			out = append(out, Entry{Path: ent.path, Size: ent.copy.size, MTime: ent.copy.mtime, Hash: ent.copy.hash})
+		}
+	}
+	e.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+// Resolve returns the existing path that path refers to, which can be the same
+// name in another Unicode form, or path itself.
+func (e *Engine) Resolve(path string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if ent := e.state.find(path); ent != nil {
+		return ent.path
+	}
+	return path
+}
+
+// Read returns a mirrored file. While a newer version is being downloaded it
+// returns the one before. It fails with os.ErrNotExist, NotMirroredError or
+// ErrDamaged.
+func (e *Engine) Read(path string) (File, error) {
+	for attempt := 1; ; attempt++ {
+		e.mu.Lock()
+		ent := e.state.find(path)
+		if ent == nil || !ent.remote.isFile() {
+			e.mu.Unlock()
+			return File{}, os.ErrNotExist
+		}
+		has := ent.copy
+		missing := &NotMirroredError{Path: ent.path, Problem: ent.problem, RetryAt: ent.retryAt}
+		e.mu.Unlock()
+		if has.hash == "" {
+			return File{}, missing
+		}
+
+		body, err := e.mirror.read(ent.path, has.side)
+		if err == nil && vaultcrypto.PlaintextHash(body) == has.hash {
+			return File{Path: ent.path, Hash: has.hash, Body: body}, nil
+		}
+		if attempt == 3 {
+			if e.repair(ent) {
+				return File{}, ErrDamaged
+			}
+			attempt = 1
+		}
+		// The file may just have been replaced, with its entry about to follow.
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// repair forgets a copy that is not what it should be, so that it is downloaded
+// again. It reports false if the copy turns out to be fine.
+func (e *Engine) repair(ent *entry) bool {
+	e.mirrorMu.Lock()
+	defer e.mirrorMu.Unlock()
+	_, has := e.look(ent)
+	if has.hash == "" {
+		return true
+	}
+	err := e.mirror.verify(ent.path, has.side, has.hash)
+	if err == nil {
+		return false
+	}
+	e.logger.Warn("mirrored file was changed or removed by something else; downloading it again", "path", ent.path, "error", err)
+	e.action("read_file_mismatch", "path", ent.path, "error", err.Error())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.state.setCopy(ent, localCopy{})
+	e.settleLocked(ent.path)
+	e.dirty = true
+	return true
+}
