@@ -74,8 +74,10 @@ type entry struct {
 	problem  string
 	failures int
 	retryAt  time.Time
-	lost     int  // downloads of this version that ended with a lost connection
-	local    bool // the mirror did not take it
+	lost     int       // downloads of this version that ended with a lost connection
+	local    bool      // the mirror did not take it
+	askAgain time.Time // when a write may download it again after a failure
+	begun    bool      // a large download is in progress; see beginLarge
 
 	settling bool // in Engine.settle
 	waiting  bool // in Engine.downloads
@@ -90,6 +92,7 @@ func (ent *entry) outdated() bool {
 
 func (ent *entry) clearProblem() {
 	ent.problem, ent.failures, ent.retryAt, ent.lost, ent.local = "", 0, time.Time{}, 0, false
+	ent.begun, ent.askAgain = false, time.Time{}
 }
 
 // state is everything known about the vault, by vault path. Deleted paths stay

@@ -55,6 +55,18 @@ type indexEntry struct {
 	Hash        string     `json:"hash"`
 	Folder      bool       `json:"folder"`
 	Mirror      *indexCopy `json:"mirror,omitempty"`
+	// Retry is there if the current version could not be mirrored, so that a program that is
+	// restarted over and over does not download the same file each time.
+	Retry *indexRetry `json:"retry,omitempty"`
+}
+
+type indexRetry struct {
+	Failures int       `json:"failures"`
+	Lost     int       `json:"lost,omitempty"` // see entry
+	At       time.Time `json:"at,omitzero"`
+	Error    string    `json:"error,omitempty"`
+	Local    bool      `json:"local,omitempty"`
+	Begun    bool      `json:"begun,omitempty"` // the program ended during the download
 }
 
 type indexCopy struct {
@@ -88,6 +100,7 @@ func (e *Engine) loadIndex(index indexFile) error {
 		if index.SchemaVersion < 2 && !saved.Folder && saved.Hash != "" {
 			saved.Mirror = &indexCopy{Hash: saved.Hash, Size: saved.Size, MTime: saved.MTime}
 		}
+		e.loadRetry(ent, saved.Retry)
 		if saved.Folder || saved.Mirror == nil || saved.Mirror.Hash == "" {
 			if !saved.Folder {
 				without++
@@ -150,6 +163,36 @@ func (e *Engine) loadIndex(index indexFile) error {
 	err := e.mirror.pruneSide(func(name string) bool { return side[name] })
 	e.action("load_index", "version", index.Version, "entries", len(e.state.entries), "missing_files", missing, "invalid_files", invalid, "clean", index.Clean)
 	return err
+}
+
+func saveRetry(ent *entry) *indexRetry {
+	if !ent.outdated() || ent.failures == 0 && ent.lost == 0 && !ent.local && !ent.begun {
+		return nil
+	}
+	return &indexRetry{Failures: ent.failures, Lost: ent.lost, At: ent.retryAt.UTC(), Error: ent.problem, Local: ent.local, Begun: ent.begun}
+}
+
+// loadRetry restores what is known about failed downloads of an entry.
+func (e *Engine) loadRetry(ent *entry, saved *indexRetry) {
+	if saved == nil || !ent.remote.isFile() {
+		return
+	}
+	ent.failures, ent.lost = max(saved.Failures, 0), max(saved.Lost, 0)
+	switch {
+	case saved.Begun:
+		e.problemLocked(ent, errors.New("ob1 ended during the last download of this file"))
+	case saved.Local:
+		// Try again at once, because the operator can have solved it. That is first tested
+		// here, with a file of that size.
+		ent.local = true
+	case saved.Failures > 0:
+		now := time.Now()
+		ent.problem, ent.retryAt = saved.Error, saved.At
+		if limit := now.Add(e.cfg.FileRetryMax); ent.retryAt.After(limit) {
+			ent.retryAt = limit // by a clock that was wrong
+		}
+		e.failing[ent.path] = true
+	}
 }
 
 // vaultOf says which vault, on which server, the cursor and the uids of an index are from.
@@ -231,6 +274,7 @@ func (e *Engine) saveIndex(clean bool) error {
 			MTime:       ent.remote.mtime,
 			Hash:        ent.remote.hash,
 			Folder:      ent.remote.folder,
+			Retry:       saveRetry(ent),
 		}
 		if ent.copy.hash != "" {
 			saved.Mirror = &indexCopy{Hash: ent.copy.hash, Size: ent.copy.size, MTime: ent.copy.mtime, Side: ent.copy.side}

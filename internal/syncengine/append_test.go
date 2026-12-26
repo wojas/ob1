@@ -91,7 +91,22 @@ func TestAppendWhenTheMirrorIsBehind(t *testing.T) {
 		t.Fatalf("append without the current body: %v", err)
 	}
 	h.requireRemote("a.md", "two")
+
+	// A client that repeats that at once does not make the server do so too.
+	pulls := h.server.Traffic().Pulls
+	for range 20 {
+		if _, err := h.engine.Append(h.ctx, "a.md", []byte("x"), AppendOptions{}, anything); !errors.As(err, &missing) || time.Until(missing.RetryAt) < 50*time.Minute {
+			t.Fatalf("append without the current body: %v", err)
+		}
+	}
+	if got := h.server.Traffic().Pulls; got != pulls {
+		t.Fatalf("%d more downloads", got-pulls)
+	}
+
 	h.server.SetHook(nil)
+	h.engine.mu.Lock()
+	h.engine.state.entries["a.md"].askAgain = time.Now() // as if the time had passed
+	h.engine.mu.Unlock()
 	h.append("a.md", "x", AppendOptions{})
 	h.requireRemote("a.md", "two\nx")
 	h.sync()

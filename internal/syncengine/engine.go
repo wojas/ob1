@@ -50,6 +50,10 @@ type Engine struct {
 	// downloading is set while busy with a download.
 	downloading bool
 	failing     map[string]bool // paths with a problem that wait for a retry
+	// pullFailures counts the downloads that failed since the last one that worked, and
+	// pullRetryAt is when the next one may start; see maxPullFailures.
+	pullFailures int
+	pullRetryAt  time.Time
 
 	mirrorErr      error // why the mirror takes no files at all; see pauseLocked
 	mirrorFailures int

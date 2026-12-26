@@ -43,13 +43,17 @@ func (e *Engine) workLoop(ctx context.Context) {
 		}
 		var local, download string
 		s := e.session
+		paused := e.pullFailures >= maxPullFailures && now.Before(e.pullRetryAt)
+		if paused {
+			retry = min(retry, e.pullRetryAt.Sub(now))
+		}
 		switch {
 		case len(e.settling) != 0:
 			local, e.settling = e.settling[0], e.settling[1:]
 			if ent := e.state.entries[local]; ent != nil {
 				ent.settling = false
 			}
-		case len(e.downloads) != 0 && s != nil:
+		case len(e.downloads) != 0 && s != nil && !paused:
 			download, e.downloads = e.downloads[0], e.downloads[1:]
 			if ent := e.state.entries[download]; ent != nil {
 				ent.waiting = false
@@ -112,6 +116,7 @@ func (e *Engine) problemLocked(ent *entry, err error) {
 	ent.problem = err.Error()
 	ent.retryAt = time.Now().Add(delay)
 	e.failing[ent.path] = true
+	e.dirty = true
 	e.logger.Warn("cannot mirror a file; trying again later", "path", ent.path, "error", err, "retry_in", delay)
 	e.action("file_unavailable", "path", ent.path, "uid", ent.remote.uid, "failures", ent.failures, "retry_in", delay.String(), "error", err.Error())
 }
@@ -321,6 +326,7 @@ func (e *Engine) download(ctx context.Context, s *session, path string) {
 		s.release()
 		return
 	}
+	defer e.beginLarge(ent, version)()
 	encrypted, err := s.pull(version.uid)
 	s.release()
 	var body []byte
@@ -343,7 +349,32 @@ func (e *Engine) download(ctx context.Context, s *session, path string) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.pullFailures = 0
 	e.settleLocked(path) // it may have changed during the download
+}
+
+// largeDownload is a size that can be too much for the memory of a small machine.
+const largeDownload = 8 << 20
+
+// beginLarge records a large download before it starts, and the result ends that. If the
+// program does not survive the download, for example because the system kills it for its
+// use of memory, the next one waits before it tries the same again.
+func (e *Engine) beginLarge(ent *entry, v version) (end func()) {
+	if v.size < largeDownload {
+		return func() {}
+	}
+	set := func(begun bool) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if ent.remote == v {
+			ent.begun, e.dirty = begun, true
+		}
+	}
+	set(true)
+	if err := e.saveIndex(false); err != nil {
+		e.logger.Warn("cannot save the index before a large download", "path", ent.path, "error", err)
+	}
+	return func() { set(false) }
 }
 
 // beginDownload returns the version to download, unless there is a reason not to
@@ -369,6 +400,11 @@ func (e *Engine) beginDownload(path string) (ent *entry, v version, ok bool) {
 	return nil, version{}, false
 }
 
+// maxPullFailures is how many downloads in a row can fail, all of them of different files,
+// before the others wait. Without that, a server that refuses every download would get one
+// request for each file of the vault, again and again.
+const maxPullFailures = 10
+
 func (e *Engine) downloadFailed(ent *entry, v version, err error, stopping bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -380,9 +416,14 @@ func (e *Engine) downloadFailed(ent *entry, v version, err error, stopping bool)
 	if errors.As(err, &lost) {
 		// Once is bad luck, and says nothing about the file.
 		if ent.lost++; ent.lost == 1 || errors.Is(err, errResync) || stopping {
+			e.dirty = true
 			e.settleLocked(ent.path)
 			return
 		}
+	} else if e.pullFailures++; e.pullFailures >= maxPullFailures {
+		e.pullRetryAt = time.Now().Add(retryDelay(e.pullFailures-maxPullFailures+1, e.cfg.FileRetryMin, e.cfg.FileRetryMax))
+		e.logger.Warn("no download works; waiting before the next one", "failures", e.pullFailures, "retry_at", e.pullRetryAt)
+		e.action("downloads_paused", "failures", e.pullFailures, "retry_at", e.pullRetryAt)
 	}
 	e.problemLocked(ent, err)
 }

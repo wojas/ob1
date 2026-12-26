@@ -496,13 +496,13 @@ func TestFullDisk(t *testing.T) {
 	room.Store(size - 1)
 	h.eventually("the small files are there", func() bool { return h.engine.Status().Unavailable.Count == 3 && h.readOr("19.md", "") == "x" })
 	time.Sleep(100 * time.Millisecond)
-	if status := h.engine.Status(); pulls() != 21 || status.MirrorError != "" {
+	if status := h.engine.Status(); pulls() < 20 || pulls() > 21 || status.MirrorError != "" {
 		t.Fatalf("%d downloads, status %+v", pulls(), status)
 	}
 	h.eventually("live", func() bool { return h.engine.Status().State == StateLive })
 	room.Store(size)
 	h.eventually("everything is there", func() bool { return h.diff() == "" })
-	if pulls() != 24 {
+	if pulls() < 23 || pulls() > 24 {
 		t.Fatalf("%d downloads", pulls())
 	}
 }

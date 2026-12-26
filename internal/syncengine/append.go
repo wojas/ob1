@@ -239,10 +239,18 @@ func (e *Engine) currentBody(ctx context.Context, path string) (target string, b
 		remote, has = ent.remote, ent.copy
 	}
 	s := e.session
+	var failing *NotMirroredError
+	if ent != nil && ent.outdated() && time.Now().Before(ent.askAgain) {
+		// The server did not deliver it a moment ago. A client that does not wait must not
+		// make the server fail as often as it asks.
+		failing = &NotMirroredError{Path: target, Problem: "the server did not deliver it a moment ago", RetryAt: ent.askAgain}
+	}
 	e.mu.Unlock()
 	switch {
 	case s == nil:
 		return "", nil, false, e.notReady("")
+	case failing != nil && err == nil:
+		return "", nil, false, failing
 	case err != nil:
 		return "", nil, false, err
 	case ent == nil || remote.deleted:
@@ -272,7 +280,13 @@ func (e *Engine) currentBody(ctx context.Context, path string) (target string, b
 		err = remotelist.VerifyBody(remote.hash, remote.size, body)
 	}
 	if err != nil {
-		return "", nil, false, &NotMirroredError{Path: target, Problem: err.Error(), RetryAt: time.Now().Add(e.cfg.FileRetryMin)}
+		again := time.Now().Add(e.cfg.FileRetryMin)
+		e.mu.Lock()
+		if ent.remote == remote {
+			ent.askAgain = again
+		}
+		e.mu.Unlock()
+		return "", nil, false, &NotMirroredError{Path: target, Problem: err.Error(), RetryAt: again}
 	}
 	// The worker would download the same. This also records a hash that the server
 	// did not tell.
