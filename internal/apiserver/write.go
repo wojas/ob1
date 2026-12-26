@@ -109,6 +109,8 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		From string `json:"from"`
 		To   string `json:"to"`
+		// Resume says that the target is there because of an earlier attempt.
+		Resume bool `json:"resume"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	decoder.DisallowUnknownFields()
@@ -135,7 +137,7 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	result, err := s.manager.Rename(r.Context(), request.From, request.To, r.Header.Get("If-Match"))
+	result, err := s.manager.Rename(r.Context(), request.From, request.To, request.Resume, r.Header.Get("If-Match"))
 	if err != nil {
 		writeHTTPError(w, err)
 		return
@@ -193,12 +195,12 @@ func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opt
 }
 
 // Rename moves a file, see syncengine.Engine.Rename. ifMatch is for the source.
-func (m *Manager) Rename(ctx context.Context, from string, to string, ifMatch string) (syncengine.RenameResult, error) {
+func (m *Manager) Rename(ctx context.Context, from string, to string, resume bool, ifMatch string) (syncengine.RenameResult, error) {
 	if strings.TrimSpace(ifMatch) == "" {
 		return syncengine.RenameResult{}, errHTTP(http.StatusPreconditionRequired, "If-Match is required for a rename", "GET the source first, then retry with its ETag in If-Match.")
 	}
-	m.logAction("rename_start", "from", from, "to", to)
-	result, err := m.engine.Rename(ctx, from, to, func(current *syncengine.Version) error {
+	m.logAction("rename_start", "from", from, "to", to, "resume", resume)
+	result, err := m.engine.Rename(ctx, from, to, resume, func(current *syncengine.Version) error {
 		if !ifMatchContains(ifMatch, quoteETag(current.Hash)) {
 			return errStale(current, "Refetch the source and only retry the rename if you still want it for the current version.")
 		}
@@ -211,6 +213,8 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, ifMatch st
 		err = errHTTP(http.StatusConflict, "folder renames are not supported", "Nothing was changed. Rename the files in the folder one by one; GET /api/notes/"+escapePath(from)+" lists them. The empty folder remains.")
 	case errors.Is(err, syncengine.ErrTargetExists):
 		err = errHTTP(http.StatusConflict, "the target exists with other contents", "Nothing was changed. Choose another target. To replace the existing file, PUT the text there with its ETag and then DELETE the source.")
+	case errors.Is(err, syncengine.ErrTargetSame):
+		err = errHTTP(http.StatusConflict, err.Error(), "Nothing was changed. If the source is a copy that is not needed, DELETE it with its ETag. If an earlier rename of these two paths was interrupted, send the request again with \"resume\": true in the JSON, which deletes the source. Otherwise choose another target.")
 	case errors.Is(err, syncengine.ErrSamePath):
 		err = errHTTP(http.StatusConflict, "source and target are the same path", "Nothing was changed. Accented letters in new names are always composed (NFC), so a rename to the decomposed form is not possible.")
 	}
@@ -229,7 +233,7 @@ func errRename(partial *syncengine.RenameError) error {
 	out := httpError{
 		status:  http.StatusInternalServerError,
 		message: partial.Error(),
-		hint:    "Nothing is lost. Wait about ten seconds and send the same request with the same If-Match again: that completes the rename. The source is only deleted if the target has the same contents.",
+		hint:    "Nothing is lost. Wait about ten seconds and send the same request with the same If-Match again, with \"resume\": true added to the JSON: that completes the rename. The source is only deleted if the target has the same contents.",
 		extra: map[string]any{"paths": map[string]syncengine.Existence{
 			partial.From: partial.FromExists,
 			partial.To:   partial.ToExists,

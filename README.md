@@ -147,7 +147,8 @@ full remote listing.
   Unicode form and return the exact path in `X-Ob1-Path`.
 - A rename sends what the official client sends: the file under its new path with a
   reference to the old one, then the deletion of the old path. If it is interrupted, the
-  same request completes it. Whether Obsidian Sync keeps the version history under the
+  same request with `"resume": true` completes it. Without that, a target that exists is
+  refused, also if it has the same contents. Whether Obsidian Sync keeps the version history under the
   new path is not known, and links in other notes are not changed.
 - An append with an `Idempotency-Key` can be repeated after an unknown outcome without
   adding the text twice. The keys are lost when the API restarts.

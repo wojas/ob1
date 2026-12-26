@@ -494,7 +494,9 @@ If-Match: "abc123..."
   match: `412`.
 - Both paths are complete vault paths with the rules above. A path that starts or ends
   with a slash returns `400`.
-- `409 Conflict`: the source is a folder, the target exists with other contents, a path
+- `resume` is optional. `true` says that an earlier attempt was interrupted, see below. Do
+  not send it otherwise.
+- `409 Conflict`: the source is a folder, the target exists, a path
   differs only in letter case or Unicode form from another existing file, or both are the
   same path. A rename that changes only the letter case of the source is possible, on
   every filesystem.
@@ -521,10 +523,14 @@ If the rename stops after the first change, the error has the state of both path
 
 - The values are `exists`, `missing` and `unknown`. One of the two always has the text.
 - `502`, `504`: the connection broke. `500`: the server refused the second change. The same
-  request completes the rename: a target with the contents of the source is taken for the
-  first half of an earlier rename, so only the source is deleted. If the source is gone
+  request with `"resume": true` completes the rename: if the target has the contents of the
+  source, only the source is deleted. If the source is gone
   already and the target matches `If-Match`, nothing is left to do. Both replies have
   `"resumed": true`.
+- Two notes can have the same contents without any rename, such as two empty ones. So
+  without `resume`, a target with the contents of the source returns `409`, and nothing is
+  deleted. The only exception is a rename with the same paths and contents that the API
+  remembers as interrupted, which it does until it stops, for the last 256.
 - `409`: another device changed one of the files in between. Both are kept.
 
 ### `GET /api/ripgrep?q=...`

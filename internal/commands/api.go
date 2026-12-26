@@ -68,10 +68,10 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               A repeated Idempotency-Key does not add the text again,
                               until the API restarts.
   POST   /api/rename          {"from": "a.md", "to": "b.md"}: rename or move one
-                              file. An existing target is refused, unless it has the
-                              same contents: then only the source is deleted, which
-                              completes an interrupted rename. Links in other notes
-                              are not changed. It is not known whether the version
+                              file. An existing target is refused. To complete a
+                              rename that was interrupted, add "resume": true: if the
+                              target has the same contents, only the source is
+                              deleted. Links in other notes are not changed. It is not known whether the version
                               history follows to the new path.
   DELETE /api/notes/<path>    delete a file
   GET    /api/status          state of the synchronization

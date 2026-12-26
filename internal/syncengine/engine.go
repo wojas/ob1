@@ -64,7 +64,8 @@ type Engine struct {
 	lastScan     time.Time
 	scanErr      string
 
-	appends appendRecords // only used by the holder of writing
+	appends appendRecords      // only used by the holder of writing
+	renames interruptedRenames // the same
 
 	own     *ownWrite
 	changes []Change // not yet passed to the observer

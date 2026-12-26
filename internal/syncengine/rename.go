@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/wojas/ob1/internal/vaultcrypto"
@@ -14,14 +15,16 @@ import (
 // reference to the old one, and the deletion of the old path. In between, both
 // exist. Nothing is deleted unless the server has the same contents under the new
 // path, so a rename that stops halfway loses nothing, and doing it again finishes
-// it.
+// it. Two notes can have the same contents without any rename, though, so the
+// source is only deleted for a target that this call or a known earlier one made,
+// or if the caller says so.
 
 // RenameResult describes the file under its new path.
 type RenameResult struct {
 	PutResult
 	From string
-	// Resumed says that the target was there already with the same contents, most
-	// likely because of an earlier rename that did not come to its end.
+	// Resumed says that the target was there already with the same contents, because
+	// of an earlier rename that did not come to its end.
 	Resumed bool
 }
 
@@ -52,16 +55,44 @@ var (
 	// ErrTargetExists is returned by Rename if the target has other contents than
 	// the source, or is a folder.
 	ErrTargetExists = errors.New("the target exists")
+	// ErrTargetSame is returned by Rename if the target has the contents of the
+	// source, and nothing says that an earlier rename made it.
+	ErrTargetSame = errors.New("the target exists with the same contents")
 	// ErrSamePath is returned by Rename if both paths are the same file. New names
 	// always have composed letters.
 	ErrSamePath = errors.New("source and target are the same path")
 )
 
+// maxInterrupted is how many interrupted renames are remembered.
+const maxInterrupted = 256
+
+// interruptedRename is a rename that failed after the server may have stored the
+// target.
+type interruptedRename struct {
+	from, to, hash string
+}
+
+// interruptedRenames has the last ones, oldest first.
+type interruptedRenames []interruptedRename
+
+func (r *interruptedRenames) add(rename interruptedRename) {
+	r.remove(rename.from, rename.to)
+	*r = append(*r, rename)
+	if len(*r) > maxInterrupted {
+		*r = slices.Delete(*r, 0, 1)
+	}
+}
+
+func (r *interruptedRenames) remove(from string, to string) {
+	*r = slices.DeleteFunc(*r, func(known interruptedRename) bool { return known.from == from && known.to == to })
+}
+
 // Rename moves a file to a path that does not exist, and creates the parent
-// folders of that. check is called for the source. A target with the same contents
-// is taken for the first half of an earlier rename, and only the source is
-// deleted; without a source, there is nothing left to do.
-func (e *Engine) Rename(ctx context.Context, from string, to string, check Check) (RenameResult, error) {
+// folders of that. check is called for the source. If an earlier call was
+// interrupted after it may have stored the target, the same call completes it: only
+// the source is deleted. The engine remembers that until it is closed; resume says
+// that the caller knows it. Without a source, there is nothing left to do.
+func (e *Engine) Rename(ctx context.Context, from string, to string, resume bool, check Check) (RenameResult, error) {
 	if err := e.beginWrite(ctx); err != nil {
 		return RenameResult{}, err
 	}
@@ -99,22 +130,25 @@ func (e *Engine) Rename(ctx context.Context, from string, to string, check Check
 
 	result := RenameResult{From: from, PutResult: PutResult{Path: to, Hash: hash, Size: int64(len(body))}}
 	copied := false // the server has the target because of this call
-	fail := func(fromExists Existence, toExists Existence, err error) (RenameResult, error) {
+	interrupted := func(fromExists Existence, toExists Existence, err error) (RenameResult, error) {
+		e.renames.add(interruptedRename{from, result.Path, hash})
 		return RenameResult{}, &RenameError{From: from, To: result.Path, FromExists: fromExists, ToExists: toExists, Err: err}
 	}
 	// Each round makes one change: a missing parent folder, the target, or the
 	// deletion of the source.
 	for range len(parents(to)) + 4 {
-		target, own, err := e.admitRename(from, to, hash, copied, check)
+		target, own, err := e.admitRename(from, to, hash, copied, resume, check)
 		if err != nil {
 			if copied {
-				return fail(e.existence(from), e.existence(result.Path), err)
+				// Another device changed one of them, so this is not to be resumed.
+				return RenameResult{}, &RenameError{From: from, To: result.Path, FromExists: e.existence(from), ToExists: e.existence(result.Path), Err: err}
 			}
 			return RenameResult{}, err
 		}
 		result.Path = target
 		if own == nil {
 			// An earlier call has deleted the source, or the server did after copied.
+			e.renames.remove(from, target)
 			if !copied {
 				result.Hash, result.Size = e.sizeOf(target)
 				result.Resumed = true
@@ -139,11 +173,11 @@ func (e *Engine) Rename(ctx context.Context, from string, to string, check Check
 			}
 			switch {
 			case own.want.deleted && unknown:
-				return fail(ExistsUnknown, Exists, err)
+				return interrupted(ExistsUnknown, Exists, err)
 			case own.want.deleted:
-				return fail(Exists, Exists, err)
+				return interrupted(Exists, Exists, err)
 			case !own.want.folder && unknown:
-				return fail(Exists, ExistsUnknown, err)
+				return interrupted(Exists, ExistsUnknown, err)
 			case unknown:
 				return RenameResult{}, e.notReady("connection lost before the rename: " + err.Error())
 			case errors.Is(err, errOvertaken):
@@ -160,6 +194,7 @@ func (e *Engine) Rename(ctx context.Context, from string, to string, check Check
 			e.mu.Lock()
 			e.finishLocked()
 			e.mu.Unlock()
+			e.renames.remove(from, target)
 			// In this order, because the names can be the same on this filesystem.
 			e.settle(from)
 			result.MirrorPending = !e.keep(target, body)
@@ -172,7 +207,7 @@ func (e *Engine) Rename(ctx context.Context, from string, to string, check Check
 			e.keep(target, body)
 			// The other device may have changed one of the two since.
 			if err := e.barrier(ctx, s); err != nil {
-				return fail(Exists, Exists, err)
+				return interrupted(Exists, Exists, err)
 			}
 		}
 	}
@@ -181,7 +216,7 @@ func (e *Engine) Rename(ctx context.Context, from string, to string, check Check
 
 // admitRename checks a rename against the current state and registers the next
 // change to send. There is none if the rename is complete already.
-func (e *Engine) admitRename(from string, to string, hash string, copied bool, check Check) (target string, own *ownWrite, err error) {
+func (e *Engine) admitRename(from string, to string, hash string, copied bool, resume bool, check Check) (target string, own *ownWrite, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.finishLocked()
@@ -226,6 +261,9 @@ func (e *Engine) admitRename(from string, to string, hash string, copied bool, c
 	if exists {
 		if !there.remote.isFile() || there.remote.hash != hash {
 			return "", nil, ErrTargetExists
+		}
+		if !copied && !resume && !slices.Contains(e.renames, interruptedRename{from, target, hash}) {
+			return "", nil, ErrTargetSame
 		}
 		own = &ownWrite{path: from, want: version{deleted: true, ctime: known.remote.ctime, mtime: known.remote.mtime}}
 		e.own = own

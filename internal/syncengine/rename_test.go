@@ -16,7 +16,7 @@ import (
 
 func (h *harness) rename(from string, to string) RenameResult {
 	h.t.Helper()
-	result, err := h.engine.Rename(h.ctx, from, to, anything)
+	result, err := h.engine.Rename(h.ctx, from, to, false, anything)
 	if err != nil {
 		h.t.Fatalf("rename %q to %q: %v", from, to, err)
 	}
@@ -79,18 +79,18 @@ func TestRenameRefused(t *testing.T) {
 		{"a.md", "c.md", ifHash("old"), errStale},
 		{"a.md", ".ob1/c.md", anything, ErrPathState},
 	} {
-		if _, err := h.engine.Rename(h.ctx, tc.from, tc.to, tc.check); !errors.Is(err, tc.want) {
+		if _, err := h.engine.Rename(h.ctx, tc.from, tc.to, false, tc.check); !errors.Is(err, tc.want) {
 			t.Fatalf("%s to %s: %v, want %v", tc.from, tc.to, err, tc.want)
 		}
 	}
 	var other *OtherNameError
 	for _, paths := range [][2]string{{"A.md", "c.md"}, {"a.md", "other.md"}} {
-		if _, err := h.engine.Rename(h.ctx, paths[0], paths[1], anything); !errors.As(err, &other) {
+		if _, err := h.engine.Rename(h.ctx, paths[0], paths[1], false, anything); !errors.As(err, &other) {
 			t.Fatalf("%v: %v", paths, err)
 		}
 	}
 	var parent *ParentIsFileError
-	if _, err := h.engine.Rename(h.ctx, "a.md", "b.md/c.md", anything); !errors.As(err, &parent) {
+	if _, err := h.engine.Rename(h.ctx, "a.md", "b.md/c.md", false, anything); !errors.As(err, &parent) {
 		t.Fatalf("below a file: %v", err)
 	}
 	if sent() != 0 {
@@ -135,7 +135,7 @@ func TestRenameInLetterCaseOrUnicodeForm(t *testing.T) {
 			if status := h.engine.Status(); status.Collisions.Count != 0 {
 				t.Fatalf("collisions: %+v", status.Collisions)
 			}
-			if _, err := h.engine.Rename(h.ctx, nfc, nfd, anything); !errors.Is(err, ErrSamePath) {
+			if _, err := h.engine.Rename(h.ctx, nfc, nfd, false, anything); !errors.Is(err, ErrSamePath) {
 				t.Fatalf("to the decomposed form: %v", err)
 			}
 			h.restart()
@@ -173,7 +173,7 @@ func TestInterruptedRename(t *testing.T) {
 					}
 					return testserver.Fault{}
 				})
-				_, err := h.engine.Rename(h.ctx, "a.md", "b.md", ifHash("text"))
+				_, err := h.engine.Rename(h.ctx, "a.md", "b.md", false, ifHash("text"))
 				var partial *RenameError
 				var unknown *UnknownOutcomeError
 				if err == nil || errors.As(err, &partial) != (tc.from != "") || errors.As(err, &unknown) != tc.unknown {
@@ -187,7 +187,7 @@ func TestInterruptedRename(t *testing.T) {
 				}
 				h.server.SetHook(nil)
 				h.eventually("the same call completes it", func() bool {
-					_, err = h.engine.Rename(h.ctx, "a.md", "b.md", ifHash("text"))
+					_, err = h.engine.Rename(h.ctx, "a.md", "b.md", false, ifHash("text"))
 					var notReady *NotReadyError
 					return !errors.As(err, &notReady)
 				})
@@ -201,6 +201,46 @@ func TestInterruptedRename(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Two notes with the same contents are nothing unusual: empty ones, or copies of a
+// template.
+func TestRenameOntoANoteWithTheSameContents(t *testing.T) {
+	h := newHarness(t, map[string]string{"a.md": "", "b.md": "", "c.md": "x"}, nil)
+	pushes := h.countOps("push")
+	for range 2 {
+		if _, err := h.engine.Rename(h.ctx, "a.md", "b.md", false, anything); !errors.Is(err, ErrTargetSame) {
+			t.Fatalf("rename: %v", err)
+		}
+	}
+	if _, err := h.engine.Rename(h.ctx, "a.md", "c.md", true, anything); !errors.Is(err, ErrTargetExists) {
+		t.Fatalf("resume with other contents: %v", err)
+	}
+	if pushes() != 0 {
+		t.Fatal("something was sent")
+	}
+	if result, err := h.engine.Rename(h.ctx, "a.md", "b.md", true, anything); err != nil || !result.Resumed {
+		t.Fatalf("resume: %+v, %v", result, err)
+	}
+	// What was interrupted is forgotten when it is complete.
+	h.server.SetHook(on("push", "c.md", testserver.Fault{Reply: `{"res":"ok","error":"boom"}`}))
+	if _, err := h.engine.Rename(h.ctx, "c.md", "d.md", false, anything); err == nil {
+		t.Fatal("the deletion was not refused")
+	}
+	h.server.SetHook(nil)
+	if result := h.rename("c.md", "d.md"); !result.Resumed {
+		t.Fatalf("%+v", result)
+	}
+	h.setRemote("c.md", "x")
+	h.sync()
+	if _, err := h.engine.Rename(h.ctx, "c.md", "d.md", false, anything); !errors.Is(err, ErrTargetSame) {
+		t.Fatalf("rename of a new note: %v", err)
+	}
+	h.sync()
+	h.requireEqual()
+	if got := brief(h.server.Contents()); got != `"b.md": "", "c.md": "x", "d.md": "x"` {
+		t.Fatalf("the server has %s", got)
 	}
 }
 
@@ -233,7 +273,7 @@ func TestRemoteEditDuringARename(t *testing.T) {
 				}
 				return testserver.Fault{}
 			})
-			result, err := h.engine.Rename(h.ctx, "a.md", "b.md", ifHash("text"))
+			result, err := h.engine.Rename(h.ctx, "a.md", "b.md", false, ifHash("text"))
 			var partial *RenameError
 			var contended, wantContended *ContendedError
 			switch {
@@ -265,7 +305,7 @@ func TestRenameWhenTheMirrorIsBehind(t *testing.T) {
 	h.setRemote("a.md", "two")
 	h.sync()
 	h.server.SetHook(nil)
-	if _, err := h.engine.Rename(h.ctx, "a.md", "b.md", ifHash("one")); !errors.Is(err, errStale) {
+	if _, err := h.engine.Rename(h.ctx, "a.md", "b.md", false, ifHash("one")); !errors.Is(err, errStale) {
 		t.Fatalf("with the old version: %v", err)
 	}
 	h.rename("a.md", "b.md")

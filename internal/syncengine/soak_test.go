@@ -184,7 +184,7 @@ func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe fu
 				case 0, 1:
 					err = h.engine.Delete(h.ctx, path, check)
 				case 2:
-					_, err = h.engine.Rename(h.ctx, path, random(r), check)
+					_, err = h.engine.Rename(h.ctx, path, random(r), false, check)
 				case 3:
 					_, err = h.engine.Append(h.ctx, path, body(r), AppendOptions{}, anything)
 				default:
@@ -237,7 +237,7 @@ func classify(t *testing.T, err error) string {
 		return "contended"
 	case errors.As(err, &missing):
 		return "not mirrored"
-	case errors.Is(err, ErrTargetExists), errors.Is(err, ErrSamePath):
+	case errors.Is(err, ErrTargetExists), errors.Is(err, ErrTargetSame), errors.Is(err, ErrSamePath):
 		return "conflict"
 	case errors.As(err, &parent), errors.As(err, &other), errors.Is(err, ErrIsFolder), errors.Is(err, os.ErrNotExist), errors.Is(err, errStale):
 		return "conflict"

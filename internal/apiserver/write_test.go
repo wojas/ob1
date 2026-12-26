@@ -147,8 +147,10 @@ func TestRenameEndpoint(t *testing.T) {
 	h.request(http.MethodGet, "/api/rename", nil, testAPIToken).require(t, http.StatusMethodNotAllowed, "POST")
 	h.requireContents(want)
 
-	// Two notes with the same text: this is taken for the end of an earlier rename.
-	h.rename("new/a.md", "copy.md", etagOf("a")).require(t, http.StatusOK, `"resumed": true`)
+	// Two notes with the same text.
+	h.rename("new/a.md", "copy.md", etagOf("a")).require(t, http.StatusConflict, "same contents", "DELETE", "resume")
+	h.requireContents(want)
+	h.post("/api/rename", `{"from":"new/a.md","to":"copy.md","resume":true}`, "If-Match", etagOf("a")).require(t, http.StatusOK, `"resumed": true`)
 	delete(want, "new/a.md")
 	h.requireContents(want)
 }
@@ -161,9 +163,9 @@ func TestInterruptedRenameSaysWhatExists(t *testing.T) {
 		want   []string
 	}{
 		{"b.md", testserver.Fault{Reply: `{"err":"boom"}`}, http.StatusInternalServerError, []string{"boom"}},
-		{"b.md", testserver.Fault{LoseReply: true}, http.StatusBadGateway, []string{`"a.md": "exists"`, `"b.md": "unknown"`, "same request"}},
-		{"a.md", testserver.Fault{Reply: `{"err":"boom"}`}, http.StatusInternalServerError, []string{`"a.md": "exists"`, `"b.md": "exists"`, "same request"}},
-		{"a.md", testserver.Fault{Drop: true}, http.StatusBadGateway, []string{`"a.md": "unknown"`, `"b.md": "exists"`, "same request"}},
+		{"b.md", testserver.Fault{LoseReply: true}, http.StatusBadGateway, []string{`"a.md": "exists"`, `"b.md": "unknown"`, "same request", `resume\": true`}},
+		{"a.md", testserver.Fault{Reply: `{"err":"boom"}`}, http.StatusInternalServerError, []string{`"a.md": "exists"`, `"b.md": "exists"`, "same request", `resume\": true`}},
+		{"a.md", testserver.Fault{Drop: true}, http.StatusBadGateway, []string{`"a.md": "unknown"`, `"b.md": "exists"`, "same request", `resume\": true`}},
 	} {
 		h := newAPIHarness(t, map[string][]byte{"a.md": []byte("text")})
 		h.remote.SetHook(faultOn("push", tc.path, tc.fault))

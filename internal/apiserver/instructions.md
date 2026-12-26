@@ -107,7 +107,8 @@ api -X POST -H "If-Match: $etag" -d '{"from": "inbox/idea.md", "to": "projects/i
   that it does not, and rename only when asked. Do not copy and delete instead: then it
   certainly does not.
 - If it fails halfway, `paths` in the error says which of the two exist. Nothing is lost.
-  Send the same request again to complete it.
+  Send the same request again with `"resume": true` in the JSON to complete it. That deletes
+  the source if the target has the same text, so never send it for any other reason.
 
 ## Search
 
@@ -148,7 +149,7 @@ see, so narrow the search, and `warnings` names files that were not searched.
 | `428` | Add `If-Match` from a `GET`. |
 | `503` on a read | The file is not downloaded yet, or "initial sync in progress". It does not mean that the file is missing. Wait for `Retry-After`, and do not write the file before a `GET` succeeds. |
 | `503` on a write | Nothing was changed. Wait for `Retry-After` and send the same request again. |
-| `502`, `504` | The write may or may not be stored. Wait ten seconds. Append with a key and rename: send the same request again. Everything else: `GET` the file, and write again only if your change is not there. |
+| `502`, `504` | The write may or may not be stored. Wait ten seconds. Append with a key: send the same request again. Rename: the same, with `"resume": true`. Everything else: `GET` the file, and write again only if your change is not there. |
 | `500` | The sync server refused the change, or something is wrong. Read the file before you try again, and tell the operator if it repeats. |
 
 `"mirror": "pending"` in the reply to a write means that it is stored, but that reads show
