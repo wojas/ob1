@@ -133,7 +133,8 @@ full remote listing.
   must be outside of the vault directory. To move it later, stop the API, move the
   folder, and add `--mirror-moved` for one start.
 - The folders of the mirror are read-only too, except on Windows, so that a direct edit fails
-  at once. To move a mirror to another place, run `chmod u+w <dir>` first. To delete one, or
+  at once. ob1 only takes the write permissions away from `<dir>` itself: with mode `0750` it
+  still keeps other users out. To move a mirror to another place, run `chmod u+w <dir>` first. To delete one, or
   `.ob1/`, stop the API and run `chmod -R u+w <dir> && rm -rf <dir>`.
 - As long as the mirror does not have all files yet, `mirror.readable` in `GET /api/status` is
   `false`, and agents must not read it directly.

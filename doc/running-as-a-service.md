@@ -21,6 +21,20 @@ of the service.
 folder must exist. It has to be outside of the working directory. See "The mirror
 folder" below.
 
+## What agents may change
+
+Start with `--read-only`: add it to the command line in the service file. The API then
+refuses every change. To allow changes in some folders of the vault only, replace it with one
+`--write-path FOLDER` per folder, such as `--write-path inbox --write-path projects/agent`,
+and restart. Both flags together are refused. Without either of them, agents can change
+everything. `writes` in `GET /api/status` shows the limit, and `GET /api` tells it to agents.
+
+An allowed folder itself cannot be deleted, only what is inside it.
+
+These flags only limit the API. Whoever can run `ob1` in that directory while the API is
+stopped, or read `.ob1/`, can still change everything. A user of its own for the service
+prevents that, see "A system service with its own user".
+
 ## macOS: launchd
 
 Copy [`com.github.wojas.ob1-api.plist`](service/com.github.wojas.ob1-api.plist) to
@@ -110,7 +124,7 @@ install -o agent -g agent -m 0600 /dev/null /home/agent/ob1-api.env
 ```
 
 Run other `ob1` commands for this vault as `ob1` too, with `sudo -u ob1 -H` in
-`/var/lib/ob1/vault`.
+`/var/lib/ob1/vault`. Some of them need the service to be stopped, see "One instance".
 
 ## Giving an agent the token
 
@@ -190,10 +204,13 @@ them there. Nobody may change them:
 - The files have mode `0444` and the folders in `DIR` `0555`, whatever the umask is. To keep
   other users out, change the mode of `DIR` itself, for example to `0550`; ob1 only takes
   the write permissions away from it.
+- An editor or agent that tries to change something there gets "permission denied" at once.
+  After an update from an earlier version, the first start makes the existing mirror read-only.
 - Every 5 minutes (`--scan-interval`), and at startup, ob1 looks for changes that it
   did not make. A changed or added file is moved to
   `.ob1/api-cache/rejected/<time>/`, and the version of the vault is restored. Nothing
   there is ever uploaded, and ob1 never deletes it: do that yourself after a look.
+  For 24 hours, the replies of the API tell agents about it.
   What cannot be moved, such as a named pipe if `DIR` is on another disk, stays, and
   `mirror.scan_error` in the status names it.
 - A change that keeps the size and the modification time of a file is only found when
@@ -211,7 +228,9 @@ folder that
 To move the mirror:
 
 1. Stop the service.
-2. Move the folder, for example `mv ~/notes-mirror /data/notes-mirror`. A mirror that
+2. Make the folder writable and move it, for example `chmod u+w ~/notes-mirror` and
+   `mv ~/notes-mirror /data/notes-mirror`. If that is another disk, use `chmod -R u+w`,
+   because `mv` then has to delete the old files; ob1 sets the modes again. A mirror that
    was started without `--mirror` is in `.ob1/api-cache/files`.
 3. Start with the new `--mirror` and `--mirror-moved`. ob1 checks that the folder has
    only files that it knows.
@@ -220,6 +239,9 @@ To move the mirror:
 
 To download everything again instead, do the same without step 2. The old folder stays
 as it is.
+
+To delete a mirror that is not used any more, or `.ob1/`, stop the service and make the
+folders in it writable first: `chmod -R u+w DIR && rm -rf DIR`.
 
 ### If the mirror folder is gone
 
@@ -247,3 +269,6 @@ each time. There, use a local folder.
 Only one `ob1 api` can run per working directory; a second one stops with an error. Where
 the system has no file locks that end with a process (anything but macOS, Linux and the
 BSDs), delete `.ob1/api-cache/lock` after a crash.
+
+While the service runs, `ob1 put`, `rm`, `experimental mv`, `get` and `pull` are refused in its
+directory. Stop it first, or use another directory.
