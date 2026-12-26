@@ -239,10 +239,15 @@ downloads, uploads and deletes.
   has *sent*, also while changes of other devices come in or a long download runs.
 - Changes are applied per path to one state, and only if their `uid` is not older
   than what is known for that path. The mirror follows that state.
-- After a disconnect, the API resumes from its cursor. At startup, once a day, and
+- After a disconnect, the API resumes from its cursor. Once a day, and
   when the order of two changes is in doubt, it asks for the full listing instead
   and removes what is not in it. That listing is the newest information there is,
   so it also wins over a version with a higher `uid`.
+- A start resumes from the cursor in `index.json` too, unless the last full listing is
+  older than 1 hour, the index is missing, corrupt, of an earlier version or of another
+  vault, a mirrored file is missing or changed, or a full listing was due when the last run
+  ended. If the server refuses the cursor with an error reply, or its version is lower than
+  the cursor, the next connection asks for the full listing.
 - An entry whose path cannot be decoded can be about any file. A full listing with such
   an entry updates and adds files, but removes none. The saved cursor stays before the
   first such entry, also for a live event, so that every resume gets it again. That ends
@@ -252,13 +257,21 @@ downloads, uploads and deletes.
 
 Connections are limited to spare the server:
 
-- The first reconnect comes after 2 seconds, doubling to 60. A connection that
-  lasted 5 minutes resets this.
+- The first reconnect comes after 2 seconds, doubling to 60. After 10 connections in a row
+  that did not last, it goes on doubling up to 10 minutes. One that is caught up and 5
+  minutes old resets this.
 - If the server refuses the connection, for example because the account token is
-  not valid any more, the wait is 60 seconds, doubling to 1 hour.
-- At most 12 connections are opened in 10 minutes. The times are kept in
-  `.ob1/api-cache/connections.json`, so restarts count too. When the limit is
-  reached, the API waits.
+  not valid any more, the wait is 60 seconds, doubling to 1 hour. For HTTP 429 and 503 it is
+  at least what `Retry-After` says, but never more than 1 hour. These two do not count as
+  a rejected token.
+- At most 12 connections are opened in 10 minutes. When the limit is reached, the API waits.
+- The times of the connections, how many in a row did not last, and until when the server
+  asked to wait are in `.ob1/api-cache/connections.json`, so restarts change nothing. A time in
+  the future, by a clock that was set back, counts as now.
+- This file, and the index if it has changed, are written before each connection. If that
+  fails, there is no connection. The API tries to write them again after 1 minute, doubling to 1
+  hour. The state is `mirror_error` meanwhile, and `sync.storage_error` says why. A connection
+  that is open stays open.
 
 Downloads:
 
@@ -266,7 +279,14 @@ Downloads:
   its own ETag, in `GET` as well as in listings.
 - A file that cannot be downloaded or stored is retried after 1 minute, doubling to
   1 hour, or as soon as it changes again. Nothing else waits for it, the start of
-  the API included. A lost connection counts from the second time in a row.
+  the API included. A lost connection counts from the second time in a row. The index has
+  the failures and the time of the next attempt, so a restart does not try again earlier.
+- After 10 failed downloads in a row without one that worked, all of them wait, for 1 minute,
+  doubling to 1 hour, and then one is tried.
+- A download of 8 MiB or more is recorded in the index before it starts. If the process ends
+  without having finished it, for example because it ran out of memory, that counts as a failure.
+- `append` and `rename` download the current version themselves if the mirror does not have it. If
+  that fails, they do it again after 1 minute at the earliest, and return an error until then.
 - Before each download, a small temporary file shows whether the mirror takes files in
   that folder. If not, nothing is downloaded. After a file could not be stored, that
   test has the size of the file.
@@ -358,10 +378,10 @@ nothing is missing, which happens about every 20 seconds. It survives a restart.
 | `syncing` | Connecting, catching up, or downloading files. |
 | `offline` | The connection failed, and the last sync was within `--stale-after`. |
 | `stale` | Not connected and caught up, and the last sync is longer ago than `--stale-after`. |
-| `mirror_error` | Connected, but nothing can be stored in the mirror, so it misses every change since then. Lasts until the operator solves that. Changes are still sent to the server. |
+| `mirror_error` | Connected, but nothing can be stored in the mirror, so it misses every change since then. Changes are still sent to the server. Or `.ob1/api-cache/` cannot be written and there is no connection, see `sync.storage_error`; changes return `503` then. Lasts until the operator solves that. |
 | `auth_rejected` | The server refuses the account token. Lasts until the operator runs `ob1 login` and restarts the API. |
 
-The first line that applies counts, in the order `auth_rejected`, `mirror_error`, `live`, `syncing`
+The first line that applies counts, in the order `mirror_error` without a connection, `auth_rejected`, `mirror_error`, `live`, `syncing`
 while caught up, `stale`, `offline`, `syncing`.
 
 ### Rejected changes
@@ -399,6 +419,7 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
     "last_full_sync": "2026-12-27T09:59:58Z",
     "stale_after_seconds": 120,
     "last_error": "read websocket message: EOF",
+    "storage_error": "left out if there is none",
     "overwrites": {
       "count": 1,
       "recent": [{"path": "todo.md", "uid": 12344, "device": "phone", "time": "2026-12-27T09:58:00Z", "at": "2026-12-27T09:58:01Z", "merged": true}]
@@ -409,7 +430,9 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
       "max": 12,
       "window_seconds": 600,
       "exhausted": false,
-      "next_attempt": "2026-12-27T10:00:02Z"
+      "next_attempt": "2026-12-27T10:00:02Z",
+      "wait_reason": "the last 12 connections failed or ended early",
+      "early": 12
     }
   },
   "mirror": {
@@ -445,7 +468,11 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
 - `writes` is `"all"`, `"none"` with `--read-only`, or the list of the `--write-path` folders.
 - `initial_sync` is true until everything was downloaded once. Until then `files` minus
   `pending.count` is the progress.
-- `last_error` and `next_attempt` are there while there is no connection.
+- `last_error` and `next_attempt` are there while there is no connection. `wait_reason` too, if
+  the wait is longer than usual. `early` counts the connections since the last one that
+  lasted 5 minutes; the open one counts until then.
+- `storage_error` says why `.ob1/api-cache/` cannot be written. The state only changes when
+  that keeps the API from connecting.
 - `overwrites` are versions of other devices that a change of the API replaced, see `overwrote`
   below. `count` is a total that survives restarts. `recent` has the last 20, newest last.
   `merged` says that the change was made again on top of that version. Each one is also a
@@ -650,8 +677,8 @@ request can be sent again after `502`, `504` or a lost reply, and the text appea
 - If the file does not exist any more, or was created and deleted since the first request,
   the reply is `409` too, and nothing is created. Otherwise a deleted note would come
   back, or the text would be in a renamed note and in a new one. The same goes for a file
-  that did not exist before if a full listing came in between, because that does not show
-  deleted files.
+  that did not exist before if a full listing or a restart came in between, because neither
+  the listing nor the index has deleted files.
 - The same key with another path or text, or for an edit, returns `409`, and nothing is done.
 - A key is remembered for 24 hours after its last use, also across restarts, but only the
   last 256 of appends, edits and renames together. After that, a repeated request appends the text

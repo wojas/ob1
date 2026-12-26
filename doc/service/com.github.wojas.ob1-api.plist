@@ -36,7 +36,8 @@
        `launchctl bootout` still stops it. -->
   <key>KeepAlive</key>
   <true/>
-  <!-- Seconds between two starts, to spare the sync server in a crash loop. -->
+  <!-- Seconds between two starts. 10 in 10 minutes stay below the limit of 12 connections that
+       ob1 keeps itself. In a longer crash loop, ob1 only connects every 10 minutes. -->
   <key>ThrottleInterval</key>
   <integer>60</integer>
   <!-- Seconds to finish requests and close the mirror after SIGTERM. -->

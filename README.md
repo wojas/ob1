@@ -113,10 +113,13 @@ damaged ones again. A corrupt index is kept as `index.json.corrupt-<timestamp>`,
 and only files that differ from the vault are downloaded again.
 
 The API uses one connection to the sync server for everything. When it breaks,
-it reconnects after 2 seconds, doubling to 60, and never opens more than 12
-connections in 10 minutes, also across restarts. After a rejected account token
-it waits 1 minute, doubling to 1 hour. Once a day it compares the mirror with the
-full remote listing.
+it reconnects after 2 seconds, doubling to 60, and up to 10 minutes after 10 connections
+in a row that did not last. It never opens more than 12 connections in 10 minutes. All
+of that holds across restarts, and without a disk to record it on, there is no connection.
+After a rejected account token it waits 1 minute, doubling to 1 hour. Once a day, and at a
+start if the last time was more than an hour ago, it compares the mirror with the full
+remote listing. What it does in each kind of failure is in
+[doc/running-as-a-service.md](doc/running-as-a-service.md#what-the-daemon-does-when-things-go-wrong).
 
 - The API starts without waiting for the network. Reads, listings and searches keep
   working from the mirror without a connection. Changes return `503` with
@@ -124,7 +127,7 @@ full remote listing.
 - `GET /api/status` and the headers `X-Ob1-Sync-State` and `X-Ob1-Last-Sync` on every
   reply tell how current the mirror is: `live`, `syncing`, `offline`, `stale` (no sync
   for longer than `--stale-after`, 2 minutes), `mirror_error` (nothing can be stored in
-  the mirror, or its folder is gone), or `auth_rejected` (run `ob1 login` and restart).
+  the mirror or in `.ob1/api-cache/`, or the folder of the mirror is gone), or `auth_rejected` (run `ob1 login` and restart).
 - `--read-only` refuses every change with `403`. `--write-path <folder>`, which can be
   repeated, allows changes only inside of these folders of the vault; both paths of a rename
   must be inside. The folders themselves cannot be deleted. `GET /api/status` shows the limit as `writes`.

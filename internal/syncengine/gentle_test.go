@@ -368,7 +368,7 @@ func TestGentleWithAStateThatCannotBeSaved(t *testing.T) {
 		h.waitForState(StateMirrorError)
 		time.Sleep(30 * minute)
 		status := h.engine.Status()
-		if !strings.Contains(status.MirrorError, "cannot save the state") || status.StorageError == "" || status.MirrorRetryAt.IsZero() || status.Connected {
+		if status.StorageError == "" || status.MirrorError != "" || status.Connections.NextAttempt.IsZero() || status.Connected {
 			t.Fatalf("status %+v", status)
 		}
 		var notReady *NotReadyError

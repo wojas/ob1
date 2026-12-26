@@ -163,13 +163,16 @@ documentation and observed traffic.
 - Unclear: whether a lower `uid` can still arrive later, how old a cursor may be,
   and whether a `ready` after a full listing covers everything in that listing.
 - Current client behavior: during a replay the cursor only moves at `ready`, so an
-  interrupted replay starts again. A full listing at startup and once a day repairs
-  what a resume missed.
+  interrupted replay starts again. A full listing once a day, and at a start if the last one
+  is more than an hour old, repairs what a resume missed.
 - Why this matters: a change that is skipped stays invisible until that listing.
 - Answer (probe of 2026-12-26): every revision gets a new, higher `uid`, and the `version` of
   `ready` is the highest `uid`. A resume from a cursor replayed every path that had
   changed since, deletes included.
-- Still open: how old a cursor may be. The oldest one in this run was half a minute old.
+- Still open: how old a cursor may be. The oldest one in this run was half a minute old. And
+  what the server does with one that is too old, or higher than its own version. The API asks
+  for the full listing after an error reply to a resume, and if `ready` has a lower
+  version than the cursor.
 
 7. Refused connections
 - Context: the official client reports every error reply to `init` as a failed
@@ -179,7 +182,8 @@ documentation and observed traffic.
   how many connections per account are acceptable.
 - Current client behavior: every error reply to `init`, and an HTTP 4xx status,
   counts as refused. The API waits 1 minute, doubling to 1 hour. It opens at most
-  12 connections in 10 minutes in any case. Every error reply to `init`, in any of
+  12 connections in 10 minutes in any case. HTTP 429 and 503 are taken for a request to
+  wait, for the time in `Retry-After` if there is one, up to 1 hour; neither has been seen. Every error reply to `init`, in any of
   the shapes in `spec/api-full.md`, and HTTP 401 and 403, are shown as
   `auth_rejected`, together with the text of the server; other HTTP 4xx are not.
 - Why this matters: a temporary error delays the API more than needed, and

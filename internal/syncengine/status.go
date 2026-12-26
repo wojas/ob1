@@ -75,13 +75,13 @@ type Status struct {
 	OverwriteCount int
 	Overwrites     []Overwrite
 
-	// MirrorError says why the mirror takes no files at all, or why the state of ob1 cannot
-	// be saved. Nothing is downloaded, or no connection is opened, until a local test
-	// succeeds, the next one at MirrorRetryAt.
+	// MirrorError says why the mirror takes no files at all. Nothing is downloaded
+	// until a local test succeeds, the next one at MirrorRetryAt.
 	MirrorError   string
 	MirrorRetryAt time.Time
 	// StorageError says why the state of ob1 cannot be saved. A connection that is open stays,
-	// but the next one has to wait until that works.
+	// but the next one has to wait until that works. While it waits, the state is
+	// StateMirrorError, and the next test is at Connections.NextAttempt.
 	StorageError string
 
 	// AuthRejected is set while the server refuses the connection, most likely
@@ -199,7 +199,6 @@ func (e *Engine) Status() Status {
 	}
 	if e.storageErr != nil {
 		status.StorageError = e.storageErr.Error()
-		status.MirrorError, status.MirrorRetryAt = "cannot save the state of ob1: "+e.storageErr.Error(), e.nextAttempt
 	}
 	status.Undecodable.Count = len(e.undecoded)
 	if uids := slices.Sorted(maps.Keys(e.undecoded)); len(uids) != 0 {

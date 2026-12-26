@@ -186,17 +186,67 @@ curl -s -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" $OB1_SAFE_NOTES_URL/api
 | `syncing` | Connecting, catching up or downloading. | Wait. |
 | `offline` | No connection, for less than `--stale-after`. | Wait. |
 | `stale` | The last sync is longer ago than `--stale-after` (2 minutes). | Look at `sync.last_error`. |
-| `mirror_error` | Nothing can be stored in the mirror, because its disk is full, not writable or not mounted, or another folder is in its place. | Read `mirror.error` and solve that, see "If the mirror folder is gone". ob1 goes on by itself after its next test, see `mirror.retry_at`, or after a restart. |
+| `mirror_error` | Nothing can be stored in the mirror, because its disk is full, not writable or not mounted, or another folder is in its place. Or `.ob1/api-cache/` cannot be written. | Read `mirror.error` and `sync.storage_error` and solve that, see "If the mirror folder is gone". ob1 goes on by itself after its next test, see `mirror.retry_at` and `sync.connections.next_attempt`, or after a restart. |
 | `auth_rejected` | The sync server refuses the account token. | Read `sync.last_error`, run `ob1 login`, restart the service. |
 
 Also look at `mirror.unavailable` (files that cannot be downloaded),
 `mirror.foreign_changes` (see below), `sync.overwrites` (versions of other devices that a
 change of the API replaced, because both came at the same moment; restore them from the
-version history in Obsidian unless `merged` is true) and `sync.connections.exhausted` (too many
-connections; ob1 waits by itself).
+version history in Obsidian unless `merged` is true) and `sync.connections.wait_reason` (why ob1
+waits before it connects again; it goes on by itself).
 
 The files in `.ob1/api-cache/logs/` have a line for everything that the API does. They
 are limited to 10 files of 10 MiB and 30 days, see the `--log-*` flags.
+
+## What the daemon does when things go wrong
+
+Whatever fails, ob1 should be a quiet client of the sync server: few connections, few full
+listings of the vault, and no download or upload twice. The tests in
+`internal/syncengine/gentle_test.go` and `cmd/ob1/gentle_test.go` run every case below against
+a test server and check these numbers.
+
+| | What happens | What ob1 does | What the server sees at most | `state`, and where to look | What to do |
+|---|---|---|---|---|---|
+| a | The network drops every connection. | Waits 2 s, doubling to 1 minute, and after 10 in a row to 10 minutes. Goes on from its cursor. | 11 connections in 6 minutes, then 1 in 10 minutes. One full listing, or one per connection if none was ever complete. | `offline`, `stale`; `sync.connections.wait_reason` | Check the network. A restart does not shorten the wait. |
+| b | The server accepts connections but does not answer. | Gives up after 1 minute, then as in a. | As in a. | `offline`, `stale`; `sync.last_error` | Wait. |
+| c | The server refuses: an error reply, HTTP 401, 403 or another 4xx. | Waits 1 minute, doubling to 1 hour. | 7 connections in 100 minutes, then 1 an hour. | `auth_rejected`, for other 4xx `offline`, `stale`; `sync.last_error` | `ob1 login`, restart. |
+| c | The server is busy: HTTP 429 or 503. | The same, and at least as long as `Retry-After` says, up to 1 hour. | As before. | `offline`, `stale`; `wait_reason` | Wait. A restart does not shorten it. |
+| d | The disk of the mirror is full. | Keeps the connection, downloads nothing, tests the disk after 1 minute, doubling to 1 hour. A start on a disk without any room ends with an error. | Nothing new. After a start, 1 connection or none. | `mirror_error`; `mirror.error` | Make room. |
+| e | `.ob1/api-cache/` cannot be written. | Keeps an open connection, but opens no new one. Reads go on. Tests the folder as in d. | No connection. | `mirror_error` without a connection; `sync.storage_error` | Make room, or correct owner and mode. |
+| f | The `--mirror` folder is deleted, empty or another one. | Downloads nothing. A start ends with an error. | Nothing new, and no connection after a start. | `mirror_error`; `mirror.error` | See "If the mirror folder is gone". |
+| f | The same without `--mirror`, in `.ob1/`. | If it is gone, downloads everything again. If it was replaced while ob1 runs, as in d. | Each file once; after a start 1 full listing. | `syncing`; or `mirror_error` | Restart if it was replaced. |
+| g | `.ob1/api-cache/` is deleted while ob1 runs. | As in e. The next start is a first start; with `--mirror` it ends with an error, because nothing says any more that this is the mirror. | No new connection. After a start 1 full listing, and each file once. | `mirror_error`; `sync.storage_error` | Restart. With `--mirror`, move the old folder away first. |
+| g | The index is missing or corrupt at a start. | Asks for the full listing and finds the files in the mirror. | 1 full listing, no downloads. | `syncing` | |
+| h | The login or `vault.json` is missing or unreadable. | Ends with an error before it connects. | Nothing. | The log of the service | `ob1 login`, `ob1 vault setup`. |
+| i | One file cannot be downloaded. | Goes on with the others. Tries that one after 1 minute, doubling to 1 hour, also after a restart. | 7 downloads of it in 100 minutes, then 1 an hour; a connection for each one if the server closes it. | `live`; `mirror.unavailable` | Look at the file in Obsidian. |
+| i | No file can be downloaded. | After 10 failures, tries one file at a time, at the same intervals. | 10 downloads, then 1 as above. | `syncing`; `mirror.unavailable` | Wait. |
+| j | The process is killed and started again, over and over. | Counts connections across starts, and goes on from the saved cursor. | As in a, whatever the pause between the starts is. No full listing within an hour of the last one, no file twice. In the cases d to h as there. | `syncing`, `stale`; `wait_reason` | Find out why in the log. |
+| k | The clock jumps between two starts. | Forward: the earlier connections seem to be old. Back: they count as made just now. | Forward: 1 connection and 1 full listing more for each jump. Back: a wait of at most 10 minutes. | `syncing`; `wait_reason` | |
+| l | A client repeats a write while there is no connection. | Refuses each one with `503` and `Retry-After`. Nothing is kept for later. | Nothing. | `offline`, `stale` | |
+
+Connections in 24 hours, from `TestConnectionsPerDay`:
+
+| | |
+|---|---|
+| Normal: one connection stays open, with a new one for the daily listing | 2 |
+| Every connection fails at once, with or without restarts | about 155 |
+| Every connection lasts just 5 minutes, and then breaks | 288 |
+| The worst mix that a test could make up: one connection of 5 minutes after every 10 that fail | about 1,440 |
+| The hard limit, 12 in 10 minutes | 1,728 |
+
+- `RestartSec=60`, and `ThrottleInterval` 60 for launchd, fit these numbers: 10 starts in 10
+  minutes stay below the limit of 12, so a short series of crashes does not make ob1 wait. The
+  limits hold without any pause too, but then each start still reads the whole mirror.
+- After a long failure of the network, ob1 can take up to 10 minutes to notice that it is over.
+  The same goes for a restart after `ob1 login`, if the token was refused more than 10 times.
+- ob1 pings the server every 20 seconds while it is connected, about 4,300 times a day. The
+  server closes a connection without messages after 2 minutes.
+- What limits connections is in `.ob1/api-cache/connections.json`. If something deletes that
+  folder before every start, there is no limit across starts, and each one downloads the vault.
+- A program that ends during a download of 8 MiB or more, for example for its use of memory,
+  waits before it tries that file again.
+- How the real server behaves in these cases is not known, except for what
+  [`spec/real-server-probe.md`](../spec/real-server-probe.md) says.
 
 ## The mirror folder
 

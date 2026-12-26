@@ -139,14 +139,15 @@ func (e *Engine) loadIndex(index indexFile) error {
 	// server sends, if the index is good. The index was saved in one piece, so its entries
 	// are what the server had at the cursor, and maybe some later changes. The server
 	// replays the newest event of every path that has changed after the cursor, tombstones
-	// included (seen in spec/real-server-probe.md). So after the replay nothing is missing,
-	// however long the program did not run: the same as after a lost connection. It does not
-	// matter if the last run was killed, because what it knew beyond the index comes again,
-	// and files that it had downloaded are found in the mirror by their hash.
+	// included (seen in spec/real-server-probe.md). So after the replay nothing is missing:
+	// the same as after a lost connection. It does not matter if the last run was killed,
+	// because what it knew beyond the index comes again, and files that it had downloaded are
+	// found in the mirror by their hash.
 	//
 	// The listing is still the only thing that repairs a state that is wrong for another
 	// reason. So it is asked for if there is any sign of that, and if the last one is not
-	// recent. If the server refuses the cursor or is behind it, connectOnce and onReady see to
+	// recent, which includes that the program did not run for a longer time: nobody knows
+	// how old a cursor may be. If the server refuses the cursor or is behind it, connectOnce and onReady see to
 	// it. Whatever they miss is repaired by the next one after FullSyncInterval.
 	e.needFull = !index.Resumable || index.Vault != e.vaultOf() || index.Version == 0 ||
 		missing != 0 || invalid != 0 || !e.listedWithinLocked(e.cfg.StartListingAge)

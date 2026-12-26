@@ -23,8 +23,8 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # "always", because ob1 exits with 0 after SIGTERM, also if something else than
 # systemd sent it, such as earlyoom. `systemctl stop` still stops it.
 Restart=always
-# Together with the limit of 12 connections in 10 minutes that ob1 keeps itself,
-# this spares the sync server in a crash loop.
+# 10 starts in 10 minutes stay below the limit of 12 connections that ob1 keeps itself. In a
+# longer crash loop, ob1 only connects every 10 minutes, however often it is started.
 RestartSec=60
 # Time to finish requests and close the mirror after SIGTERM.
 TimeoutStopSec=40

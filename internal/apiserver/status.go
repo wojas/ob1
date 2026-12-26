@@ -82,8 +82,8 @@ type MirrorReport struct {
 	// there is an Error, because that can be another folder then. Nobody may ever change
 	// them.
 	Readable bool `json:"readable"`
-	// Error says why the mirror takes no files at all, or why the state of ob1 cannot be
-	// saved, and RetryAt when that is tested again. Until then, nothing is downloaded.
+	// Error says why the mirror takes no files at all, and RetryAt when that is
+	// tested again. Until then, nothing is downloaded.
 	Error       string        `json:"error,omitempty"`
 	RetryAt     time.Time     `json:"retry_at,omitzero"`
 	Files       int           `json:"files"`

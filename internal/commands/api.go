@@ -104,9 +104,20 @@ The API answers as soon as it has checked the files of an earlier run, without
 waiting for the network. Before the first sync has delivered the list of files,
 reads return 503 instead of 404, and searches do so until every file has been
 downloaded once. Files that cannot be downloaded are skipped and retried after 1
-minute, doubling to 1 hour. The API uses one connection to the sync server. It
-reconnects after 2 seconds, doubling to 60, with at most 12 connections in 10
-minutes, also across restarts.
+minute, doubling to 1 hour, also across restarts. After 10 failures in a row, the other
+downloads wait too.
+
+The API uses one connection to the sync server. It reconnects after 2 seconds,
+doubling to 60. After 10 connections in a row that did not last 5 minutes, the wait
+doubles up to 10 minutes. There are never more than 12 connections in 10 minutes. All
+of that holds across restarts, because every connection is recorded in
+.ob1/api-cache/connections.json first: if that is not possible, there is no connection.
+If the server is busy (HTTP 429 or 503), the wait is 1 minute, doubling to 1 hour, and at
+least what Retry-After says, up to 1 hour. "wait_reason" in GET /api/status says why
+the API waits. A start asks for the full listing of the vault only if the last one is
+older than 1 hour, or if something is wrong with the mirror or the index.
+"What the daemon does when things go wrong" in doc/running-as-a-service.md has the
+details for each kind of failure.
 
 Every reply has the header X-Ob1-Sync-State, and X-Ob1-Last-Sync with the time of
 the last sync. GET /api/status has the same state and all details:
@@ -116,7 +127,9 @@ the last sync. GET /api/status has the same state and all details:
   stale          not connected and up to date for longer than --stale-after
   mirror_error   connected, but nothing can be stored in the mirror, for example because
                  the disk is full or not writable. Nothing is downloaded until a local
-                 test succeeds, after 1 minute, doubling to 1 hour
+                 test succeeds, after 1 minute, doubling to 1 hour. Or .ob1/api-cache/
+                 cannot be written: then there is no new connection until that works,
+                 with the same waits, and "storage_error" in GET /api/status says why
   auth_rejected  the sync server refuses the account token: run "ob1 login" and
                  restart the API; it retries after 1 minute, doubling to 1 hour
 
