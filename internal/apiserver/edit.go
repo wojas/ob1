@@ -78,10 +78,7 @@ func (s *Server) handleEdit(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, params.err)
 		return
 	}
-	if opts.Key, err = idempotencyKey(r); err != nil {
-		writeHTTPError(w, err)
-		return
-	}
+	opts.Key = r.Header.Get("Idempotency-Key")
 	body, err := readBody(w, r)
 	if err != nil {
 		writeHTTPError(w, err)
@@ -125,20 +122,33 @@ func parseEdit(body []byte) (old string, new string, err error) {
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		return "", "", errHTTP(http.StatusBadRequest, "invalid request body: more than one JSON value", usage)
 	}
-	switch {
-	case request.Old == nil || request.New == nil:
+	if request.Old == nil || request.New == nil {
 		// A forgotten "new" must not delete the text.
 		return "", "", errHTTP(http.StatusBadRequest, "old and new are both required", usage+` To delete the text, send "new": "".`)
-	case *request.Old == "":
-		return "", "", errHTTP(http.StatusBadRequest, "old is empty", "Send the text to replace, exactly as it is in the note. To add text at the end, use POST /api/append/<path>.")
-	case *request.Old == *request.New:
-		return "", "", errHTTP(http.StatusBadRequest, "old and new are the same", "Nothing was changed. Send the changed text in new.")
 	}
-	// Half of a surrogate pair, such as \ud83d alone, is replaced too.
-	if strings.ContainsRune(*request.Old+*request.New, utf8.RuneError) && !bytes.Contains(body, []byte("\ufffd")) && !bytes.Contains(bytes.ToLower(body), []byte(`\ufffd`)) {
-		return "", "", errHTTP(http.StatusBadRequest, `invalid \u escape in the JSON`, "Send the characters themselves in UTF-8 instead of \\u escapes.")
+	return *request.Old, *request.New, checkEscapes(body, *request.Old+*request.New)
+}
+
+// checkEscapes looks for half of a surrogate pair, such as \ud83d alone, in JSON, from
+// which texts were decoded. The JSON packages replace it without an error.
+func checkEscapes(encoded []byte, texts string) error {
+	if strings.ContainsRune(texts, utf8.RuneError) && !bytes.Contains(encoded, []byte("\ufffd")) && !bytes.Contains(bytes.ToLower(encoded), []byte(`\ufffd`)) {
+		return errHTTP(http.StatusBadRequest, `invalid \u escape in the JSON`, "Send the characters themselves in UTF-8 instead of \\u escapes.")
 	}
-	return *request.Old, *request.New, nil
+	return nil
+}
+
+func checkEdit(old string, new string) error {
+	switch {
+	case old == "":
+		return errHTTP(http.StatusBadRequest, "old is empty", "Send the text to replace, exactly as it is in the note. To add text at the end, use POST /api/append/<path>.").
+			tools("", "Give the text to replace, exactly as it is in the note. To add text at the end, use append_to_note.")
+	case old == new:
+		return errHTTP(http.StatusBadRequest, "old and new are the same", "Nothing was changed. Send the changed text in new.")
+	case !utf8.ValidString(old + new):
+		return errHTTP(http.StatusBadRequest, "the text is not valid UTF-8", "Send the text in UTF-8, without any other encoding.")
+	}
+	return nil
 }
 
 // occurrences counts how often old is in body, up to maxOccurrences. Places that
@@ -158,54 +168,71 @@ func occurrences(body []byte, old []byte) int {
 // replaceOnce returns body with the only occurrence of old replaced by new.
 func replaceOnce(body []byte, old string, new string, allowEmpty bool) ([]byte, error) {
 	if !utf8.Valid(body) {
-		return nil, errHTTP(http.StatusConflict, "file is not UTF-8 text", "Nothing was changed. Only text files can be edited. To replace the file, use PUT with If-Match.")
+		return nil, errHTTP(http.StatusConflict, "file is not UTF-8 text", "Nothing was changed. Only text files can be edited. To replace the file, use PUT with If-Match.").
+			tools("", "Nothing was changed. Only text files can be edited.")
 	}
 	switch count := occurrences(body, []byte(old)); {
 	case count == 0:
-		hint := "Nothing was changed. GET the note and copy the text to replace from it exactly, with its spaces, line breaks and letter case. Perhaps somebody changed it, or your change is there already."
+		hint, toolHint := "Nothing was changed. GET the note and copy the text to replace from it exactly, with its spaces, line breaks and letter case. Perhaps somebody changed it, or your change is there already.", "Nothing was changed. Use read_note and copy the text to replace from it exactly, with its spaces, line breaks and letter case. Perhaps somebody changed it, or your change is there already."
 		if strings.Contains(old, "\n") && !strings.Contains(old, "\r\n") && bytes.Contains(body, []byte("\r\n")) {
-			hint += ` The lines of this note end with \r\n, so old and new need \r\n too.`
+			const lineEnds = ` The lines of this note end with \r\n, so old and new need \r\n too.`
+			hint += lineEnds
+			toolHint += lineEnds
 		}
-		return nil, errOccurrences("the text in old is not in the note", hint, 0)
+		return nil, errOccurrences("the text in old is not in the note", hint, toolHint, 0)
 	case count > 1:
 		times := strconv.Itoa(count)
 		if count == maxOccurrences {
 			times = "at least " + times
 		}
-		return nil, errOccurrences("the text in old is in the note "+times+" times", "Nothing was changed. Include more of the text around the place that you mean in both old and new, so that old is in the note only once.", count)
+		return nil, errOccurrences("the text in old is in the note "+times+" times", "Nothing was changed. Include more of the text around the place that you mean in both old and new, so that old is in the note only once.", "", count)
 	}
 	out := bytes.Replace(body, []byte(old), []byte(new), 1)
 	if len(out) == 0 && !allowEmpty {
-		return nil, errHTTP(http.StatusBadRequest, "the note would be empty", "Nothing was changed. Only if you mean to empty the note, repeat the request with ?empty=true. To delete it, use DELETE.")
+		return nil, errHTTP(http.StatusBadRequest, "the note would be empty", "Nothing was changed. Only if you mean to empty the note, repeat the request with ?empty=true. To delete it, use DELETE.").
+			tools("", "Nothing was changed. To delete the note, use delete_note. These tools do not empty a note.")
 	}
 	return out, nil
 }
 
-func errOccurrences(message string, hint string, count int) error {
-	return httpError{status: http.StatusConflict, message: message, hint: hint, extra: map[string]any{"occurrences": count}}
+func errOccurrences(message string, hint string, toolHint string, count int) error {
+	return httpError{status: http.StatusConflict, message: message, hint: hint, toolHint: toolHint, extra: map[string]any{"occurrences": count}}
 }
 
 // Edit replaces old by new in a text file, if the version that the server has now
 // contains old exactly once. If another device changes the file at the same time,
 // it starts again from the new version.
 func (m *Manager) Edit(ctx context.Context, vaultPath string, old string, new string, opts EditOptions) (EditResult, error) {
+	vaultPath, err := m.changePath(vaultPath)
+	if err == nil {
+		err = checkEdit(old, new)
+	}
+	if err == nil {
+		err = checkKey(opts.Key)
+	}
+	if err != nil {
+		return EditResult{}, err
+	}
 	m.logAction("edit_start", "path", vaultPath, "old_bytes", len(old), "new_bytes", len(new), "has_key", opts.Key != "", "has_if_match", strings.TrimSpace(opts.IfMatch) != "")
 	result, err := m.edit(ctx, vaultPath, old, new, opts)
 	cause := err
 	var unknown *syncengine.UnknownOutcomeError
 	switch {
 	case errors.Is(err, syncengine.ErrIsFolder):
-		err = errHTTP(http.StatusConflict, "path is a folder", "Nothing was changed. GET /api/notes/"+escapePath(vaultPath)+" lists the files in it.")
+		err = errHTTP(http.StatusConflict, "path is a folder", "Nothing was changed. GET /api/notes/"+escapePath(vaultPath)+" lists the files in it.").
+			tools("", "Nothing was changed. find_notes with folder lists the files in it.")
 	case errors.As(err, &unknown):
 		hint := "Wait about ten seconds for the API to reconnect, then GET the note. Send the request again only if your change is not there. With an Idempotency-Key, you could just repeat the request."
+		toolHint := "Wait about ten seconds, then use read_note. Make the call again only if your change is not there. With an idempotency_key, you could just repeat the call."
 		if opts.Key != "" {
 			hint = "Wait about ten seconds for the API to reconnect, then send the same request with the same Idempotency-Key again. The change will not be made twice."
+			toolHint = "Wait about ten seconds, then make the same call with the same idempotency_key again. The change will not be made twice."
 		}
 		status := http.StatusBadGateway
 		if unknown.Timeout {
 			status = http.StatusGatewayTimeout
 		}
-		err = errHTTP(status, unknown.Error(), hint)
+		err = errHTTP(status, unknown.Error(), hint).tools("", toolHint)
 	}
 	err = keepFolders(err, cause)
 	if err != nil {
@@ -274,7 +301,8 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 			if current == nil {
 				switch {
 				case earlier != nil:
-					return errHTTP(http.StatusConflict, "the note was deleted or renamed after the earlier request", "Nothing was changed now. It is not known whether the earlier request was stored before that. Look for the note under another path with GET /api/list, and for your text with GET /api/ripgrep.")
+					return errHTTP(http.StatusConflict, "the note was deleted or renamed after the earlier request", "Nothing was changed now. It is not known whether the earlier request was stored before that. Look for the note under another path with GET /api/list, and for your text with GET /api/ripgrep.").
+						tools("", "Nothing was changed now. It is not known whether the earlier call was stored before that. Look for the note under another path with find_notes, and for your text with search_notes.")
 				case strings.TrimSpace(opts.IfMatch) != "":
 					return errHTTP(http.StatusPreconditionFailed, "If-Match was sent but the file does not exist", "The note was deleted or renamed since you read it. Look for its new path with GET /api/list.")
 				}
@@ -387,7 +415,7 @@ func (m *Manager) endKey(key string, record *syncengine.KeyRecord) {
 
 func checkEditMatch(current *syncengine.Version, ifMatch string) error {
 	if strings.TrimSpace(ifMatch) != "" && !ifMatchContains(ifMatch, quoteETag(current.Hash)) {
-		return errStale(current, "Refetch the file and decide whether your change still fits, then retry with the new ETag. An edit does not need If-Match if the rest of the file does not matter.")
+		return errStale(current, "Refetch the file and decide whether your change still fits, then retry with the new ETag. An edit does not need If-Match if the rest of the file does not matter.", "")
 	}
 	return nil
 }
@@ -405,7 +433,8 @@ func resolveEdit(earlier *syncengine.KeyRecord, file syncengine.File, now syncen
 	case file.Hash == earlier.Base && earlier.Before.Same(now):
 		return nil
 	}
-	return errHTTP(http.StatusConflict, "it cannot be determined whether the earlier edit was stored, because the note was changed since", "Nothing was changed now. GET the note and look for your change at the place where you wanted it. If it is not there and still fits, send it again with a new Idempotency-Key.")
+	return errHTTP(http.StatusConflict, "it cannot be determined whether the earlier edit was stored, because the note was changed since", "Nothing was changed now. GET the note and look for your change at the place where you wanted it. If it is not there and still fits, send it again with a new Idempotency-Key.").
+		tools("", "Nothing was changed now. Use read_note and look for your change at the place where you wanted it. If it is not there and still fits, make it again with a new idempotency_key.")
 }
 
 // waitForVersion returns when the mirror has another version of a file than have,
@@ -427,7 +456,7 @@ func (m *Manager) waitForVersion(ctx context.Context, vaultPath string, have str
 			return httpError{
 				status:     http.StatusServiceUnavailable,
 				message:    "the newest version of the file is not downloaded yet",
-				hint:       "Nothing was changed. Wait for the time in Retry-After and send the same request again. Tell the operator if this lasts.",
+				hint:       "Nothing was changed. Wait for the time in retry_after_seconds and send the same request again. Tell the operator if this lasts.",
 				retryAfter: 10 * time.Second,
 			}
 		}
