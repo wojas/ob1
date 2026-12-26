@@ -10,7 +10,7 @@ import (
 type Report struct {
 	RunID   string    `json:"run_id"`
 	Started time.Time `json:"started"`
-	Idle    string    `json:"idle"`
+	Idle    string    `json:"idle,omitempty"` // the silence of step 13
 	// Stopped is why the run ended early, empty for a complete run.
 	Stopped string `json:"stopped,omitempty"`
 	// Remaining are the paths of the probe that probably still exist.
@@ -36,8 +36,11 @@ type Fact struct {
 	Value    any    `json:"value"`
 }
 
-func newReport(id string, started time.Time, idle time.Duration) *Report {
-	r := &Report{RunID: id, Started: started.UTC().Truncate(time.Second), Idle: idle.String()}
+func newReport(id string, started time.Time, idle time.Duration, steps []step) *Report {
+	r := &Report{RunID: id, Started: started.UTC().Truncate(time.Second)}
+	if idle > 0 {
+		r.Idle = idle.String()
+	}
 	for i, step := range steps {
 		r.Steps = append(r.Steps, &StepReport{Number: i + 1, Title: step.title, Status: "not run"})
 	}
@@ -82,7 +85,11 @@ func (r *Report) json() ([]byte, error) {
 
 func (r *Report) markdown() string {
 	var out strings.Builder
-	fmt.Fprintf(&out, "# Probe run %s\n\nStarted %s, silence in step 13: %s.\n", r.RunID, r.Started.Format(time.RFC3339), r.Idle)
+	fmt.Fprintf(&out, "# Probe run %s\n\nStarted %s", r.RunID, r.Started.Format(time.RFC3339))
+	if r.Idle != "" {
+		fmt.Fprintf(&out, ", silence in step 13: %s", r.Idle)
+	}
+	out.WriteString(".\n")
 	if r.Stopped == "" {
 		out.WriteString("The run went through all steps.\n")
 	} else {

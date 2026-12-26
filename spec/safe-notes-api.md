@@ -586,13 +586,14 @@ Deletes a vault file, or an empty folder.
 - Non-matching `If-Match` returns `412 Precondition Failed`.
 - Missing files return `404`.
 - A folder is only deleted if nothing is in it once everything that the server sent before is
-  known. Otherwise the reply is `409 Conflict`, with the number of files and folders in it,
+  known, which is checked again directly before the deletion is sent. Otherwise the reply is `409 Conflict`, with the number of files and folders in it,
   at any depth, as `entries`. There is no recursive delete. A folder has no ETag, so the
   request has no `If-Match`; with one, it returns `409`.
-- If another device adds a file to the folder in the same moment, that file should stay: the
-  API sends a `push` with `folder` and `deleted` for the folder alone, and the official
-  client keeps a folder that has something in it. What the server does then was not tested,
-  see `open-questions.md`, 14.
+- If another device adds a file to the folder in the same moment, within about one round trip,
+  the API cannot notice that before the deletion. It sends a `push` with `folder` and
+  `deleted` for the folder alone. On the test server the file stays, and the official client
+  keeps a folder that has something in it. What the real server does is being probed, see
+  `open-questions.md`, 14.
 - Entries that the API left out because of their path, see "Path Rules", or that it cannot
   decode, are not counted.
 - Successful deletes return `204 No Content`. Only if the deletion replaced a version that the

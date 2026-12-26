@@ -57,6 +57,48 @@ func TestDeleteFolderThatIsFilledMeanwhile(t *testing.T) {
 	h.requireEqual()
 }
 
+// The same after the first check, right before the deletion is sent.
+func TestDeleteFolderThatIsFilledBeforeItIsSent(t *testing.T) {
+	h := newHarness(t, map[string]string{"dir/a.md": "a"}, nil)
+	h.delete("dir/a.md")
+	h.mu.Lock()
+	h.pushing = func() {
+		h.setRemote("dir/new.md", "theirs")
+		h.eventually("the engine knows the new file", func() bool {
+			h.engine.mu.Lock()
+			defer h.engine.mu.Unlock()
+			return h.engine.state.exists("dir/new.md")
+		})
+	}
+	h.mu.Unlock()
+	var full *FolderNotEmptyError
+	if err := h.engine.DeleteFolder(h.ctx, "dir"); !errors.As(err, &full) || full.Entries != 1 {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, there := h.server.Contents()["dir/"]; !there {
+		t.Fatal("the folder was deleted")
+	}
+	h.sync()
+	h.requireEqual()
+}
+
+// What the test server does if the file comes in later than that. The real one is not
+// known, see spec/open-questions.md, 14.
+func TestDeleteFolderThatIsFilledTooLate(t *testing.T) {
+	h := newHarness(t, map[string]string{"dir/a.md": "a"}, nil)
+	h.delete("dir/a.md")
+	h.server.SetHook(on("push", "dir", testserver.Fault{Before: func() { h.setRemote("dir/new.md", "theirs") }}))
+	if err := h.engine.DeleteFolder(h.ctx, "dir"); err != nil {
+		t.Fatal(err)
+	}
+	h.requireRemote("dir/new.md", "theirs")
+	h.sync()
+	if h.read("dir/new.md") != "theirs" {
+		t.Fatal("the new file is not in the mirror")
+	}
+	h.requireEqual()
+}
+
 func TestDeleteFolderWithAFailingServer(t *testing.T) {
 	h := newHarness(t, map[string]string{"dir/a.md": "a"}, nil)
 	h.delete("dir/a.md")

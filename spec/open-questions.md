@@ -282,7 +282,10 @@ documentation and observed traffic.
   checked that nothing is in the folder. Another device can add a file in that moment.
 - Unclear: whether the server refuses the push then, or deletes only the entry of the folder,
   or also what is in it.
-- Current client behavior: it relies on the second. The official headless client keeps a
-  local folder that has something in it when it receives the deletion.
+- Current client behavior: it relies on the second. It checks once more directly before it
+  sends the push, but the protocol has no condition for the server to check. The official
+  headless client keeps a local folder that has something in it when it receives the deletion.
+- `internal/testserver` does the second: the file stays. The behavior of the real server is
+  being probed with `ob1-probe folder`, see `spec/real-server-probe.md`.
 - Why this matters: with the third, a note that is written within about one round trip of the
   deletion would be gone from the server, except for its version history.

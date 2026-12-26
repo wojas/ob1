@@ -1217,6 +1217,7 @@ type harness struct {
 	mu      sync.Mutex
 	changes []Change
 	actions []string
+	pushing func() // called right before a change is sent
 }
 
 func newServer(t *testing.T, files map[string]string) *testserver.Server {
@@ -1275,9 +1276,13 @@ func (h *harness) start() {
 	}
 	cfg.Action = func(action string, args ...any) {
 		h.mu.Lock()
-		defer h.mu.Unlock()
+		pushing := h.pushing
 		if action == "connect" {
 			h.actions = append(h.actions, fmt.Sprintf("full=%v", args[1]))
+		}
+		h.mu.Unlock()
+		if action == "push" && pushing != nil {
+			pushing()
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

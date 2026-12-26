@@ -218,6 +218,16 @@ func deletionOrder(paths map[string]bool) []string {
 
 // run goes through all steps. There is a report even when it returns an error.
 func run(ctx context.Context, opts options) (*Report, error) {
+	return runScript(ctx, opts, steps, func(s *script) error {
+		if !s.sameListing {
+			return errors.New("the final listing differs from the first one, see step 14 in the report")
+		}
+		return nil
+	})
+}
+
+// runScript goes through the given steps. check is for a run that came to its end.
+func runScript(ctx context.Context, opts options, steps []step, check func(*script) error) (*Report, error) {
 	p, err := newProber(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -228,7 +238,7 @@ func run(ctx context.Context, opts options) (*Report, error) {
 		return nil, err
 	}
 	p.script.id = hex.EncodeToString(id)
-	p.report = newReport(p.script.id, p.started, p.opts.Idle)
+	p.report = newReport(p.script.id, p.started, p.opts.Idle, steps)
 
 	err = p.guard(func() {
 		for i, step := range steps {
@@ -256,8 +266,8 @@ func run(ctx context.Context, opts options) (*Report, error) {
 	if err == nil && len(p.report.Remaining) != 0 {
 		err = errors.New("some paths of the probe probably still exist")
 	}
-	if err == nil && !p.script.sameListing {
-		err = errors.New("the final listing differs from the first one, see step 14 in the report")
+	if err == nil {
+		err = check(&p.script)
 	}
 	return p.report, err
 }

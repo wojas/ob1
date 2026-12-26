@@ -71,6 +71,31 @@ go build -o ob1-probe ./cmd/ob1-probe
 - The transcript and the report contain paths and device names of the vault. Do not
   commit them.
 
+## The folder probe
+
+`ob1-probe folder` answers question 14 of 2026-12-26: what happens to a note when the folder
+that has it is deleted. It has not been run against the real server yet.
+
+```sh
+./ob1-probe folder <vault-dir> --transcript folder.jsonl --report folder.md
+```
+
+1. Connect A with `initial:true`.
+2. A creates a folder and uploads a 1 KB note into it.
+3. A deletes the folder only. Record the reply, and every event that follows.
+4. Connect B with `initial:true`. Is the folder in the new listing, and the note?
+5. B deletes what is left, the note first, while A is still connected.
+
+- The safeguards are those of `run`: the vault name, the prefix of the paths, new files only,
+  and a stop at the first unexpected error. A refused or closed connection in step 3 is a
+  finding, and the run goes on.
+- The limits in the code are 2 connections, 20 messages, 4 KiB of file bodies and 3 minutes.
+  Expected are 2 connections, 1 KiB, less than half a minute, and 7 messages if the note
+  stays, 6 if it is deleted too, or 8 if the folder stays as well.
+- With 2 connections in total, B can either watch the deletion or make a new listing. It makes
+  the listing. The events of the deletion are those that A receives: the server sends each
+  event to all connections, also to the one that caused it.
+
 ## After the probe
 
 - Record each answer in `spec/open-questions.md` and adjust the engine and the

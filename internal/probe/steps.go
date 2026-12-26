@@ -31,6 +31,7 @@ const (
 	qCancel    = "2026-12-26 no. 9"
 	qRenameAPI = "2026-12-26 no. 11"
 	qHistory   = "2026-12-26 no. 13"
+	qFolder    = "2026-12-26 no. 14"
 )
 
 // script is what the steps remember for each other.
@@ -90,7 +91,7 @@ func init() { // a variable that refers to its own users needs this
 // do without a new listing.
 const maxConnections = 7
 
-func plan(idle time.Duration) string {
+func describe(steps []step) string {
 	var out strings.Builder
 	out.WriteString("Steps, and the connections they open:\n\n")
 	for i, step := range steps {
@@ -99,6 +100,12 @@ func plan(idle time.Duration) string {
 			fmt.Fprintf(&out, "       opens %s\n", step.connects)
 		}
 	}
+	return out.String()
+}
+
+func plan(idle time.Duration) string {
+	var out strings.Builder
+	out.WriteString(describe(steps))
 	l := defaultLimits
 	fmt.Fprintf(&out, `
 Expected: %d connections, or %d if the server closes B after the error of step 7;

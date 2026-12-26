@@ -63,45 +63,14 @@ and lists the paths that probably still exist. It does not delete them; use
 "ob1-probe cleanup" for that.`,
 		Example: "  ob1-probe run ~/test-vault --transcript probe.jsonl --report probe.md",
 		Args:    cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) (err error) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if idle <= 0 || idle >= limits.Duration {
 				return fmt.Errorf("--idle must be positive and less than %s", limits.Duration)
 			}
-			jsonPath := strings.TrimSuffix(reportPath, filepath.Ext(reportPath)) + ".json"
-			if jsonPath == reportPath {
-				return errors.New("--report must not end in .json, that name is for the same facts as JSON")
-			}
-			opts, err := load(args[0], cmd, limits, pace)
-			if err != nil {
-				return err
-			}
-			files, err := createFiles(transcriptPath, reportPath, jsonPath)
-			if err != nil {
-				return err
-			}
-			defer func() {
-				for _, file := range files {
-					err = errors.Join(err, file.Close())
-				}
-			}()
-
-			opts.Idle, opts.Transcript = idle, files[0]
-			report, runErr := run(cmd.Context(), opts)
-			if report == nil {
-				return runErr
-			}
-			body, err := report.json()
-			if err == nil {
-				_, err = files[2].Write(append(body, '\n'))
-			}
-			_, writeErr := io.WriteString(files[1], report.markdown())
-			if len(report.Remaining) != 0 {
-				fmt.Fprintln(cmd.ErrOrStderr(), "These paths probably still exist, use \"ob1-probe cleanup\" to delete them:")
-				for _, path := range report.Remaining {
-					fmt.Fprintln(cmd.ErrOrStderr(), "  "+path)
-				}
-			}
-			return errors.Join(runErr, err, writeErr)
+			return runWithFiles(cmd, args[0], transcriptPath, reportPath, limits, pace, func(opts options) (*Report, error) {
+				opts.Idle = idle
+				return run(cmd.Context(), opts)
+			})
 		},
 	}
 	runCommand.Flags().StringVar(&transcriptPath, "transcript", "", "write the messages to this new file")
@@ -109,6 +78,33 @@ and lists the paths that probably still exist. It does not delete them; use
 	runCommand.Flags().DurationVar(&idle, "idle", defaultIdle, "how long A is silent in step 13")
 	_ = runCommand.MarkFlagRequired("transcript")
 	_ = runCommand.MarkFlagRequired("report")
+
+	var folderTranscript, folderReport string
+	folderCommand := &cobra.Command{
+		Use:   "folder <vault-dir> --transcript FILE --report FILE",
+		Short: "Find out what happens when a folder with a note in it is deleted",
+		Long: fmt.Sprintf(`Find out what happens to a note when the folder that has it is deleted.
+
+%s
+Hard limits: %d connections, %d messages sent, %d KiB of file bodies uploaded, %s of run
+time. Expected: %d connections, 6 to 8 messages, 1 KiB, and less than half a minute.
+
+The vault must be called exactly %q, and only paths that start with %q are changed. A
+refusal of the delete is a finding and does not end the run; every other error does.
+The files are those of "ob1-probe run", and none of them may exist yet. After an aborted run,
+use "ob1-probe cleanup".`, describe(folderSteps), folderLimits.Connections, folderLimits.Messages, folderLimits.UploadBytes>>10, folderLimits.Duration, folderLimits.Connections, VaultName, PathPrefix),
+		Example: "  ob1-probe folder ~/test-vault --transcript folder.jsonl --report folder.md",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runWithFiles(cmd, args[0], folderTranscript, folderReport, folderLimits, pace, func(opts options) (*Report, error) {
+				return runFolder(cmd.Context(), opts)
+			})
+		},
+	}
+	folderCommand.Flags().StringVar(&folderTranscript, "transcript", "", "write the messages to this new file")
+	folderCommand.Flags().StringVar(&folderReport, "report", "", "write the report to this new file, and as JSON next to it")
+	_ = folderCommand.MarkFlagRequired("transcript")
+	_ = folderCommand.MarkFlagRequired("report")
 
 	var cleanupTranscript string
 	cleanupCommand := &cobra.Command{
@@ -141,8 +137,47 @@ transcript file must not exist yet.`,
 	cleanupCommand.Flags().StringVar(&cleanupTranscript, "transcript", "", "write the messages to this new file")
 	_ = cleanupCommand.MarkFlagRequired("transcript")
 
-	root.AddCommand(planCommand, runCommand, cleanupCommand)
+	root.AddCommand(planCommand, runCommand, folderCommand, cleanupCommand)
 	return root
+}
+
+// runWithFiles runs a script and writes its transcript and its report.
+func runWithFiles(cmd *cobra.Command, dir string, transcriptPath string, reportPath string, limits limits, pace pace, run func(options) (*Report, error)) (err error) {
+	jsonPath := strings.TrimSuffix(reportPath, filepath.Ext(reportPath)) + ".json"
+	if jsonPath == reportPath {
+		return errors.New("--report must not end in .json, that name is for the same facts as JSON")
+	}
+	opts, err := load(dir, cmd, limits, pace)
+	if err != nil {
+		return err
+	}
+	files, err := createFiles(transcriptPath, reportPath, jsonPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		for _, file := range files {
+			err = errors.Join(err, file.Close())
+		}
+	}()
+
+	opts.Transcript = files[0]
+	report, runErr := run(opts)
+	if report == nil {
+		return runErr
+	}
+	body, err := report.json()
+	if err == nil {
+		_, err = files[2].Write(append(body, '\n'))
+	}
+	_, writeErr := io.WriteString(files[1], report.markdown())
+	if len(report.Remaining) != 0 {
+		fmt.Fprintln(cmd.ErrOrStderr(), "These paths probably still exist, use \"ob1-probe cleanup\" to delete them:")
+		for _, path := range report.Remaining {
+			fmt.Fprintln(cmd.ErrOrStderr(), "  "+path)
+		}
+	}
+	return errors.Join(runErr, err, writeErr)
 }
 
 // load reads the vault configuration and the token, as the commands of ob1 do. It
