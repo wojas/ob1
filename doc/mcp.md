@@ -107,6 +107,7 @@ is an example of what you can add: when to change notes, and how to report that.
   moment, and that this version was replaced. It is in the version history of the note in
   Obsidian. For `append_to_note` and `edit_note`, the server first tries to make the change again
   on top of that version, and then says `merged_with_concurrent_change`.
+- A key that was used over REST is refused by the tools, and the reverse.
 - With an `idempotency_key`, the same call can be repeated after an unknown outcome. It is refused
   if the note was changed since and it cannot be told whether the first call was stored, and also
   if the key cannot be recorded. Nothing is changed then.

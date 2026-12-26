@@ -232,6 +232,9 @@ func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opt
 	if err != nil {
 		return syncengine.AppendResult{}, err
 	}
+	if need == NeedText {
+		opts.Rule = "text"
+	}
 	opts.Accept = func(body []byte, exists bool) error {
 		switch {
 		case len(text) == 0 && exists:

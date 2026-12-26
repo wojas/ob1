@@ -794,6 +794,19 @@ func TestNoToolLeavesANoteWithoutText(t *testing.T) {
 	h.requireContents(map[string]string{"a.md": "alpha\n\n", "blank.md": " \n", "empty.md": "x", "more.md": "\nmore"})
 }
 
+// What REST has recorded for a key does not count for the tools, which demand more.
+func TestAKeyOfRESTDoesNotLeaveANoteWithoutText(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "blank.md": []byte(" ")})
+	c := h.mcp()
+	h.edit("a.md", "alpha", " ", "Idempotency-Key", "e").require(t, http.StatusOK)
+	h.post("/api/append/blank.md", "\n", "Idempotency-Key", "a").require(t, http.StatusOK)
+	c.refused("edit_note", args{"path": "a.md", "old": "alpha", "new": " ", "idempotency_key": "e"}, "another call", "Nothing was changed")
+	c.refused("append_to_note", args{"path": "blank.md", "text": "\n", "idempotency_key": "a"}, "another call", "Nothing was changed")
+	h.edit("a.md", "alpha", " ", "Idempotency-Key", "e").require(t, http.StatusOK, `"repeated": true`)
+	h.post("/api/append/blank.md", "\n", "Idempotency-Key", "a").require(t, http.StatusOK, `"repeated": true`)
+	h.requireContents(map[string]string{"a.md": " ", "blank.md": " \n\n"})
+}
+
 func TestReadNoteThatIsNotText(t *testing.T) {
 	png := "\x89PNG\r\n\x1a\n\x00\x00"
 	files := map[string][]byte{

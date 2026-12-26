@@ -31,6 +31,9 @@ type AppendOptions struct {
 	// Accept can refuse what the file would have after the append. exists says whether
 	// there is a file already. Nil accepts everything.
 	Accept func(body []byte, exists bool) error
+	// Rule names what Accept demands, as one word. A call with the same Key and another Rule
+	// is another request.
+	Rule string
 }
 
 // AppendResult describes a version that the server has stored.
@@ -68,7 +71,8 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 	defer e.endWrite()
 	defer func() { err = e.withCreated(err) }()
 
-	request := vaultcrypto.PlaintextHash([]byte(strconv.Quote(path) + fmt.Sprint(opts.NoNewline, opts.MustExist) + string(text)))
+	// Without a Rule, this is what earlier versions recorded.
+	request := vaultcrypto.PlaintextHash([]byte(opts.Rule + strconv.Quote(path) + fmt.Sprint(opts.NoNewline, opts.MustExist) + string(text)))
 	var earlier *KeyRecord
 	if opts.Key != "" {
 		var err error

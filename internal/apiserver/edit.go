@@ -256,7 +256,12 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		return EditResult{}, ctx.Err()
 	}
 
-	request := vaultcrypto.PlaintextHash(fmt.Appendf(nil, "%q %q %q %v", vaultPath, old, new, opts.Need == NeedNothing))
+	arguments := fmt.Appendf(nil, "%q %q %q %v", vaultPath, old, new, opts.Need == NeedNothing)
+	if opts.Need == NeedText {
+		// Or the record of a REST request could stand for a result that is not allowed here.
+		arguments = append(arguments, " text"...)
+	}
+	request := vaultcrypto.PlaintextHash(arguments)
 	keys := m.engine.Keys()
 	var earlier *syncengine.KeyRecord
 	if opts.Key != "" {
