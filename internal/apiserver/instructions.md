@@ -1,164 +1,148 @@
 # ob1 Safe Notes API: guide for agents
 
-This API reads, searches and changes the notes of an Obsidian vault. It keeps a local
-copy of the vault, the mirror, in sync with Obsidian Sync, and refuses to overwrite a
-version that you have not seen. The notes are real and valuable. Read this text before
-the first request of a session; `GET /api` returns it.
-
-- Send `Authorization: Bearer <token>` with every request. Get the token from the operator
-  or the environment.
-- Never read or touch anything in a `.ob1/` directory. It holds credentials and state.
-- Errors are JSON with `error` and `hint`. The hint is your next step. With `503` there is
-  also `retry_after_seconds`.
+Read, search and change the notes of an Obsidian vault. The notes are real and valuable.
+Get the URL and the token from the operator or the environment. Never read or touch a
+`.ob1/` directory: it holds credentials. Start every script with this:
 
 ```sh
-api() { curl -sS -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" "$@"; }
-base=http://127.0.0.1:27123   # from the operator
+set -eu
+base=$OB1_SAFE_NOTES_URL/api   # such as http://127.0.0.1:27123/api
+api() { curl -sS --fail-with-body -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" "$@"; }
 ```
-
-## Requests
-
-| Request | Effect |
-|---|---|
-| `GET /api/notes/<path>` | The bytes of a file, or the direct children of a folder as JSON. `GET /api/notes` lists the root. |
-| `GET /api/list?regexp=<re>` | Every file and folder, or those whose path matches a Go regexp. `ignore_case=true` ignores letter case, `path=<folder>` lists only what is inside that folder. |
-| `GET /api/ripgrep?q=<re>` | Search in the text, see below. |
-| `PUT /api/notes/<path>` | Create or replace a file with the request body. |
-| `POST /api/append/<path>` | Add text at the end of a file. |
-| `POST /api/edit/<path>` | Replace a piece of text in a file: `{"old": "...", "new": "..."}`. |
-| `POST /api/rename` | Rename or move a file. |
-| `DELETE /api/notes/<path>` | Delete a file, or an empty folder. |
-| `GET /api/status` | Details of the synchronization. |
-
-Not possible: creating or renaming folders (a file creates its folders), paths
-with `.ob1`, ripgrep flags, and shell commands. Do not work around that.
-
-## Paths
-
-- Relative to the vault, with slashes, percent-encoded in URLs: `projects/My%20note.md`.
-  No leading slash in JSON, no `.`, `..` or empty segments, no backslashes.
-- Letter case matters. Use paths exactly as listings, search results and the header
-  `X-Ob1-Path` of a `GET` show them. That header is percent-encoded, so it can be put into
-  a URL as it is.
-- A write returns `409` if only a file exists whose name differs in letter case or in the
-  Unicode form of an accent. The hint has its path.
-- Dot folders such as `.obsidian/` can be read and written. That affects the apps, so
-  change them only when asked.
-
-## Is the copy current?
-
-Every reply has `X-Ob1-Sync-State`, and `X-Ob1-Last-Sync` with the time of the last sync.
-`GET /api/status` has the reason, but you need not call it before each request.
-
-| State | Meaning |
-|---|---|
-| `live` | Up to date. |
-| `syncing`, `offline` | A recent change can be missing. Reading works. Writing can return `503`. |
-| `stale` | No sync for minutes or longer. Reading works; tell the user when age matters. No writing. |
-| `mirror_error` | The copy cannot be updated, for example because the disk is full or not mounted. Reading returns old texts. Tell the operator, and do not write until it is solved. |
-| `auth_rejected` | Tell the operator to run `ob1 login` and restart the API. Do not keep trying to write. |
-
-If `mirror.readable` in `GET /api/status` is `true`, you may also read the files in the
-folder `mirror.path` with `cat`, `rg` and the like. Never create, change, move or delete
-anything there: it does not reach the vault, is undone, and is reported to the operator.
-Files in `mirror.collisions` are missing there. If it is `false`, stay out of that path.
-
-## Changing a note
-
-A `GET` returns the header `ETag`, which stands for exactly that text. `If-Match` accepts
-it with or without quotes, and also the `etag` of listings and replies.
 
 ```sh
-api -D headers -o note.md "$base/api/notes/projects/plan.md"      # read, keep the ETag
-api -X PUT -H "If-Match: $etag" --data-binary @note.md "$base/api/notes/projects/plan.md"
-api -X PUT -H "If-None-Match: *" --data-binary @new.md "$base/api/notes/projects/new.md"
-api -X DELETE -H "If-Match: $etag" "$base/api/notes/projects/old.md"
+# Find a note by name, and search in the text
+api -G "$base/list" -d ignore_case=true --data-urlencode 'regexp=garden' | jq -r '.error // .entries[].path'
+api -G "$base/ripgrep" -d ignore_case=true --data-urlencode 'q=call (Ann|Bob)'
+# Read. In URLs, paths are percent-encoded
+api "$base/notes/projects/My%20plan.md"
+# Change a piece of text. "old" must be in the note exactly once
+jq -n --arg old '- [ ] call Ann' --arg new '- [x] call Ann' '$ARGS.named' |
+  api --data-binary @- "$base/edit/projects/My%20plan.md"
+# Add text at the end, on a new line. Creates the note if needed
+key='2026-12-27 14:05 called Ann'   # another one for each text, the same to repeat it
+printf '%s\n' '- 14:05 called Ann' |
+  api -H "Idempotency-Key: $key" --data-binary @- "$base/append/daily/2026-12-27.md"
+# Create a note, but never replace one
+printf '%s\n' '# Seeds' '' 'Buy beans.' |
+  api -X PUT -H 'If-None-Match: *' --data-binary @- "$base/notes/projects/seeds.md"
 ```
 
-- An existing file needs `If-Match` with the ETag of the text that your change is based
-  on. Never take a new ETag without reading the new text.
-- `If-None-Match: *` creates a file, and returns `412` if it exists.
-- An empty body is refused with `400` for a file that is not empty. `?empty=true` empties it.
-- The reply to a `PUT` has the new `ETag` for your next change.
-- Another device can still change a note in the same moment as you. After writing to a
-  note that somebody is editing, `GET` it again and check.
+**A refused request** makes `api` fail and prints JSON with `error` and `hint`. The hint is
+your next step. With `-o FILE`, that JSON is in the file: a body is a note only if the
+command succeeded, so never send it back after a failure.
 
-## Append
+- `4xx`: the request was refused. Do what the hint says.
+- `503`: nothing was changed. Wait `retry_after_seconds`, then send the same request again.
+- `502`, `504`: the change may or may not be stored. Wait ten seconds. Append and edit with
+  an `Idempotency-Key`: repeat the same request. Everything else: `GET` the note first.
 
-For logs, daily notes and lists. No `GET` and no ETag needed.
+## Other requests, and paths
 
-```sh
-api -X POST -H "Idempotency-Key: $(uuidgen)" --data-binary $'- 14:05 called Ann\n' "$base/api/append/daily/2026-12-27.md"
-```
+`GET /api/notes/<folder>` returns the direct children of a folder as JSON, `GET /api/notes`
+those of the root, and `GET /api/list?path=<folder>` everything in a folder. `regexp` of
+`/api/list` has Go syntax; without parameters, it returns the whole vault. `PUT`, `DELETE` and
+`POST /api/rename` are explained below.
 
-- Your text starts on a new line. `?newline=none` adds it right after the last character.
-- The file is created if it does not exist. `?must_exist=true` prevents that.
-- With an `Idempotency-Key`, you can repeat the same request after a failure, and the text
-  appears once. Use a new key for each text. Keys are forgotten when the API restarts.
-  A `409` can mean that the note was changed, deleted or renamed in the meantime: look for
-  your text first, as the hint says.
-- Text files only.
+Not possible: creating or renaming folders (a file creates its folders), paths with `.ob1`,
+ripgrep flags. Do not work around that.
 
-## Rename
-
-```sh
-api -X POST -H "If-Match: $etag" -d '{"from": "inbox/idea.md", "to": "projects/idea.md"}' "$base/api/rename"
-```
-
-- `$etag` is that of the source. The target must not exist. Files only; for a folder, rename
-  its files one by one.
-- Links such as `[[idea]]` or `[x](inbox/idea.md)` in other notes are not changed. Search for
-  them and fix them if the name or a linked path changes.
-- Obsidian Sync records the rename, but keeps the earlier versions under the old name. So
-  rename only when asked. Do not copy and delete instead: then nothing links the new note to
-  its earlier versions.
-- If it fails halfway, `paths` in the error says which of the two exist. Nothing is lost.
-  Send the same request again with `"resume": true` in the JSON to complete it. That deletes
-  the source if the target has the same text, so never send it for any other reason.
+Paths are relative to the vault, without `.`, `..`, empty segments or backslashes. Use them
+exactly as listings show them: a write to one that differs only in letter case or accents
+returns `409`. Change dot folders such as `.obsidian/` only when asked: that affects the apps.
 
 ## Search
-
-```sh
-search() { api -G "$base/api/ripgrep" "$@"; }
-search --data-urlencode 'q=budget 202[67]' -d ignore_case=true -d context=2
-search --data-urlencode 'q=TODO (urgent)' -d fixed=true --data-urlencode 'path=projects'
-search -d q=invoice -d files_only=true --data-urlencode 'glob=!archive/**'
-# Front matter with "status: done", wherever it is between the two --- lines:
-search -d multiline=true -d files_only=true --data-urlencode 'q=\A---\n([^-\n].*\n|-[^-\n].*\n)*status: *done'
-```
 
 | Parameter | Meaning |
 |---|---|
 | `q` | Rust regular expression, no look-around. Required. |
-| `path` | Search in this folder or file only. |
-| `glob` | Only matching files, or without them if it starts with `!`. Repeatable. `projects/**`, `*.canvas`. |
+| `path`, `glob` | Only this folder or file; only matching files, or with `!` all others (repeatable). |
 | `files_only=true` | Only the paths. |
-| `all=true` | All text files instead of only Markdown. |
-| `hidden=true` | Also dot folders such as `.obsidian/`. |
-| `ignore_case`, `fixed`, `word`, `multiline` | `=true`: ignore letter case, literal text, whole words, matches across lines. |
-| `context=0..5` | Lines around each match, marked with `context: true`. |
+| `all=true`, `hidden=true` | Also files that are not Markdown; also dot folders. |
+| `ignore_case`, `fixed`, `word`, `multiline` | `=true`: ignore case, literal text, whole words, matches across lines. |
+| `context=0..5` | Lines around each match, with `context: true`. |
 | `limit=1..1000` | Matches in all files together, 100 by default. |
-| `max_count=1..1000` | Matching lines from each file. `truncated` does not tell if this left some out. |
+| `max_count=1..1000` | Matching lines from each file; `truncated` is not set for the rest. |
 
-Always look at `truncated` and `warnings`: with `truncated: true` there is more than you
-see, so narrow the search, and `warnings` names files that were not searched. A `503` says
-nothing about matches: wait for `Retry-After` and search again.
+Always look at `truncated` (there is more: narrow the search) and `warnings` (files that
+were not searched).
 
-## When something fails
+```sh
+api -G "$base/ripgrep" --data-urlencode 'q=TODO (urgent)' -d fixed=true -d path=projects --data-urlencode 'glob=!**/old/**'
+# Front matter with "status: done", wherever it is between the two --- lines:
+api -G "$base/ripgrep" -d multiline=true -d files_only=true --data-urlencode 'q=\A---\n([^-\n].*\n|-[^-\n].*\n)*status: *done'
+```
 
-| Status | What to do |
+## Edit and append
+
+- Edit compares exact bytes, without patterns; spaces and case count. A note with `\r\n` line
+  ends needs them in `old` and `new`. `409` has the number of `occurrences`: for 0 read the
+  note again, for more include more of the text around it. `"new": ""` deletes the text.
+- Append: `?newline=none` adds no line break before the text, `?must_exist=true` never creates
+  the note.
+- Both work on the newest version, so they need no ETag. Text files only.
+- Keys are forgotten when the API restarts. After a `409` for a repeated key, look for your
+  text first: the note was changed, deleted or renamed in the meantime.
+
+## Replace, rename, delete
+
+These need the ETag of the version that you have read, in `If-Match`. Never take a new ETag
+without reading the new text. The JSON replies and listings have it as `etag`.
+
+```sh
+path=$(jq -rn --arg p 'projects/My plan.md' '$p|@uri')   # percent-encoded
+api -D headers -o plan.md "$base/notes/$path"
+etag=$(tr -d '\r' < headers | awk 'tolower($1) == "x-ob1-etag:" { print $2 }')
+cp plan.md before.md
+# ... change plan.md, then:
+api -X PUT -H "If-Match: $etag" --data-binary @plan.md "$base/notes/$path"
+```
+
+After `412`, the note has changed. `GET` it to `theirs.md` with its new ETag, merge with
+`git merge-file plan.md before.md theirs.md`, resolve all conflict markers, and `PUT` with
+the new ETag. If that `GET` returns `404`, the note was deleted or renamed: look for it, and do
+not create it again. For a delete or rename, check that you still want it.
+
+- An empty body is refused for a file that is not empty; `?empty=true` empties it.
+- Another device can change a note in the same moment. After replacing one that somebody is
+  editing, `GET` it again and check.
+
+```sh
+# Only after reading the note:
+etag=$(api "$base/notes/inbox" | jq -r '.entries[] | select(.name == "idea.md").etag')
+api -H "If-Match: $etag" -d '{"from": "inbox/idea.md", "to": "projects/idea.md"}' "$base/rename"
+api -X DELETE -H "If-Match: $etag" "$base/notes/projects/idea.md"
+api -X DELETE "$base/notes/inbox"   # an empty folder; it has no ETag
+```
+
+- Rename only when asked: links in other notes are not changed (search for them), and the
+  earlier versions stay under the old name. Do not copy and delete instead.
+- The target must not exist. For a folder, rename its files one by one.
+- If a rename fails halfway, nothing is lost, and `paths` says what exists. Only then send it
+  again with `"resume": true`, which deletes the source if the target has the same text.
+
+## Is the copy current?
+
+Reads come from a local copy, the mirror. Every reply has the headers `X-Ob1-Sync-State` and
+`X-Ob1-Last-Sync`; `GET /api/status` has the reason.
+
+| State | Meaning |
 |---|---|
-| `400` | Fix the request as the hint says. |
-| `401` | The token is missing or wrong. Ask the operator. |
-| `404` | Look for the path with `GET /api/list`. |
-| `409` | The path is a folder, exists, or is spelled differently; or a rename or append needs a look at the file. Follow the hint. |
-| `412` | The note has changed. `GET` it, merge your change into the new text, and retry with the new ETag. For a delete or rename, check that you still want it. If the `GET` returns `404`, the note was deleted or renamed: look for it, and do not create it again at the old path unless you mean to. |
-| `413` | More than 64 MiB, or too large for the sync server. Nothing was sent. |
-| `428` | Add `If-Match` from a `GET`. |
-| `503` on a read | The file is not downloaded yet, or "initial sync in progress". It does not mean that the file is missing. Wait for `Retry-After`, and do not write the file before a `GET` succeeds. |
-| `503` on a write | Nothing was changed. Wait for `Retry-After` and send the same request again. |
-| `502`, `504` | The write may or may not be stored. Wait ten seconds. Append with a key: send the same request again. Rename: the same, with `"resume": true`. Everything else: `GET` the file, and write again only if your change is not there. |
-| `500` | The sync server refused the change, or something is wrong. Read the file before you try again, and tell the operator if it repeats. |
+| `live` | Up to date. |
+| `syncing`, `offline` | A recent change can be missing. Writing can return `503`. |
+| `stale` | No sync for minutes or longer. No writing. Tell the user when age matters. |
+| `mirror_error` | Reads return old texts. Tell the operator, and do not write until it is solved. |
+| `auth_rejected` | No writing. The operator has to run `ob1 login` and restart the API. |
 
-`"mirror": "pending"` in the reply to a write means that it is stored, but that reads show
-it a little later. Do not send it again.
+**The files in the mirror folder are for reading only.** A change there never reaches the
+vault and is undone. Read there only if `mirror.readable` in the status is `true`. Files in
+`mirror.collisions` are missing.
+
+## Other replies
+
+- `401`: ask the operator for the right token. `404`: look for the path with `GET /api/list`.
+- `413`: more than 64 MiB, or too large for the sync server. Nothing was sent.
+- `503` on a read: not downloaded yet. It does not mean that the file is missing. Do not write
+  it before a `GET` succeeds.
+- `500`: read the file before you try again, and tell the operator if it repeats.
+- `"mirror": "pending"` after a write: stored, but reads show it later. Do not send it again.

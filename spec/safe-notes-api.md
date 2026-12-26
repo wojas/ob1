@@ -455,7 +455,9 @@ unavailable.
 Returns `text/markdown` agent instructions, the same text as
 `doc/safe-notes-api-agent-guide.md`. An agent that reads only this must be able to use the
 API correctly, so it explains auth, freshness, ETags, append, rename, search with
-examples, recovery per status code, path constraints, and what is not possible.
+examples, recovery per status code, path constraints, and what is not possible. The first 40
+lines are enough for finding, reading, editing, appending to and creating notes. A test runs
+all of its examples with `sh`.
 
 ### `GET /api/notes`
 
