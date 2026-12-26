@@ -34,6 +34,10 @@ the commands.
 
 - A change prints one line, such as `saved: PATH`, and exits with 0. Everything else prints
   `FAILED` with the hint of the API, and exits with 1, or with 2 for wrong arguments.
+- If the operator limits the changes, one outside of the allowed folders prints `FAILED 403`
+  and the folders that are allowed. It is not tried again.
+- After a change, a `WARNING` says if files were changed directly in the mirror folder in the
+  last 24 hours. Those changes were undone.
 - After `503`, when nothing was changed, it waits as long as the API says, if that is at most
   20 seconds, and tries again, up to 4 times in all.
 - `append` and `replace` repeat a request with an unknown outcome once, with the same

@@ -23,10 +23,13 @@ that refuses to overwrite what somebody else has just written.
 - `note replace` needs text that is in the note exactly once. Include more around it if not.
 - `FAILED` means that nothing was stored, unless it says that this is not known. Read the hint
   and follow it. Never say that something is saved without the line that confirms it.
+- `FAILED 403` means that the user does not let you change that note. Do not try it again, and
+  do not look for another way. Tell the user, or use a folder that the hint names.
 - If `note save` says that somebody changed the note, read the merged file, resolve conflict
   markers without dropping their text, and save again.
 - Move or delete notes only when the user asks. Links to a moved note are not updated: find
   them with `note grep`.
 - `INCOMPLETE` after a search means that there is more. Search for something narrower.
-- Never change files in a folder with a copy of the notes: that is undone, and never reaches the
-  user. Never open a `.ob1` folder. If `note` does not work, tell the user.
+- Never change files in a folder with a copy of the notes, and never change its modes: that is
+  undone, and never reaches the user. A `WARNING` about files that were changed directly says
+  that this has happened. If it was you, make the change again with `note`. Never open a `.ob1` folder. If `note` does not work, tell the user.

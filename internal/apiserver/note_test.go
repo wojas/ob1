@@ -28,8 +28,15 @@ func newNoteCommand(t *testing.T, files map[string][]byte) *noteCommand {
 	requireRipgrep(t)
 	h := newAPIHarness(t, files)
 	config := filepath.Join(t.TempDir(), "ob1-api.env")
-	requireNoError(t, os.WriteFile(config, []byte("OB1_SAFE_NOTES_URL="+h.httpServer.URL+"\nOB1_SAFE_NOTES_TOKEN="+testAPIToken+"\n"), 0o600))
-	return &noteCommand{h, config}
+	n := &noteCommand{h, config}
+	n.setup()
+	return n
+}
+
+// setup writes the configuration, which has another URL after a restart of the API.
+func (n *noteCommand) setup() {
+	n.h.t.Helper()
+	requireNoError(n.h.t, os.WriteFile(n.config, []byte("OB1_SAFE_NOTES_URL="+n.h.httpServer.URL+"\nOB1_SAFE_NOTES_TOKEN="+testAPIToken+"\n"), 0o600))
 }
 
 func (n *noteCommand) run(input string, args ...string) (stdout string, stderr string, err error) {
@@ -107,6 +114,56 @@ func TestNoteCommands(t *testing.T) {
 	requireNoError(t, os.Chmod(n.config, 0o644))
 	n.fails("chmod 600", "", "cat", plan)
 	n.h.requireContents(want)
+}
+
+func TestNoteWithAWriteLimit(t *testing.T) {
+	n := newNoteCommand(t, map[string][]byte{"a.md": []byte("a\n"), "in/b.md": []byte("b\n")})
+	file := strings.TrimSpace(n.ok("", "", "edit", "a.md"))
+	requireNoError(t, os.WriteFile(file, []byte("x\n"), 0o600))
+	changes := [][]string{
+		{"append", "a.md"}, {"new", "new.md", "-"}, {"replace", "a.md", "a", "x"}, {"save", file},
+		{"mv", "a.md", "in/a.md"}, {"mv", "in/b.md", "b.md"}, {"rm", "a.md"}, {"rm", "in"},
+	}
+	for _, readOnly := range []bool{true, false} {
+		want := "FAILED 403: the API is read-only\n"
+		if readOnly {
+			n.h.limitWrites(true)
+		} else {
+			n.h.limitWrites(false, "in")
+			want = "FAILED 403: the API may not change "
+		}
+		n.setup()
+		for _, args := range changes {
+			n.fails(want, "text\n", args...)
+		}
+	}
+	n.fails(`files inside "in/"`, "text\n", "append", "a.md")
+	n.ok("replaced: ", "", "replace", "in/b.md", "b", "c")
+	n.h.requireContents(map[string]string{"a.md": "a\n", "in/b.md": "c\n"})
+}
+
+func TestNoteWarnsOfRejectedChanges(t *testing.T) {
+	n := newNoteCommand(t, map[string][]byte{"a.md": []byte("a\n"), "b.md": []byte("b\n")})
+	const warning = "WARNING: "
+	if _, stderr, err := n.run("text\n", "append", "b.md"); err != nil || stderr != "" {
+		t.Fatalf("%v: %s", err, stderr)
+	}
+	n.h.tamper("a.md", "direct\n")
+	for _, args := range [][]string{{"replace", "a.md", "a", "aa"}, {"append", "a.md"}, {"mv", "a.md", "c.md"}, {"rm", "c.md"}} {
+		stdout, stderr, err := n.run("text\n", args...)
+		if err != nil || stdout == "" || strings.Count(stderr, warning) != 1 || !strings.Contains(stderr, "directly in the mirror folder") {
+			t.Errorf("note %q: %v\n%s%s", args, err, stdout, stderr)
+		}
+	}
+	// A refused change says both.
+	n.fails("FAILED 409", "", "replace", "b.md", "none", "x")
+	n.fails(warning, "", "replace", "b.md", "none", "x")
+	// Reading says nothing.
+	for _, args := range [][]string{{"cat", "b.md"}, {"find", "b"}, {"grep", "text"}} {
+		if _, stderr, err := n.run("", args...); err != nil || stderr != "" {
+			t.Errorf("note %q: %v\n%s", args, err, stderr)
+		}
+	}
 }
 
 func TestNoteSaveMergesWhatOthersWrote(t *testing.T) {
