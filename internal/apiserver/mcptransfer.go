@@ -22,11 +22,13 @@ type downloadInput struct {
 	Folder   string   `json:"folder,omitempty" jsonschema:"everything in it; / for all"`
 	Glob     string   `json:"glob,omitempty" jsonschema:"as in find_notes"`
 	Separate bool     `json:"separate,omitempty" jsonschema:"one URL per file, at most 20"`
+	To       string   `json:"to,omitempty" jsonschema:"local file name for one path, else a local folder"`
 }
 
 type uploadInput struct {
-	Path    string `json:"path"`
-	Version string `json:"version,omitempty" jsonschema:"needed to replace a file"`
+	Path      string `json:"path"`
+	Version   string `json:"version,omitempty" jsonschema:"needed to replace a file"`
+	LocalFile string `json:"local_file,omitempty" jsonschema:"your local file, for the command"`
 }
 
 func (s *Server) addTransferTools(server *mcp.Server) {
@@ -91,13 +93,32 @@ func shellQuote(word string) string {
 	return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
 }
 
-// curlName returns options of curl for the name of a local file, which it would otherwise
-// take for a pattern or for standard input.
-func curlName(option string, name string) string {
-	if strings.HasPrefix(name, "-") || name == "." {
+// shellPath returns a word for the name of a local file or folder, which no program takes for
+// an option or for standard input. As in a shell, a first ~ is the home folder.
+func shellPath(name string) string {
+	switch {
+	case name == "~":
+		return name
+	case strings.HasPrefix(name, "~/"):
+		return "~/" + shellQuote(name[2:])
+	case strings.HasPrefix(name, "-"):
 		name = "./" + name
 	}
-	options := option + " " + shellQuote(name)
+	return shellQuote(name)
+}
+
+// checkLocalName refuses the name of a local file that cannot be in a command of one line.
+func checkLocalName(argument string, name string) error {
+	if strings.ContainsAny(name, "\n\r\x00") {
+		return errHTTP(http.StatusBadRequest, argument+" has a line break or a NUL character", "No URL was made. Give a name without them, or leave "+argument+" out and change the command yourself.")
+	}
+	return nil
+}
+
+// curlName returns options of curl for the name of a local file, which it would otherwise
+// take for a pattern.
+func curlName(option string, name string) string {
+	options := option + " " + shellPath(name)
 	if strings.ContainsAny(name, "[]{}#") {
 		options = "-g " + options
 	}
@@ -216,12 +237,15 @@ func (s *Server) validity() string {
 }
 
 func (s *Server) toolDownload(ctx context.Context, in downloadInput) (answer, error) {
+	if err := checkLocalName("to", in.To); err != nil {
+		return answer{}, err
+	}
 	files, err := s.manager.selectFiles(in)
 	if err != nil {
 		return answer{}, err
 	}
 	if len(files) > 1 && !in.Separate {
-		return s.archiveURL(ctx, files)
+		return s.archiveURL(ctx, files, in.To)
 	}
 	if len(files) > maxSeparate {
 		return answer{}, errHTTP(http.StatusBadRequest, fmt.Sprintf("%d files are too many for separate, which allows %d", len(files), maxSeparate), "No URL was made. Leave separate out to get all of them in one archive, or choose fewer files.")
@@ -235,11 +259,12 @@ func (s *Server) toolDownload(ctx context.Context, in downloadInput) (answer, er
 		return answer{}, err
 	}
 	var lines []string
-	targets := localNames(files)
+	targets := targetNames(in, files)
 	for i, file := range files {
 		command := "curl -fsS " + curlName("-o", targets[i]) + " " + shellQuote(urls[i])
-		if folder := path.Dir(targets[i]); folder != "." {
-			command = "mkdir -p " + shellQuote(folder) + " && " + command
+		// Not path.Dir, because that is another folder if there is a link before a "..".
+		if end := strings.LastIndexByte(targets[i], '/'); end > 0 && targets[i][:end] != "." {
+			command = "mkdir -p " + shellPath(targets[i][:end]) + " && " + command
 		}
 		lines = append(lines, "path: "+file.Path, "version: "+file.ETag, "type: "+contentType(file.Path), fmt.Sprintf("size: %d bytes", file.Size), "url: "+urls[i], "command: "+command)
 	}
@@ -250,18 +275,47 @@ func (s *Server) toolDownload(ctx context.Context, in downloadInput) (answer, er
 	lines = append(lines,
 		run+" in your shell within "+s.validity()+". "+secretURL,
 		"If curl fails, do not use what it saved. After error 503, wait a few seconds and run it again. After any other, the file has changed or the URL has expired: call get_download_url again.",
-		copyNote)
+		replacesNote, copyNote)
 	return answer{text: strings.Join(lines, "\n")}, nil
 }
 
 const copyNote = "What you get is a copy for reading. A change to it does not reach the vault: make changes with these tools."
 
+const replacesNote = "The command replaces local files that have the same names."
+
+// inFolder returns the name of a file in a local folder.
+func inFolder(folder string, name string) string {
+	return strings.TrimRight(folder, "/") + "/" + name
+}
+
+// targetNames returns where the commands store files that are not in an archive.
+func targetNames(in downloadInput, files []EntryDTO) []string {
+	switch {
+	case in.To == "" || in.Separate:
+		return localNames(files, in.To)
+	case in.Folder != "": // which has one file. An archive would have it at the same place.
+		return []string{inFolder(in.To, files[0].Path)}
+	}
+	// curl cannot store a file under the name of a folder.
+	if last := path.Base(in.To); strings.HasSuffix(in.To, "/") || last == "." || last == ".." || in.To == "~" {
+		return []string{inFolder(in.To, files[0].Name)}
+	}
+	return []string{in.To}
+}
+
 // localNames returns where to store the files, so that none replaces another, also if the
-// system ignores letter case or the Unicode form of names.
-func localNames(files []EntryDTO) []string {
+// system ignores letter case or the Unicode form of names. Without a folder, that is the
+// current one, or notes-copy if their own names are not enough.
+func localNames(files []EntryDTO, folder string) []string {
+	flat := func(name string) string { return name }
+	if folder != "" {
+		flat = func(name string) string { return inFolder(folder, name) }
+	} else {
+		folder = "notes-copy"
+	}
 	for _, name := range []func(i int) string{
-		func(i int) string { return files[i].Name },
-		func(i int) string { return "notes-copy/" + files[i].Path },
+		func(i int) string { return flat(files[i].Name) },
+		func(i int) string { return inFolder(folder, files[i].Path) },
 	} {
 		names := make([]string, len(files))
 		seen := map[string]bool{}
@@ -275,7 +329,7 @@ func localNames(files []EntryDTO) []string {
 	}
 	names := make([]string, len(files))
 	for i, file := range files {
-		names[i] = fmt.Sprintf("notes-copy/%d/%s", i+1, file.Name)
+		names[i] = inFolder(folder, fmt.Sprintf("%d/%s", i+1, file.Name))
 	}
 	return names
 }
@@ -305,7 +359,7 @@ func checkNames(files []EntryDTO) error {
 	return nil
 }
 
-func (s *Server) archiveURL(ctx context.Context, files []EntryDTO) (answer, error) {
+func (s *Server) archiveURL(ctx context.Context, files []EntryDTO, to string) (answer, error) {
 	var size int64
 	paths := make([]string, len(files))
 	for i, file := range files {
@@ -324,16 +378,20 @@ func (s *Server) archiveURL(ctx context.Context, files []EntryDTO) (answer, erro
 	}
 	// Not through a pipe: its status is that of tar, and some versions of tar accept an
 	// empty or shortened archive.
-	command := "curl -fsS -o notes-copy.tar " + shellQuote(urls[0]) + " && mkdir -p notes-copy && tar -xf notes-copy.tar -C notes-copy && rm notes-copy.tar"
+	folder, word := "notes-copy", "notes-copy"
+	if to != "" {
+		folder, word = to, shellPath(to)
+	}
+	command := "curl -fsS -o notes-copy.tar " + shellQuote(urls[0]) + " && mkdir -p " + word + " && tar -xf notes-copy.tar -C " + word + " && rm notes-copy.tar"
 	text := []string{
 		fmt.Sprintf("files: %d", len(files)),
 		fmt.Sprintf("size: %d bytes", size),
 		"url: " + urls[0],
 		"command: " + command,
 		"Run this in your shell within " + s.validity() + ". " + secretURL,
-		"It puts the files in the folder notes-copy, under their paths in the vault, each in its current version.",
+		"It puts the files in the folder " + folder + ", under their paths in the vault, each in its current version.",
 		"If curl fails, there is no complete archive. After error 503, wait a few seconds and run it again. After any other, a file is gone or the URL has expired: call get_download_url again.",
-		copyNote,
+		replacesNote, copyNote,
 	}
 	return answer{text: strings.Join(text, "\n")}, nil
 }
@@ -345,6 +403,9 @@ func (s *Server) toolUpload(ctx context.Context, in uploadInput) (answer, error)
 	}
 	if strings.HasSuffix(in.Path, "/") {
 		return answer{}, errHTTP(http.StatusBadRequest, "path ends with a slash", "Nothing was changed. Give the complete path of the file in the vault, with its name, such as photos/cat.jpg.")
+	}
+	if err := checkLocalName("local_file", in.LocalFile); err != nil {
+		return answer{}, err
 	}
 	if err := s.manager.engine.Available(false); err != nil {
 		return answer{}, err
@@ -369,13 +430,17 @@ func (s *Server) toolUpload(ctx context.Context, in uploadInput) (answer, error)
 	if err != nil {
 		return answer{}, err
 	}
-	command := "curl -sS --fail-with-body " + curlName("-T", name) + " " + shellQuote(urls[0])
+	local, instead := in.LocalFile, ""
+	if local == "" {
+		local, instead = name, ", with your local file instead of "+name
+	}
+	command := "curl -sS --fail-with-body " + curlName("-T", local) + " " + shellQuote(urls[0])
 	text := []string{
 		"path: " + vaultPath,
 		effect,
 		"url: " + urls[0],
 		"command: " + command,
-		"Run this in your shell within " + s.validity() + ", with your local file instead of " + name + ". It can have at most " + fmt.Sprintf("%d MiB", maxBodySize>>20) + ". " + secretURL,
+		"Run this in your shell within " + s.validity() + instead + ". The file can have at most " + fmt.Sprintf("%d MiB", maxBodySize>>20) + ". " + secretURL,
 		`It prints JSON: {"ok": true, "path": ..., "version": ..., "size": ...}. Only then is the file stored. Otherwise there is an "error", and a "hint" that says what to do. If there is no JSON at all, find out with get_download_url for this path which version is there, before you try again.`,
 		"The URL works for one upload that was stored. After that, call get_upload_url again for another one.",
 	}

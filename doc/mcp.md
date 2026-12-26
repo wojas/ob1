@@ -81,7 +81,7 @@ is an example of what you can add: when to change notes, and how to report that.
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `find_notes` | `regexp`, `folder`, `glob` | Paths of files and folders, with the size of files other than `.md`. The Go regular expression ignores letter case, and so does `glob`, which only finds files. At most 200. |
+| `find_notes` | `regexp`, `folder`, `glob`, `sizes` | Paths of files and folders, with the size of files other than `.md`, or with `sizes` of all files. The Go regular expression ignores letter case, and so does `glob`, which only finds files. At most 200. |
 | `search_notes` | `query`, `fixed`, `folder`, `glob`, `context`, `limit` | Lines of Markdown notes that match a Rust regular expression, or with `fixed` a literal text. |
 | `read_note` | `path`, `offset`, `limit` | The text and its `version`. At most 2000 lines or 64 KiB at once. |
 | `append_to_note` | `path`, `text`, `must_exist`, `idempotency_key` | Adds text on a new line at the end. Creates the note unless `must_exist` is set. |
@@ -90,8 +90,8 @@ is an example of what you can add: when to change notes, and how to report that.
 | `replace_note` | `path`, `text`, `version` | Replaces the whole text, if the note still has that version. |
 | `rename_note` | `from`, `to`, `version` | Renames or moves one file. Links in other notes are not changed. |
 | `delete_note` | `path`, `version` | Deletes a file, or without `version` an empty folder. |
-| `get_download_url` | `paths`, `folder`, `glob`, `separate` | A `curl` command that downloads files as they are, see [below](#files-that-are-not-text). |
-| `get_upload_url` | `path`, `version` | A `curl` command that stores one local file. Without `version`, it never replaces a file. |
+| `get_download_url` | `paths`, `folder`, `glob`, `separate`, `to` | A `curl` command that downloads files as they are, see [below](#files-that-are-not-text). |
+| `get_upload_url` | `path`, `version`, `local_file` | A `curl` command that stores one local file. Without `version`, it never replaces a file. |
 | `notes_status` | | State of the synchronization, write limit, rejected changes. |
 
 - Every result is text, and has all there is to say, also for the transfer of files. Values to copy
@@ -156,6 +156,11 @@ shell. An agent in a sandbox without network can use all other tools, but not th
   With `separate`, there is a URL and a command for each file instead, for at most 20.
   Two files whose paths only differ in letter case or in the Unicode form of a letter cannot be in one
   archive, because one would replace the other on many systems. `separate` stores each under a name of its own.
+- **Local names**: with `to`, the command stores the download there: a file name for one file in `paths`, else a
+  folder. In a folder, an archive keeps the paths of the vault. With `local_file`, the command for an upload has the name of that
+  file. Without it, the command has the name in the vault, and the agent puts its own file there. Both are
+  only for the command: the server never looks at such a file. They are quoted, so a shell runs nothing in them. A leading
+  `~/` is the home folder. The commands for downloads replace local files that have the same names.
 - **Upload**: one file for each URL, of at most 64 MiB, and not empty. The checks are those of all other
   changes. The URL works for one upload that was stored, or whose outcome is not known. After a
   refusal, which changes nothing, it can be used again.

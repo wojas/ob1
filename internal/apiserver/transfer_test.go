@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -596,7 +597,7 @@ func TestUpload(t *testing.T) {
 	if want := "curl -sS --fail-with-body -T 'new cat.jpg' '" + got.url + "'"; got.command != want {
 		t.Fatalf("command %s", got.command)
 	}
-	for _, part := range []string{"path: photos/new cat.jpg", "This creates the file", "within 10 minutes", "never put it in a note", "at most 64 MiB", `"ok": true`} {
+	for _, part := range []string{"path: photos/new cat.jpg", "This creates the file", "within 10 minutes", "with your local file instead of new cat.jpg", "never put it in a note", "at most 64 MiB", `"ok": true`, "works for one upload"} {
 		if !strings.Contains(got.text, part) {
 			t.Errorf("no %q in %s", part, got.text)
 		}
@@ -1033,6 +1034,93 @@ func TestTransferCommands(t *testing.T) {
 	}
 }
 
+// The names that an agent gives are for the command only, and are what a shell would make of
+// them, but without running anything.
+func TestTransferCommandsWithLocalNames(t *testing.T) {
+	requireCurl(t, "tar")
+	h := newTransferHarness(t, map[string][]byte{"p/a.pdf": []byte("1"), "p/deep/b.pdf": []byte("2"), "q/a.pdf": []byte("3"), "one/c.pdf": []byte("4")})
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	const odd = "it's $(touch pwned) `x` [a-c] {x,y} #1"
+	one, all := args{"paths": []string{"p/a.pdf"}}, args{"folder": "p"}
+	both := args{"paths": []string{"p/a.pdf", "p/deep/b.pdf"}, "separate": true}
+	for _, tc := range []struct {
+		in   args
+		to   string
+		want map[string]string
+		home bool
+	}{
+		{one, "x.pdf", map[string]string{"x.pdf": "1"}, false},
+		{one, odd, map[string]string{odd: "1"}, false},
+		{one, "-new/-x", map[string]string{"-new/-x": "1"}, false},
+		{one, "-", map[string]string{"-": "1"}, false},
+		{one, odd + "/x", map[string]string{odd + "/x": "1"}, false},
+		{one, "new/", map[string]string{"new/a.pdf": "1"}, false},
+		{one, ".", map[string]string{"a.pdf": "1"}, false},
+		{one, "~/new/" + odd, map[string]string{"new/" + odd: "1"}, true},
+		{one, "~", map[string]string{"a.pdf": "1"}, true},
+		{one, home + "/x.pdf", map[string]string{"x.pdf": "1"}, true},
+		{all, "new", map[string]string{"new/p/a.pdf": "1", "new/p/deep/b.pdf": "2"}, false},
+		{all, "-C " + odd, map[string]string{"-C " + odd + "/p/a.pdf": "1", "-C " + odd + "/p/deep/b.pdf": "2"}, false},
+		{all, ".", map[string]string{"p/a.pdf": "1", "p/deep/b.pdf": "2"}, false},
+		{all, "~/new", map[string]string{"new/p/a.pdf": "1", "new/p/deep/b.pdf": "2"}, true},
+		{args{"folder": "one"}, "new", map[string]string{"new/one/c.pdf": "4"}, false},
+		{both, odd, map[string]string{odd + "/a.pdf": "1", odd + "/b.pdf": "2"}, false},
+		{both, "~/new/", map[string]string{"new/a.pdf": "1", "new/b.pdf": "2"}, true},
+		{args{"paths": []string{"p/a.pdf"}, "separate": true}, "new", map[string]string{"new/a.pdf": "1"}, false},
+		{args{"paths": []string{"p/a.pdf", "q/a.pdf"}, "separate": true}, "new", map[string]string{"new/p/a.pdf": "1", "new/q/a.pdf": "3"}, false},
+	} {
+		dir := t.TempDir()
+		requireNoError(t, os.RemoveAll(home))
+		requireNoError(t, os.Mkdir(home, 0o700))
+		in := maps.Clone(tc.in)
+		in["to"] = tc.to
+		for _, command := range labelled(h.download(in).text, "command") {
+			if out, err := h.sh(dir, command); err != nil || out != "" {
+				t.Errorf("%s: %v %s", command, err, out)
+			}
+		}
+		there, empty := dir, home
+		if tc.home {
+			there, empty = home, dir
+		}
+		if got := readFolder(t, there); fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%v: %q", in, got)
+		}
+		if got := readFolder(t, empty); len(got) != 0 {
+			t.Errorf("%v: %q", in, got)
+		}
+	}
+
+	dir := t.TempDir()
+	for i, name := range []string{"x.pdf", odd, "-", "-x", "new/" + odd, "~/x.pdf"} {
+		file := filepath.Join(dir, name)
+		if rest, ok := strings.CutPrefix(name, "~/"); ok {
+			file = filepath.Join(home, rest)
+		}
+		requireNoError(t, os.MkdirAll(filepath.Dir(file), 0o700))
+		requireNoError(t, os.WriteFile(file, []byte(name), 0o600))
+		got := h.issue("get_upload_url", args{"path": fmt.Sprintf("up/%d.pdf", i), "local_file": name})
+		if strings.Contains(got.text, "instead of") {
+			t.Errorf("%s", got.text)
+		}
+		if out, err := h.sh(dir, got.command); err != nil || !strings.Contains(out, etagOf(name)) {
+			t.Errorf("%s: %v %s", got.command, err, out)
+		}
+	}
+	// The server does not look at the file.
+	h.issue("get_upload_url", args{"path": "up/new.pdf", "local_file": "/nowhere/x.pdf"})
+
+	before := len(h.server.transfers.tickets)
+	for _, name := range []string{"a\nb", "a\x00b", "a\rb"} {
+		h.c.refused("get_upload_url", args{"path": "up/bad.pdf", "local_file": name}, "local_file has a line break or a NUL", "No URL was made")
+		h.c.refused("get_download_url", args{"folder": "p", "to": name}, "to has a line break or a NUL", "No URL was made")
+	}
+	if len(h.server.transfers.tickets) != before {
+		t.Fatal("a refused call has issued a URL")
+	}
+}
+
 func readFolder(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -1179,7 +1267,7 @@ func TestLocalNames(t *testing.T) {
 		for _, name := range strings.Fields(tc[0]) {
 			files = append(files, EntryDTO{Path: name, Name: name[strings.LastIndex(name, "/")+1:]})
 		}
-		if got := strings.Join(localNames(files), " "); got != tc[1] {
+		if got := strings.Join(localNames(files, ""), " "); got != tc[1] {
 			t.Errorf("%s: %s", tc[0], got)
 		}
 	}

@@ -984,7 +984,7 @@ them. It is a second front of the same functions, not of the REST API:
   note is never returned in part: the result has its size and version, says that it is too large, and names `get_download_url`.
 - Results are smaller than those of REST, because they fill the context of an agent: 200 paths,
   48 KiB of matches, 2000 lines or 64 KiB of a note. Each says when it is not complete.
-- The list of tools and the instructions together stay below 7 KiB. A test checks that.
+- The list of tools and the instructions together have at most 7424 bytes. A test checks that.
 
 ### Transfers
 
@@ -997,6 +997,9 @@ them. It is a second front of the same functions, not of the REST API:
   is not enough, no URL of the call is issued.
 - The token is in no log, error or status: the request log only has `/transfer`, and `(unknown)`
   for a path that is no endpoint. A second line has the path in the vault and the outcome.
+- `to` and `local_file` name files on the side of the agent. They only go into the command, quoted for
+  `sh`, except that a leading `~/` is the home folder. The server neither opens nor checks them, but refuses
+  a line break or NUL, because the command has to be one line.
 - The base of a URL is the local address of the connection that the MCP request came in on. The port
   in `Host` has to be the same, and so does an IP address in it, except that all loopback
   addresses are equal. Otherwise there is no URL. A name cannot be checked, so it is not used.
