@@ -376,6 +376,11 @@ func (s *Server) SetFileBody(filePath string, body []byte) error {
 	return s.putFile(nil, filePath, body, now, now, "")
 }
 
+// SetFileBodyAt is SetFileBody with a modification time.
+func (s *Server) SetFileBodyAt(filePath string, body []byte, mtime time.Time) error {
+	return s.putFile(nil, filePath, body, mtime.UnixMilli(), mtime.UnixMilli(), "")
+}
+
 // RenameFile renames a file as another device would: a push for the new path, then a
 // tombstone for the old one.
 func (s *Server) RenameFile(from string, to string) error {

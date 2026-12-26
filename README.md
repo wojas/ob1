@@ -57,7 +57,7 @@ Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that
 | `status` | Compare local files with the remote vault in a `git status` style view. Use `-a` to include files that are already in sync. |
 | `cat <path>` | Print a remote file's contents to stdout. |
 | `get <file> [...]` | Download specific files. Skips files that are already up to date locally. Use `--merge` to merge text changes instead of overwriting. |
-| `pull` | Download all remote files. Use `--only-notes` to limit to `.md` files, `--merge` to merge text changes, and `--delete-unknown` to remove non-hidden local files that no longer exist remotely. Existing files are backed up before overwrite or deletion unless `--no-backup` is set. |
+| `pull` | Download all remote files. Use `--only-notes` to limit to `.md` files, `--merge` to merge text changes, and `--delete-unknown` to remove non-hidden local files that no longer exist remotely. Existing files are backed up before overwrite or deletion unless `--no-backup` is set. Local files are compared by hash, not only by size and time. |
 | `put <file> [...]` | Upload local files to the vault. Skips unchanged files. |
 | `api --listen <host:port>` | Run an authenticated local REST API for safer agent access to vault files. Requires an explicit listen address and binds only to loopback unless `--allow-non-loopback` is set. `--mirror <dir>` keeps the notes in a read-only folder that agents may read directly. |
 | `experimental` | Experimental commands with known sync bugs. Do not use on production data. |

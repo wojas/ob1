@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -894,6 +895,33 @@ func (r cliResult) requireFailure(t *testing.T) {
 	t.Fatalf("command unexpectedly succeeded\nstdout:\n%s\nstderr:\n%s", r.stdout, r.stderr)
 }
 
+// Another version of a note can have the size and the time of the local file.
+func TestChangeWithTheSameSizeAndTime(t *testing.T) {
+	server, cli := newAPITest(t, map[string]string{"a.md": "alpha"})
+	cli.run("pull").requireSuccess(t)
+	info, err := os.Stat("a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, args := range [][]string{{"pull"}, {"get", "a.md"}, {"--verify", "pull"}, {"--verify", "get", "a.md"}, {"--no-cache", "pull"}} {
+		body := fmt.Sprintf("beta%d", i)
+		if err := server.SetFileBodyAt("a.md", []byte(body), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		cli.run(append([]string{"--dry-run"}, args...)...).requireSuccess(t)
+		if cli.read("a.md") == body {
+			t.Fatalf("a dry run of %v changed the file", args)
+		}
+		cli.run(args...).requireSuccess(t)
+		if got := cli.read("a.md"); got != body {
+			t.Fatalf("%v: %q, want %q", args, got, body)
+		}
+		if after, err := os.Stat("a.md"); err != nil || !after.ModTime().Equal(info.ModTime()) || after.Size() != info.Size() {
+			t.Fatalf("the case is not tested: %v %v", after, err)
+		}
+	}
+}
+
 // The server lists the sizes of encrypted bodies.
 func TestSizes(t *testing.T) {
 	server, cli := newAPITest(t, map[string]string{"a.md": "alpha", "empty.md": ""})
@@ -911,25 +939,6 @@ func TestSizes(t *testing.T) {
 	}
 	if size("a.md") != "5" || size("empty.md") != "0" {
 		t.Fatalf("sizes %s and %s", size("a.md"), size("empty.md"))
-	}
-
-	// Without --verify, a file with the listed size and time is taken to be the same.
-	cli.run("pull").requireSuccess(t)
-	info, err := os.Stat("a.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cli.write("a.md", "ALPHA")
-	if err := os.Chtimes("a.md", info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	cli.run("pull").requireSuccess(t)
-	if cli.read("a.md") != "ALPHA" {
-		t.Fatal("the size of a.md did not match")
-	}
-	cli.run("--verify", "pull").requireSuccess(t)
-	if cli.read("a.md") != "alpha" {
-		t.Fatal("--verify did not find the change")
 	}
 
 	// A rename has the size of the encrypted body, like an upload.

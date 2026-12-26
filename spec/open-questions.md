@@ -130,8 +130,9 @@ documentation and observed traffic.
   of files after that. The snapshot cache of the CLI (`.ob1/cache.json`) keeps the size of
   the server. Before this was known, `pull` and `get` compared it with the size of the local
   file. The two never matched, so they read and hashed every file, with or without
-  `--verify`: slow, but nothing was missed. Now a file with the listed size and time is
-  skipped unless `--verify` is given, as intended. `list` showed 28 bytes too many. `status`
+  `--verify`: slow, but nothing was missed. After that was fixed, a file with the listed size and time was
+  skipped unless `--verify` was given, so a changed note of the same size and time was
+  missed. Now they hash every file again of which the vault has a hash, on purpose. `list` showed 28 bytes too many. `status`
   does not use sizes. `put` does not save the snapshot that it gets back, in which the size
   was that of the file, so `experimental mv` always sent the encrypted size from a listing.
   That snapshot now has the encrypted size too.

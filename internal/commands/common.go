@@ -32,7 +32,6 @@ type Runtime struct {
 	Store     *userstore.Store
 	NewLogger func(debug bool) *slog.Logger
 	DryRun    *bool
-	Verify    *bool
 }
 
 type backupSession struct {
@@ -47,10 +46,6 @@ const (
 
 func (rt Runtime) IsDryRun() bool {
 	return rt.DryRun != nil && *rt.DryRun
-}
-
-func (rt Runtime) IsVerify() bool {
-	return rt.Verify != nil && *rt.Verify
 }
 
 func (rt Runtime) requireWritable(command string) error {
@@ -371,7 +366,11 @@ func safeLocalFile(logger *slog.Logger, remotePath string) (string, bool) {
 	return target, true
 }
 
-func localFileMatchesRemote(path string, entry remotelist.Entry, applyMetadata bool, verify bool) (bool, bool, error) {
+// localFileMatchesRemote says whether a local file has the contents that the vault lists,
+// and whether its time differs or was corrected. The file is always read if the hash is
+// known: another version can have the same size and time, for example after a sync tool
+// kept the time of the file. Only without a hash, size and time have to do.
+func localFileMatchesRemote(path string, entry remotelist.Entry, applyMetadata bool) (bool, bool, error) {
 	info, err := os.Stat(path)
 	switch {
 	case err == nil:
@@ -381,33 +380,10 @@ func localFileMatchesRemote(path string, entry remotelist.Entry, applyMetadata b
 		return false, false, fmt.Errorf("stat %s: %w", path, err)
 	}
 
-	remoteMTime := entry.MTime
-	remoteSize := entry.PlainSize()
-	if remoteMTime > 0 && !info.ModTime().Equal(time.UnixMilli(remoteMTime)) {
-		remoteMTime = -1
-	}
-	if remoteSize >= 0 && info.Size() != remoteSize {
-		remoteSize = -1
-	}
-	if remoteMTime > 0 && remoteSize >= 0 {
-		remoteHash := strings.TrimSpace(entry.Hash)
-		if !verify || remoteHash == "" {
-			return true, false, nil
-		}
-
-		body, err := os.ReadFile(path)
-		if err != nil {
-			return false, false, fmt.Errorf("read %s: %w", path, err)
-		}
-		if vaultcrypto.PlaintextHash(body) == remoteHash {
-			return true, false, nil
-		}
-		return false, false, nil
-	}
-
 	remoteHash := strings.TrimSpace(entry.Hash)
 	if remoteHash == "" {
-		return false, false, nil
+		same := entry.MTime > 0 && info.ModTime().Equal(time.UnixMilli(entry.MTime)) && info.Size() == entry.PlainSize()
+		return same, false, nil
 	}
 
 	body, err := os.ReadFile(path)

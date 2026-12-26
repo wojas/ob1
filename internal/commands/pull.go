@@ -30,6 +30,10 @@ func NewPullCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 		Long: strings.TrimSpace(`
 Fetch all remote files into the current directory.
 
+A local file is only taken to be up to date if its contents have the hash in the
+vault listing, so every local file that is in the vault is read. If the vault has no
+hash of a file, the same size and modification time have to do.
+
 A download that fails, is incomplete, or does not match the hash in the vault
 listing makes the command fail before any downloaded file is written.
 
@@ -95,7 +99,7 @@ Read files through the API then; GET /api explains how.
 				scannedEntries++
 				if !entry.Folder && (!onlyNotes || strings.EqualFold(filepath.Ext(entry.Path), ".md")) {
 					if targetPath, ok := safeLocalFile(logger, entry.Path); ok {
-						upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun(), rt.IsVerify())
+						upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun())
 						if err != nil {
 							return err
 						}

@@ -22,6 +22,10 @@ func NewGetCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 		Long: strings.TrimSpace(`
 Fetch one or more remote files into the current directory.
 
+A local file is only taken to be up to date if its contents have the hash in the
+vault listing. If the vault has no hash of a file, the same size and modification
+time have to do.
+
 A download that fails, is incomplete, or does not match the hash in the vault
 listing makes the command fail before any downloaded file is written.
 
@@ -96,7 +100,7 @@ Read files through the API then; GET /api explains how.
 					return fmt.Errorf("%q is a folder", targetPath)
 				}
 
-				upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun(), rt.IsVerify())
+				upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun())
 				if err != nil {
 					return err
 				}

@@ -49,14 +49,13 @@ func runWithArgs(args []string) int {
 	root.PersistentFlags().BoolVar(&debug, "debug", false, "enable debug logging")
 	root.PersistentFlags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would change without making local changes")
 	root.PersistentFlags().BoolVar(&noCache, "no-cache", false, "skip reading and writing the local remote snapshot cache")
-	root.PersistentFlags().BoolVar(&verify, "verify", false, "verify unchanged files by hashing when size and mtime match")
+	root.PersistentFlags().BoolVar(&verify, "verify", false, "verify unchanged files by hashing when size and mtime match; get and pull always do that now, if the vault has a hash")
 	root.PersistentFlags().StringVar(&apiBase, "api-base", defaultAPIBase(), "Obsidian API base URL")
 
 	runtime := commands.Runtime{
 		Store:     store,
 		NewLogger: newLogger,
 		DryRun:    &dryRun,
-		Verify:    &verify,
 	}
 
 	root.AddCommand(commands.NewLoginCommand(runtime, &apiBase, &debug))
