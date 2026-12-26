@@ -28,6 +28,12 @@ const (
 	defaultVaultName     = "Test Vault"
 	defaultVaultSalt     = "test-vault-salt"
 	defaultDevice        = "test-server"
+
+	// defaultPerFileMax is the limit the official client assumes when the
+	// server does not send one.
+	defaultPerFileMax = 199 * 1024 * 1024
+
+	pieceSize = 2 * 1024 * 1024
 )
 
 type Options struct {
@@ -39,6 +45,9 @@ type Options struct {
 	VaultName     string
 	VaultSalt     string
 	InitialFiles  map[string][]byte
+	// PerFileMax is sent in the init reply and enforced on the encrypted size
+	// of uploads. Zero means the default of 199 MiB.
+	PerFileMax int64
 }
 
 type Server struct {
@@ -53,22 +62,32 @@ type Server struct {
 	vault         obsidianapi.Vault
 	userInfo      map[string]any
 
-	mu          sync.Mutex
-	nextUID     int64
-	version     int64
-	signOuts    int
-	entriesByID map[int64]*entry
-	entriesBy   map[string]*entry
+	mu         sync.Mutex
+	perFileMax int64
+	signOuts   int
+	hook       Hook
+	noEcho     bool
+	accepted   int
+	clients    map[*client]bool // open connections; true once subscribed to live events
+
+	// lastUID is the uid of the newest revision and also the sync cursor.
+	lastUID     int64
+	entriesByID map[int64]*entry  // every revision, tombstones included
+	latest      map[string]*entry // newest revision per path, tombstones included
+	entriesBy   map[string]*entry // what currently exists
 }
 
+// entry is one revision of a path. Entries are never changed after commit.
 type entry struct {
-	UID    int64
-	Path   string
-	Folder bool
-	Body   []byte
-	CTime  int64
-	MTime  int64
-	Device string
+	UID         int64
+	Path        string
+	RelatedPath string
+	Folder      bool
+	Deleted     bool
+	Body        []byte
+	CTime       int64
+	MTime       int64
+	Device      string
 }
 
 type pushEnvelope struct {
@@ -82,6 +101,8 @@ type pushEnvelope struct {
 	Device  string `json:"device"`
 	Folder  bool   `json:"folder"`
 	Deleted bool   `json:"deleted"`
+
+	RelatedPath string `json:"relatedpath,omitempty"`
 }
 
 type pullRequest struct {
@@ -104,12 +125,14 @@ type pushRequest struct {
 }
 
 type pendingUpload struct {
-	path   string
-	ctime  int64
-	mtime  int64
-	pieces int
-	hash   string
-	buffer bytes.Buffer
+	path     string
+	ctime    int64
+	mtime    int64
+	size     int64
+	pieces   int
+	received int
+	hash     string
+	buffer   bytes.Buffer
 }
 
 type sessionRequest struct {
@@ -151,9 +174,16 @@ func New(opts Options) (*Server, error) {
 		password:      withDefault(opts.Password, defaultPassword),
 		token:         withDefault(opts.Token, defaultToken),
 		vaultPassword: withDefault(opts.VaultPassword, defaultVaultPassword),
-		nextUID:       100,
+		perFileMax:    opts.PerFileMax,
+		clients:       make(map[*client]bool),
+		lastUID:       100,
 		entriesByID:   make(map[int64]*entry),
+		latest:        make(map[string]*entry),
 		entriesBy:     make(map[string]*entry),
+	}
+
+	if s.perFileMax <= 0 {
+		s.perFileMax = defaultPerFileMax
 	}
 
 	rawKey, err := vaultcrypto.DeriveKey(s.vaultPassword, withDefault(opts.VaultSalt, defaultVaultSalt))
@@ -190,8 +220,13 @@ func New(opts Options) (*Server, error) {
 	s.server = httptest.NewServer(mux)
 	s.vault.Host = strings.Replace(s.server.URL, "http://", "ws://", 1) + "/ws"
 
-	for filePath, body := range opts.InitialFiles {
-		if err := s.putSeedFile(filePath, body); err != nil {
+	seedPaths := make([]string, 0, len(opts.InitialFiles))
+	for filePath := range opts.InitialFiles {
+		seedPaths = append(seedPaths, filePath)
+	}
+	sort.Strings(seedPaths)
+	for _, filePath := range seedPaths {
+		if err := s.SetFileBody(filePath, opts.InitialFiles[filePath]); err != nil {
 			s.server.Close()
 			return nil, err
 		}
@@ -205,6 +240,7 @@ func (s *Server) Close() {
 		return
 	}
 
+	s.DropConnections()
 	s.server.Close()
 }
 
@@ -252,18 +288,37 @@ func (s *Server) FileBody(filePath string) ([]byte, bool) {
 	return append([]byte(nil), current.Body...), true
 }
 
+// SetFileBody creates or changes a file as another device would. Open
+// connections receive a push event.
 func (s *Server) SetFileBody(filePath string, body []byte) error {
 	now := time.Now().UTC().UnixMilli()
-	return s.putFile(filePath, body, now, now)
+	return s.putFile(nil, filePath, body, now, now)
 }
 
+// RenameFile renames a file as another device would: a push for the new path
+// that names the old one, then a tombstone for the old path.
+func (s *Server) RenameFile(from string, to string) error {
+	source, target := normalizePath(from), normalizePath(to)
+	if source == "" || target == "" {
+		return errors.New("invalid path")
+	}
+	if err := s.copyFileFromRelatedPath(nil, source, target, 0, 0); err != nil {
+		return err
+	}
+
+	s.deletePath(nil, source)
+	return nil
+}
+
+// DeleteFile deletes a file, or a folder without its children, as another
+// device would. Open connections receive a push event with deleted set.
 func (s *Server) DeleteFile(filePath string) error {
 	normalized := normalizePath(filePath)
 	if normalized == "" {
 		return errors.New("invalid path")
 	}
 
-	s.deletePath(normalized)
+	s.deletePath(nil, normalized)
 	return nil
 }
 
@@ -393,6 +448,13 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	s.mu.Lock()
+	s.accepted++
+	c := &client{conn: conn, number: s.accepted, device: defaultDevice}
+	s.clients[c] = false
+	s.mu.Unlock()
+	defer s.unregister(c)
+
 	_, body, err := conn.ReadMessage()
 	if err != nil {
 		return
@@ -400,32 +462,43 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 
 	var initReq initRequest
 	if err := json.Unmarshal(body, &initReq); err != nil {
-		_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "invalid init"})
+		_ = c.sendJSON(map[string]any{"res": "err", "msg": "invalid init"})
 		return
 	}
 	switch {
 	case initReq.Op != "init":
-		_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "missing init"})
+		_ = c.sendJSON(map[string]any{"res": "err", "msg": "missing init"})
 		return
 	case initReq.Token != s.token:
-		_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "invalid token"})
+		_ = c.sendJSON(map[string]any{"res": "err", "msg": "invalid token"})
 		return
 	case initReq.ID != s.vault.ID:
-		_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "unknown vault"})
+		_ = c.sendJSON(map[string]any{"res": "err", "msg": "unknown vault"})
 		return
 	case initReq.KeyHash != s.keyHash:
-		_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "invalid keyhash"})
+		_ = c.sendJSON(map[string]any{"res": "err", "msg": "invalid keyhash"})
 		return
 	case initReq.EncryptionVersion != s.vault.EncryptionVersion:
-		_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "unsupported encryption version"})
+		_ = c.sendJSON(map[string]any{"res": "err", "msg": "unsupported encryption version"})
 		return
 	}
+	c.device = withDefault(initReq.Device, defaultDevice)
 
-	if err := writeWSJSON(conn, map[string]any{"res": "ok"}); err != nil {
+	fault, handle := s.runHook(c, Event{Conn: c.number, Op: "init"})
+	if fault.Reply != "" || fault.LoseReply {
 		return
 	}
-
-	if err := s.writeSnapshot(conn); err != nil {
+	if handle {
+		if err := c.sendJSON(map[string]any{"res": "ok", "perFileMax": s.perFileMax}); err != nil {
+			return
+		}
+		if fault, handle = s.runHook(c, Event{Conn: c.number, Op: "replay"}); handle {
+			if err := s.replay(c, initReq.Version, initReq.Initial); err != nil {
+				return
+			}
+		}
+	}
+	if fault.LoseReply {
 		return
 	}
 
@@ -435,6 +508,9 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		if c.isMuted() {
+			continue
+		}
 
 		switch messageType {
 		case websocket.TextMessage:
@@ -442,130 +518,158 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 				Op string `json:"op"`
 			}
 			if err := json.Unmarshal(message, &envelope); err != nil {
-				_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "invalid request"})
+				_ = c.sendJSON(map[string]any{"res": "err", "msg": "invalid request"})
 				return
 			}
 
 			switch envelope.Op {
 			case "ping":
-				if err := writeWSJSON(conn, map[string]any{"op": "pong"}); err != nil {
+				fault, handle := s.runHook(c, Event{Conn: c.number, Op: "ping"})
+				if !handle {
+					continue
+				}
+				if err := c.sendJSON(map[string]any{"op": "pong"}); err != nil || fault.LoseReply {
 					return
 				}
 			case "pull":
 				var req pullRequest
 				if err := json.Unmarshal(message, &req); err != nil {
-					_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "invalid pull"})
+					_ = c.sendJSON(map[string]any{"res": "err", "msg": "invalid pull"})
 					return
 				}
-				if err := s.handlePull(conn, req); err != nil {
-					_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": err.Error()})
+				fault, handle := s.runHook(c, Event{Conn: c.number, Op: "pull", Path: s.pathOfUID(req.UID)})
+				if !handle {
+					continue
+				}
+				if err := s.handlePull(c, req, fault.MidPull); err != nil {
+					_ = c.sendJSON(map[string]any{"res": "err", "msg": err.Error()})
+					return
+				}
+				if fault.LoseReply {
 					return
 				}
 			case "push":
 				var req pushRequest
 				if err := json.Unmarshal(message, &req); err != nil {
-					_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "invalid push"})
+					_ = c.sendJSON(map[string]any{"res": "err", "msg": "invalid push"})
 					return
 				}
-				nextPending, err := s.handlePushStart(conn, req)
+				decodedPath, err := vaultcrypto.DecodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, req.Path)
 				if err != nil {
-					_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": err.Error()})
+					_ = c.sendJSON(map[string]any{"res": "err", "msg": "decode path: " + err.Error()})
 					return
 				}
-				pending = nextPending
+				fault, handle := s.runHook(c, Event{Conn: c.number, Op: "push", Path: decodedPath, Deleted: req.Deleted})
+				if !handle {
+					continue
+				}
+				pending, err = s.handlePushStart(c, decodedPath, req)
+				if err != nil {
+					_ = c.sendJSON(map[string]any{"res": "err", "msg": err.Error()})
+					return
+				}
+				if fault.LoseReply {
+					return
+				}
 			default:
-				_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "unsupported operation"})
+				_ = c.sendJSON(map[string]any{"res": "err", "msg": "unsupported operation"})
 				return
 			}
 		case websocket.BinaryMessage:
 			if pending == nil {
-				_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "unexpected binary frame"})
+				_ = c.sendJSON(map[string]any{"res": "err", "msg": "unexpected binary frame"})
 				return
 			}
 
+			pending.received++
+			fault, handle := s.runHook(c, Event{Conn: c.number, Op: "chunk", Path: pending.path, Chunk: pending.received})
+			if !handle {
+				pending = nil
+				continue
+			}
+
 			pending.buffer.Write(message)
-			pending.pieces--
-			if pending.pieces == 0 {
-				if err := s.finishUpload(*pending); err != nil {
-					_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": err.Error()})
+			if pending.received == pending.pieces {
+				if err := s.finishUpload(c, *pending); err != nil {
+					_ = c.sendJSON(map[string]any{"res": "err", "msg": err.Error()})
 					return
 				}
 				pending = nil
 			}
 
-			if err := writeWSJSON(conn, map[string]any{"res": "ok"}); err != nil {
+			if err := c.sendJSON(map[string]any{"res": "ok"}); err != nil || fault.LoseReply {
 				return
 			}
 		default:
-			_ = writeWSJSON(conn, map[string]any{"res": "err", "msg": "unsupported frame"})
+			_ = c.sendJSON(map[string]any{"res": "err", "msg": "unsupported frame"})
 			return
 		}
 	}
 }
 
-func (s *Server) handlePull(conn *websocket.Conn, req pullRequest) error {
+func (s *Server) handlePull(c *client, req pullRequest, midPull func()) error {
 	s.mu.Lock()
 	current, ok := s.entriesByID[req.UID]
+	s.mu.Unlock()
 	if !ok || current.Folder {
-		s.mu.Unlock()
 		return errors.New("unknown file")
 	}
+	if current.Deleted {
+		return c.sendJSON(map[string]any{"deleted": true})
+	}
 
-	entryCopy := *current
-	s.mu.Unlock()
-
-	encrypted, err := vaultcrypto.EncodeFileBody(s.rawKey, s.vault.EncryptionVersion, entryCopy.Body)
+	encrypted, err := vaultcrypto.EncodeFileBody(s.rawKey, s.vault.EncryptionVersion, current.Body)
 	if err != nil {
 		return err
 	}
 
-	if err := writeWSJSON(conn, map[string]any{
+	size := pieceSize
+	if midPull != nil && len(encrypted) <= pieceSize {
+		// Small bodies need a second piece for the hook to fit in between.
+		size = (len(encrypted) + 1) / 2
+	}
+	frames := []frame{}
+	for start := 0; start < len(encrypted); start += size {
+		frames = append(frames, frame{websocket.BinaryMessage, encrypted[start:min(start+size, len(encrypted))]})
+	}
+	header, err := json.Marshal(map[string]any{
 		"deleted": false,
 		"size":    len(encrypted),
-		"pieces":  pieceCount(len(encrypted)),
-	}); err != nil {
+		"pieces":  len(frames),
+	})
+	if err != nil {
 		return err
 	}
+	frames = append([]frame{{websocket.TextMessage, header}}, frames...)
 
-	if len(encrypted) == 0 {
-		return nil
-	}
-
-	const pieceSize = 2 * 1024 * 1024
-	for start := 0; start < len(encrypted); start += pieceSize {
-		end := start + pieceSize
-		if end > len(encrypted) {
-			end = len(encrypted)
-		}
-		if err := conn.WriteMessage(websocket.BinaryMessage, encrypted[start:end]); err != nil {
+	// Without a hook the whole reply is sent under one lock, so a live push
+	// never lands between the pieces by accident.
+	if midPull != nil && len(frames) > 2 {
+		if err := c.send(frames[:2]...); err != nil {
 			return err
 		}
+		midPull()
+		frames = frames[2:]
 	}
-
-	return nil
+	return c.send(frames...)
 }
 
-func (s *Server) handlePushStart(conn *websocket.Conn, req pushRequest) (*pendingUpload, error) {
-	decodedPath, err := vaultcrypto.DecodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, req.Path)
-	if err != nil {
-		return nil, fmt.Errorf("decode path: %w", err)
-	}
-
+func (s *Server) handlePushStart(c *client, decodedPath string, req pushRequest) (*pendingUpload, error) {
 	normalized := normalizePath(decodedPath)
 	if normalized == "" {
 		return nil, errors.New("invalid path")
 	}
 
 	if req.Deleted {
-		s.deletePath(normalized)
-		return nil, writeWSJSON(conn, map[string]any{"res": "ok"})
+		s.deletePath(c, normalized)
+		return nil, c.sendJSON(map[string]any{"res": "ok"})
 	}
 
 	if req.Folder {
-		if err := s.ensureFolder(normalized); err != nil {
+		if err := s.ensureFolder(c, normalized); err != nil {
 			return nil, err
 		}
-		return nil, writeWSJSON(conn, map[string]any{"res": "ok"})
+		return nil, c.sendJSON(map[string]any{"res": "ok"})
 	}
 
 	if req.RelatedPath != nil && strings.TrimSpace(*req.RelatedPath) != "" {
@@ -577,47 +681,51 @@ func (s *Server) handlePushStart(conn *websocket.Conn, req pushRequest) (*pendin
 		if normalizedRelatedPath == "" {
 			return nil, errors.New("invalid related path")
 		}
-		if err := s.copyFileFromRelatedPath(normalizedRelatedPath, normalized, req.CTime, req.MTime); err != nil {
+		if err := s.copyFileFromRelatedPath(c, normalizedRelatedPath, normalized, req.CTime, req.MTime); err != nil {
 			return nil, err
 		}
-		return nil, writeWSJSON(conn, map[string]any{"res": "ok"})
+		return nil, c.sendJSON(map[string]any{"res": "ok"})
+	}
+
+	if req.Size > s.perFileMax {
+		return nil, c.sendJSON(map[string]any{"err": "Bad request (size)"})
 	}
 
 	decodedHash := ""
 	if strings.TrimSpace(req.Hash) != "" {
+		var err error
 		decodedHash, err = vaultcrypto.DecodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, req.Hash)
 		if err != nil {
 			return nil, fmt.Errorf("decode hash: %w", err)
 		}
 	}
 
-	if req.Pieces == 0 {
-		if err := s.finishUpload(pendingUpload{
-			path:   normalized,
-			ctime:  req.CTime,
-			mtime:  req.MTime,
-			pieces: 0,
-			hash:   decodedHash,
-		}); err != nil {
-			return nil, err
-		}
-		return nil, writeWSJSON(conn, map[string]any{"res": "ok"})
-	}
-
-	if err := writeWSJSON(conn, map[string]any{"res": "continue"}); err != nil {
-		return nil, err
-	}
-
-	return &pendingUpload{
+	upload := pendingUpload{
 		path:   normalized,
 		ctime:  req.CTime,
 		mtime:  req.MTime,
+		size:   req.Size,
 		pieces: req.Pieces,
 		hash:   decodedHash,
-	}, nil
+	}
+	if req.Pieces == 0 {
+		if err := s.finishUpload(c, upload); err != nil {
+			return nil, err
+		}
+		return nil, c.sendJSON(map[string]any{"res": "ok"})
+	}
+
+	if err := c.sendJSON(map[string]any{"res": "continue"}); err != nil {
+		return nil, err
+	}
+
+	return &upload, nil
 }
 
-func (s *Server) finishUpload(upload pendingUpload) error {
+func (s *Server) finishUpload(c *client, upload pendingUpload) error {
+	if int64(upload.buffer.Len()) != upload.size {
+		return errors.New("size mismatch")
+	}
 	body, err := vaultcrypto.DecodeFileBody(s.rawKey, s.vault.EncryptionVersion, upload.buffer.Bytes())
 	if err != nil {
 		return err
@@ -626,23 +734,28 @@ func (s *Server) finishUpload(upload pendingUpload) error {
 		return errors.New("hash mismatch")
 	}
 
-	return s.putFile(upload.path, body, upload.ctime, upload.mtime)
+	return s.putFile(c, upload.path, body, upload.ctime, upload.mtime)
 }
 
-func (s *Server) writeSnapshot(conn *websocket.Conn) error {
+// replay sends the state after the cursor, then ready, and subscribes c to live
+// events. It holds the lock throughout, so no change is missed or reordered.
+//
+// Only the newest revision of each path is sent, in uid order. Tombstones are
+// sent unless initial is set. Whether the real server does the same is recorded
+// in spec/open-questions.md.
+func (s *Server) replay(c *client, version int64, initial bool) error {
 	s.mu.Lock()
-	entries := make([]entry, 0, len(s.entriesByID))
-	for _, current := range s.entriesByID {
-		entries = append(entries, *current)
-	}
-	version := s.version
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Path == entries[j].Path {
-			return entries[i].UID < entries[j].UID
+	entries := make([]*entry, 0, len(s.latest))
+	for _, current := range s.latest {
+		if current.UID <= version || (initial && current.Deleted) {
+			continue
 		}
-		return entries[i].Path < entries[j].Path
+		entries = append(entries, current)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].UID < entries[j].UID
 	})
 
 	for _, current := range entries {
@@ -650,18 +763,55 @@ func (s *Server) writeSnapshot(conn *websocket.Conn) error {
 		if err != nil {
 			return err
 		}
-		if err := writeWSJSON(conn, payload); err != nil {
+		if err := c.sendJSON(payload); err != nil {
 			return err
 		}
 	}
 
-	return writeWSJSON(conn, map[string]any{
+	if err := c.sendJSON(map[string]any{
 		"op":      "ready",
-		"version": version,
-	})
+		"version": s.lastUID,
+	}); err != nil {
+		return err
+	}
+
+	s.clients[c] = true
+	return nil
 }
 
-func (s *Server) encodePush(current entry) (pushEnvelope, error) {
+// commitLocked stores next as a new revision with its own uid and sends it to
+// the subscribed connections. from is the uploading connection, or nil.
+func (s *Server) commitLocked(from *client, next *entry) error {
+	next.Device = defaultDevice
+	if from != nil {
+		next.Device = from.device
+	}
+	s.lastUID++
+	next.UID = s.lastUID
+
+	s.entriesByID[next.UID] = next
+	s.latest[next.Path] = next
+	if next.Deleted {
+		delete(s.entriesBy, next.Path)
+	} else {
+		s.entriesBy[next.Path] = next
+	}
+
+	payload, err := s.encodePush(next)
+	if err != nil {
+		return err
+	}
+	for c, live := range s.clients {
+		if !live || (c == from && s.noEcho) {
+			continue
+		}
+		// A connection that fails here is cleaned up by its own reader.
+		_ = c.sendJSON(payload)
+	}
+	return nil
+}
+
+func (s *Server) encodePush(current *entry) (pushEnvelope, error) {
 	encodedPath, err := vaultcrypto.EncodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, current.Path)
 	if err != nil {
 		return pushEnvelope{}, err
@@ -675,9 +825,15 @@ func (s *Server) encodePush(current entry) (pushEnvelope, error) {
 		MTime:   current.MTime,
 		Device:  current.Device,
 		Folder:  current.Folder,
-		Deleted: false,
+		Deleted: current.Deleted,
 	}
-	if current.Folder {
+	if current.RelatedPath != "" {
+		payload.RelatedPath, err = vaultcrypto.EncodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, current.RelatedPath)
+		if err != nil {
+			return pushEnvelope{}, err
+		}
+	}
+	if current.Folder || current.Deleted {
 		return payload, nil
 	}
 
@@ -692,12 +848,7 @@ func (s *Server) encodePush(current entry) (pushEnvelope, error) {
 	return payload, nil
 }
 
-func (s *Server) putSeedFile(filePath string, body []byte) error {
-	now := time.Now().UTC().UnixMilli()
-	return s.putFile(filePath, body, now, now)
-}
-
-func (s *Server) putFile(filePath string, body []byte, ctime int64, mtime int64) error {
+func (s *Server) putFile(from *client, filePath string, body []byte, ctime int64, mtime int64) error {
 	normalized := normalizePath(filePath)
 	if normalized == "" {
 		return errors.New("invalid path")
@@ -706,7 +857,7 @@ func (s *Server) putFile(filePath string, body []byte, ctime int64, mtime int64)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.ensureParentFoldersLocked(normalized); err != nil {
+	if err := s.ensureParentFoldersLocked(from, normalized); err != nil {
 		return err
 	}
 
@@ -717,36 +868,19 @@ func (s *Server) putFile(filePath string, body []byte, ctime int64, mtime int64)
 		mtime = ctime
 	}
 
-	if existing, ok := s.entriesBy[normalized]; ok {
-		if existing.Folder {
-			return fmt.Errorf("path %q is a folder", normalized)
-		}
-		existing.Body = append(existing.Body[:0], body...)
-		existing.CTime = ctime
-		existing.MTime = mtime
-		existing.Device = defaultDevice
-		s.version++
-		return nil
+	if existing, ok := s.entriesBy[normalized]; ok && existing.Folder {
+		return fmt.Errorf("path %q is a folder", normalized)
 	}
 
-	next := &entry{
-		UID:    s.nextUID,
-		Path:   normalized,
-		Folder: false,
-		Body:   append([]byte(nil), body...),
-		CTime:  ctime,
-		MTime:  mtime,
-		Device: defaultDevice,
-	}
-	s.nextUID++
-	s.entriesBy[next.Path] = next
-	s.entriesByID[next.UID] = next
-	s.version++
-
-	return nil
+	return s.commitLocked(from, &entry{
+		Path:  normalized,
+		Body:  append([]byte(nil), body...),
+		CTime: ctime,
+		MTime: mtime,
+	})
 }
 
-func (s *Server) ensureFolder(folderPath string) error {
+func (s *Server) ensureFolder(from *client, folderPath string) error {
 	normalized := normalizePath(folderPath)
 	if normalized == "" {
 		return errors.New("invalid path")
@@ -755,22 +889,22 @@ func (s *Server) ensureFolder(folderPath string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.ensureFolderLocked(normalized)
+	return s.ensureFolderLocked(from, normalized)
 }
 
-func (s *Server) ensureParentFoldersLocked(filePath string) error {
+func (s *Server) ensureParentFoldersLocked(from *client, filePath string) error {
 	dir := path.Dir(filePath)
-	for dir != "." && dir != "/" {
-		if err := s.ensureFolderLocked(dir); err != nil {
-			return err
-		}
-		dir = path.Dir(dir)
+	if dir == "." || dir == "/" {
+		return nil
+	}
+	if err := s.ensureParentFoldersLocked(from, dir); err != nil {
+		return err
 	}
 
-	return nil
+	return s.ensureFolderLocked(from, dir)
 }
 
-func (s *Server) ensureFolderLocked(folderPath string) error {
+func (s *Server) ensureFolderLocked(from *client, folderPath string) error {
 	if existing, ok := s.entriesBy[folderPath]; ok {
 		if !existing.Folder {
 			return fmt.Errorf("path %q is a file", folderPath)
@@ -778,23 +912,11 @@ func (s *Server) ensureFolderLocked(folderPath string) error {
 		return nil
 	}
 
-	next := &entry{
-		UID:    s.nextUID,
-		Path:   folderPath,
-		Folder: true,
-		CTime:  time.Now().UTC().UnixMilli(),
-		MTime:  time.Now().UTC().UnixMilli(),
-		Device: defaultDevice,
-	}
-	s.nextUID++
-	s.entriesBy[next.Path] = next
-	s.entriesByID[next.UID] = next
-	s.version++
-
-	return nil
+	now := time.Now().UTC().UnixMilli()
+	return s.commitLocked(from, &entry{Path: folderPath, Folder: true, CTime: now, MTime: now})
 }
 
-func (s *Server) deletePath(filePath string) {
+func (s *Server) deletePath(from *client, filePath string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -803,12 +925,10 @@ func (s *Server) deletePath(filePath string) {
 		return
 	}
 
-	delete(s.entriesBy, filePath)
-	delete(s.entriesByID, current.UID)
-	s.version++
+	_ = s.commitLocked(from, &entry{Path: filePath, Folder: current.Folder, Deleted: true})
 }
 
-func (s *Server) copyFileFromRelatedPath(sourcePath string, targetPath string, ctime int64, mtime int64) error {
+func (s *Server) copyFileFromRelatedPath(from *client, sourcePath string, targetPath string, ctime int64, mtime int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -825,7 +945,7 @@ func (s *Server) copyFileFromRelatedPath(sourcePath string, targetPath string, c
 		}
 		return fmt.Errorf("path %q already exists", targetPath)
 	}
-	if err := s.ensureParentFoldersLocked(targetPath); err != nil {
+	if err := s.ensureParentFoldersLocked(from, targetPath); err != nil {
 		return err
 	}
 
@@ -835,21 +955,13 @@ func (s *Server) copyFileFromRelatedPath(sourcePath string, targetPath string, c
 	if mtime <= 0 {
 		mtime = source.MTime
 	}
-	cloned := &entry{
-		UID:    s.nextUID,
-		Path:   targetPath,
-		Folder: false,
-		Body:   append([]byte(nil), source.Body...),
-		CTime:  ctime,
-		MTime:  mtime,
-		Device: defaultDevice,
-	}
-	s.nextUID++
-	s.entriesBy[targetPath] = cloned
-	s.entriesByID[cloned.UID] = cloned
-	s.version++
-
-	return nil
+	return s.commitLocked(from, &entry{
+		Path:        targetPath,
+		RelatedPath: sourcePath,
+		Body:        source.Body,
+		CTime:       ctime,
+		MTime:       mtime,
+	})
 }
 
 func normalizePath(filePath string) string {
@@ -864,15 +976,6 @@ func normalizePath(filePath string) string {
 	}
 
 	return cleaned
-}
-
-func pieceCount(size int) int {
-	if size <= 0 {
-		return 0
-	}
-
-	const pieceSize = 2 * 1024 * 1024
-	return (size + pieceSize - 1) / pieceSize
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -902,15 +1005,6 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 	}
 
 	return true
-}
-
-func writeWSJSON(conn *websocket.Conn, payload any) error {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-
-	return conn.WriteMessage(websocket.TextMessage, body)
 }
 
 func withDefault(value string, fallback string) string {
