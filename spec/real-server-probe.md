@@ -41,6 +41,34 @@ Two connections, A and B, stand for the daemon and another device.
 | 13 | A sends nothing for 150 seconds, then pings. Is the connection still open? | 7 |
 | 14 | Delete everything the probe created. Final listing must equal the listing of step 1. | |
 
+Step 9 deletes the note of step 5 before A reconnects, because otherwise there is no
+tombstone that could be replayed.
+
+## Running it
+
+The program is `cmd/ob1-probe`. It uses the login of `ob1` and a folder in which
+`ob1 vault setup` was run for the test vault.
+
+```sh
+go build -o ob1-probe ./cmd/ob1-probe
+./ob1-probe plan      # steps, connections and limits; does not connect
+./ob1-probe run <vault-dir> --transcript probe.jsonl --report probe.md
+./ob1-probe cleanup <vault-dir> --transcript cleanup.jsonl   # only after an aborted run
+```
+
+- `run` writes the report also as `probe.json`. It refuses to overwrite files.
+- All paths it creates start with `ob1-probe-`. It sends no change for any other path.
+- It opens at most 7 connections. The limits in the code are 8 connections, 150
+  messages, 12 MiB of file bodies and 25 minutes.
+- It stops at the first error reply, except in step 7 and during the silence of step 13.
+  It then exits with status 1, lists what probably still exists, and sends nothing more.
+  Read the report before running `cleanup`, which deletes everything in the vault that
+  starts with `ob1-probe-`.
+- Close the Obsidian app on the test vault during the run. A change by another device
+  makes the final listing differ.
+- The transcript and the report contain paths and device names of the vault. Do not
+  commit them.
+
 ## After the probe
 
 - Record each answer in `spec/open-questions.md` and adjust the engine and the

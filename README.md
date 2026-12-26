@@ -224,6 +224,8 @@ Contributions are welcome! For bug fixes and small improvements, go ahead and op
 
 AI-assisted contributions are welcome. If you used AI tools, please verify and test all changes yourself before submitting, and mention the models used in your PR description.
 
+`cmd/ob1-probe` is a tool for development. It records how a sync server behaves, only with a separate test vault; see [spec/real-server-probe.md](spec/real-server-probe.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
