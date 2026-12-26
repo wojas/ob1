@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -15,9 +18,20 @@ import (
 	"github.com/wojas/ob1/internal/vaultstore"
 )
 
+const (
+	// shutdownLimit is how long requests in progress may take after a signal. The
+	// sync engine can need a few times five seconds more after that. The service
+	// files in doc/ allow for the sum.
+	shutdownLimit = 10 * time.Second
+
+	headerTimeout = 10 * time.Second
+	idleTimeout   = 2 * time.Minute
+)
+
 func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 	var listenAddr string
 	var allowNonLoopback bool
+	var opts apiserver.Options
 
 	cmd := &cobra.Command{
 		Use:   "api --listen HOST:PORT",
@@ -75,6 +89,9 @@ are not.
 			if err := validateListenAddress(listenAddr, allowNonLoopback); err != nil {
 				return err
 			}
+			if opts.StaleAfter <= 0 {
+				return errors.New("--stale-after must be positive")
+			}
 
 			logger := rt.NewLogger(*debug)
 			userState, err := rt.Store.Load()
@@ -92,43 +109,66 @@ are not.
 				return err
 			}
 
-			auth, err := apiserver.LoadOrCreateAuth(".")
-			if err != nil {
+			// Everything that can be wrong with the setup is found out before
+			// anything is synchronized.
+			manager := apiserver.NewManager(".", logger, userState.Token, vaultState, opts)
+			if err := manager.Lock(); err != nil {
 				return err
 			}
-			manager := apiserver.NewManager(".", logger, userState.Token, vaultState)
+			listener, err := (&net.ListenConfig{}).Listen(cmd.Context(), "tcp", listenAddr)
+			if err != nil {
+				return errors.Join(fmt.Errorf("listen on %s: %w", listenAddr, err), manager.Close())
+			}
+			defer listener.Close()
+			auth, err := apiserver.LoadOrCreateAuth(".")
+			if err != nil {
+				return errors.Join(err, manager.Close())
+			}
+			if _, err := exec.LookPath("rg"); err != nil {
+				logger.Warn("ripgrep is not installed or not in PATH; /api/ripgrep will fail", "error", err)
+			}
+
 			if err := manager.Start(cmd.Context()); err != nil {
 				return err
 			}
-			defer manager.Close()
-
-			listener, err := (&net.ListenConfig{}).Listen(cmd.Context(), "tcp", listenAddr)
-			if err != nil {
-				return fmt.Errorf("listen on %s: %w", listenAddr, err)
-			}
-			defer listener.Close()
-
-			server := &http.Server{
-				Handler: apiserver.NewServer(auth.Token, manager, logger).Handler(),
-			}
-			go func() {
-				<-cmd.Context().Done()
-				_ = server.Shutdown(context.Background())
-			}()
-
 			logger.Info("api server listening", "addr", listener.Addr().String())
-			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			err = serve(cmd.Context(), listener, apiserver.NewServer(auth.Token, manager, logger).Handler(), logger)
+			if err := errors.Join(err, manager.Close()); err != nil {
 				return err
 			}
+			logger.Info("api server stopped")
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&listenAddr, "listen", "", "explicit HOST:PORT to listen on; loopback is required unless --allow-non-loopback is set")
 	cmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "allow binding the API server to a non-loopback host")
+	cmd.Flags().DurationVar(&opts.StaleAfter, "stale-after", 2*time.Minute, "report the state \"stale\" when the last sync is longer ago than this")
 	_ = cmd.MarkFlagRequired("listen")
 
 	return cmd
+}
+
+// serve answers requests until ctx ends. It then takes no new ones, and gives
+// those in progress shutdownLimit to finish.
+func serve(ctx context.Context, listener net.Listener, handler http.Handler, logger *slog.Logger) error {
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: headerTimeout, IdleTimeout: idleTimeout}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+	}
+
+	logger.Info("shutting down; a second signal ends the process at once")
+	limit, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownLimit)
+	defer cancel()
+	if err := server.Shutdown(limit); err != nil {
+		logger.Warn("cutting off requests that did not finish in time", "error", err)
+		_ = server.Close()
+	}
+	return nil
 }
 
 func validateListenAddress(addr string, allowNonLoopback bool) error {

@@ -28,6 +28,7 @@ const (
 	cacheDirName  = "api-cache"
 	logsDirName   = "logs"
 	configDirName = ".ob1"
+	lockFileName  = "lock"
 	dirPerm       = 0o700
 	filePerm      = 0o600
 )
@@ -128,6 +129,13 @@ func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request)) http.Ha
 }
 
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
+	// Taken before the reply is made, so it never claims more than was true.
+	state, lastSync := s.manager.State()
+	w.Header().Set("X-Ob1-Sync-State", string(state))
+	if !lastSync.IsZero() {
+		w.Header().Set("X-Ob1-Last-Sync", lastSync.UTC().Format(time.RFC3339))
+	}
+
 	switch {
 	case r.URL.Path == "/api":
 		if r.Method != http.MethodGet {
@@ -138,6 +146,12 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, agentInstructions)
 	case r.URL.Path == "/api/notes" || strings.HasPrefix(r.URL.Path, "/api/notes/"):
 		s.handleNotes(w, r)
+	case r.URL.Path == "/api/status":
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
+			return
+		}
+		writeJSON(w, http.StatusOK, s.manager.Report())
 	case r.URL.Path == "/api/list":
 		s.handleList(w, r)
 	case r.URL.Path == "/api/ripgrep":
@@ -287,6 +301,10 @@ func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 	}
 	args = append(args, "--", q, ".")
 
+	if err := s.manager.Searchable(); err != nil {
+		writeHTTPError(w, err)
+		return
+	}
 	cmd := exec.CommandContext(r.Context(), "rg", args...)
 	cmd.Dir = s.manager.CacheFilesDir()
 	var stderr bytes.Buffer
@@ -492,6 +510,8 @@ func (e httpError) Error() string {
 	return e.message
 }
 
+const authRejectedHint = "The sync server does not accept the account token of the API. Tell the operator to run `ob1 login` and to restart `ob1 api`; until then only reading works, from the copy of the last sync. Retrying does not help before that."
+
 // fromEngine translates the errors of the sync engine that have a status of
 // their own.
 func fromEngine(err error) error {
@@ -501,19 +521,35 @@ func fromEngine(err error) error {
 		notReady    *syncengine.NotReadyError
 		unknown     *syncengine.UnknownOutcomeError
 		notMirrored *syncengine.NotMirroredError
+		initial     *syncengine.InitialSyncError
 	)
 	switch {
 	case errors.As(err, &parent):
 		return errHTTP(http.StatusConflict, parent.Error(), "Choose a different path; files cannot contain child paths.")
 	case errors.As(err, &tooLarge):
 		return errHTTP(http.StatusRequestEntityTooLarge, tooLarge.Error(), "Nothing was sent. The sync server does not take files of this size; write a smaller file.")
+	case errors.As(err, &initial):
+		out := httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    initial.Error(),
+			hint:       "The API has no complete copy of the vault yet, so it cannot tell what exists. Do not conclude that something is missing. Follow the progress with GET /api/status, wait for the time in Retry-After, and send the same request again.",
+			retryAfter: initial.RetryAfter,
+		}
+		if initial.AuthRejected {
+			out.hint = authRejectedHint
+		}
+		return out
 	case errors.As(err, &notReady):
-		return httpError{
+		out := httpError{
 			status:     http.StatusServiceUnavailable,
 			message:    notReady.Error(),
 			hint:       "The file was not changed. Writes are only possible while the API is connected and up to date. Wait for the time in Retry-After and send the same request again.",
 			retryAfter: notReady.RetryAfter,
 		}
+		if notReady.AuthRejected {
+			out.hint = "The file was not changed. " + authRejectedHint
+		}
+		return out
 	case errors.As(err, &unknown):
 		status := http.StatusBadGateway
 		if unknown.Timeout {
@@ -576,7 +612,7 @@ func defaultErrorHint(status int) string {
 	case http.StatusUnauthorized:
 		return "Get the bearer token from the API operator or configured environment and send Authorization: Bearer <token> on every /api request. Never read or modify .ob1/ state directly."
 	case http.StatusMethodNotAllowed:
-		return "Use GET for /api, /api/notes, /api/list, and /api/ripgrep; use PUT or DELETE only with /api/notes/<path>."
+		return "Use GET for /api, /api/status, /api/notes, /api/list, and /api/ripgrep; use PUT or DELETE only with /api/notes/<path>."
 	case http.StatusNotFound:
 		return "Call GET /api/list to discover valid vault paths."
 	default:

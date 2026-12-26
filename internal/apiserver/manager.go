@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wojas/ob1/internal/filelock"
 	"github.com/wojas/ob1/internal/syncengine"
 	"github.com/wojas/ob1/internal/vaultstore"
 )
@@ -24,24 +25,39 @@ type Manager struct {
 	logger  *slog.Logger
 	config  syncengine.Config // for changes before Start
 	engine  *syncengine.Engine
+	lock    *filelock.Lock
+	started time.Time
+
+	journalStatus func() any
 
 	logMu     sync.Mutex
 	actionLog *slog.Logger
 	logFile   *os.File
 }
 
-func NewManager(root string, logger *slog.Logger, userToken string, vaultState vaultstore.VaultState) *Manager {
+// Options are settings of the operator. Zero values mean the defaults.
+type Options struct {
+	// StaleAfter is how long after the last sync the state becomes "stale".
+	StaleAfter time.Duration
+}
+
+// NewManager returns a manager for the vault that is set up in root.
+func NewManager(root string, logger *slog.Logger, userToken string, vaultState vaultstore.VaultState, opts Options) *Manager {
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
 	cacheDir := filepath.Join(root, configDirName, cacheDirName)
 	m := &Manager{
 		logsDir: filepath.Join(cacheDir, logsDirName),
 		logger:  logger,
 	}
 	m.config = syncengine.Config{
-		Dir:    cacheDir,
-		Token:  userToken,
-		Vault:  vaultState,
-		Logger: logger,
-		Action: m.logAction,
+		Dir:        cacheDir,
+		Token:      userToken,
+		Vault:      vaultState,
+		Logger:     logger,
+		Action:     m.logAction,
+		StaleAfter: opts.StaleAfter,
 	}
 	return m
 }
@@ -52,21 +68,47 @@ func (m *Manager) SetObserver(observer func([]syncengine.Change)) {
 	m.config.Observer = observer
 }
 
-// Start opens the mirror and waits until it is up to date, except for files that
-// cannot be downloaded. It fails if the first connection to the server fails.
-// ctx only ends the wait; after a successful Start, Close ends everything.
+// SetJournalStatus registers a function whose result becomes the "journal"
+// section of GET /api/status. Call it before Start.
+func (m *Manager) SetJournalStatus(status func() any) {
+	m.journalStatus = status
+}
+
+// Lock makes sure that no other API uses the cache directory. Nothing else in it
+// may be touched before. Close releases the lock.
+func (m *Manager) Lock() error {
+	if m.lock != nil {
+		return nil
+	}
+	if err := os.MkdirAll(m.config.Dir, dirPerm); err != nil {
+		return fmt.Errorf("create api cache directory: %w", err)
+	}
+	lock, err := filelock.File(filepath.Join(m.config.Dir, lockFileName))
+	if errors.Is(err, filelock.ErrLocked) {
+		return fmt.Errorf("another `ob1 api` runs in this directory; stop it first: %s is %w", m.config.Dir, err)
+	}
+	if err != nil {
+		return fmt.Errorf("lock %s: %w", m.config.Dir, err)
+	}
+	m.lock = lock
+	return nil
+}
+
+// Start opens the mirror and synchronizes it in the background. It does not wait
+// for the network: when it returns, everything that is in the mirror from an
+// earlier run can be read. Close ends it; the end of ctx does not.
 func (m *Manager) Start(ctx context.Context) error {
-	if err := m.openActionLog(); err != nil {
+	if err := m.Lock(); err != nil {
 		return err
+	}
+	m.started = time.Now()
+	if err := m.openActionLog(); err != nil {
+		return errors.Join(err, m.Close())
 	}
 	m.logAction("manager_start", "cache_dir", m.config.Dir)
 
 	m.engine = syncengine.New(m.config)
-	err := m.engine.Start(context.WithoutCancel(ctx))
-	if err == nil {
-		err = m.engine.WaitSynced(ctx)
-	}
-	if err != nil {
+	if err := m.engine.Start(context.WithoutCancel(ctx)); err != nil {
 		m.logAction("manager_start_error", "error", err.Error())
 		return errors.Join(err, m.Close())
 	}
@@ -74,19 +116,30 @@ func (m *Manager) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close stops synchronizing, within bounded time.
+// Close stops synchronizing, within bounded time, and gives up the lock.
 func (m *Manager) Close() error {
 	var err error
 	if m.engine != nil {
 		err = m.engine.Close()
 	}
 	m.logAction("manager_close")
-	return errors.Join(err, m.closeActionLog())
+	return errors.Join(err, m.closeActionLog(), m.lock.Unlock())
 }
 
 // Status describes the synchronization. Call it after Start.
 func (m *Manager) Status() syncengine.Status {
 	return m.engine.Status()
+}
+
+// State returns the state of the mirror and the time of the last sync.
+func (m *Manager) State() (syncengine.State, time.Time) {
+	return m.engine.State()
+}
+
+// Searchable returns an error as long as a search would miss files because of
+// the initial sync.
+func (m *Manager) Searchable() error {
+	return m.engine.Available(true)
 }
 
 // ReadFile returns a mirrored file and its ETag, which is the one the listing
@@ -100,6 +153,9 @@ func (m *Manager) ReadFile(vaultPath string) ([]byte, string, error) {
 }
 
 func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([]EntryDTO, error) {
+	if err := m.engine.Available(false); err != nil {
+		return nil, err
+	}
 	entries := m.engine.Entries()
 	if recursive {
 		out := make([]EntryDTO, 0, len(entries))

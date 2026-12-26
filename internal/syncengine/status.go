@@ -37,6 +37,7 @@ type Status struct {
 	LastSync time.Time
 	// LastFullSync is when the state was last compared with the full listing.
 	LastFullSync time.Time
+	StaleAfter   time.Duration // see Config
 	// InitialSync is set until everything has been downloaded once.
 	InitialSync bool
 
@@ -117,6 +118,7 @@ func (e *Engine) Status() Status {
 		CaughtUp:     e.session != nil,
 		LastSync:     e.lastSync,
 		LastFullSync: e.lastFull,
+		StaleAfter:   e.cfg.StaleAfter,
 		AuthRejected: e.refused,
 		LastError:    e.lastErr,
 		Connections: ConnectionStatus{

@@ -335,6 +335,16 @@ func (h *apiHarness) stop() {
 
 func (h *apiHarness) start() error {
 	h.t.Helper()
+	if err := h.startOffline(); err != nil {
+		return err
+	}
+	h.sync()
+	return nil
+}
+
+// startOffline does not wait for the first sync.
+func (h *apiHarness) startOffline() error {
+	h.t.Helper()
 	manager := newTestManager(h.root, h.logger, h.userToken, h.vaultState)
 	if h.configure != nil {
 		h.configure(&manager.config)

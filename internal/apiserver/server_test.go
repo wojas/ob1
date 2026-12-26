@@ -290,6 +290,8 @@ func TestStartupLoadsIndexAndRemovesRemoteDeletes(t *testing.T) {
 		cancel()
 		t.Fatalf("restart manager: %v", err)
 	}
+	h.manager = manager
+	h.sync()
 	t.Cleanup(func() {
 		cancel()
 		_ = manager.Close()
@@ -427,12 +429,13 @@ func newAPIHarnessWithOptions(t *testing.T, opts testserver.Options) *apiHarness
 		_ = manager.Close()
 		remote.Close()
 	})
+	h.sync()
 	return h
 }
 
 // newTestManager returns a manager that does not make tests wait for retries.
 func newTestManager(root string, logger *slog.Logger, token string, state vaultstore.VaultState) *Manager {
-	manager := NewManager(root, logger, token, state)
+	manager := NewManager(root, logger, token, state, Options{})
 	manager.config.RetryMin = 5 * time.Millisecond
 	manager.config.RetryMax = 50 * time.Millisecond
 	manager.config.FileRetryMin = 20 * time.Millisecond
