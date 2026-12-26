@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/wojas/ob1/internal/obsidianapi"
+	"github.com/wojas/ob1/internal/syncengine"
 	"github.com/wojas/ob1/internal/testserver"
-	"github.com/wojas/ob1/internal/vaultcrypto"
 	"github.com/wojas/ob1/internal/vaultstore"
 )
 
@@ -33,6 +33,7 @@ type apiHarness struct {
 	manager    *Manager
 	httpServer *httptest.Server
 	ctxCancel  context.CancelFunc
+	configure  func(*syncengine.Config) // for the next start
 }
 
 func TestNotesAPIRequiresAuthAndEnforcesETags(t *testing.T) {
@@ -178,8 +179,11 @@ func TestListRegexpPathSafetyAndCache(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(h.root, ".ob1", "api-cache", "files", "notes", "a.md")); err != nil {
 		t.Fatalf("api cache was not materialized: %v", err)
 	}
+	if err := h.manager.Close(); err != nil {
+		t.Fatalf("close manager: %v", err)
+	}
 	logBody := readOnlyActionLog(t, h.root)
-	for _, want := range []string{"manager_start", "refresh_start", "apply_snapshot_start", "write_cache_file", "write_index"} {
+	for _, want := range []string{"manager_start", "connect", "caught_up", "write_cache_file", "write_index"} {
 		if !strings.Contains(logBody, want) {
 			t.Fatalf("api action log missing %q:\n%s", want, logBody)
 		}
@@ -244,13 +248,9 @@ func TestRipgrepSearchesMarkdownOnly(t *testing.T) {
 	}
 }
 
-func TestPollRefreshRecoversRemoteUpdates(t *testing.T) {
-	h := newAPIHarnessWithConfig(t, map[string][]byte{
+func TestRemoteUpdateReachesTheMirror(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{
 		"notes/a.md": []byte("first\n"),
-	}, func(manager *Manager) {
-		manager.pollInterval = 20 * time.Millisecond
-		manager.retryMin = 5 * time.Millisecond
-		manager.retryMax = 20 * time.Millisecond
 	})
 
 	if err := h.remote.SetFileBody("notes/a.md", []byte("second\n")); err != nil {
@@ -285,7 +285,7 @@ func TestStartupLoadsIndexAndRemovesRemoteDeletes(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	manager := NewManager(h.root, h.logger, h.userToken, h.vaultState)
+	manager := newTestManager(h.root, h.logger, h.userToken, h.vaultState)
 	if err := manager.Start(ctx); err != nil {
 		cancel()
 		t.Fatalf("restart manager: %v", err)
@@ -300,27 +300,6 @@ func TestStartupLoadsIndexAndRemovesRemoteDeletes(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h.root, ".ob1", "api-cache", "files", "notes", "a.md")); err != nil {
 		t.Fatalf("unchanged cached file should remain after restart: %v", err)
-	}
-}
-
-func TestRetryDelayBacksOffAndCaps(t *testing.T) {
-	minDelay := 2 * time.Second
-	maxDelay := 10 * time.Second
-	tests := []struct {
-		attempt int
-		want    time.Duration
-	}{
-		{attempt: 0, want: minDelay},
-		{attempt: 1, want: minDelay},
-		{attempt: 2, want: 4 * time.Second},
-		{attempt: 3, want: 8 * time.Second},
-		{attempt: 4, want: maxDelay},
-		{attempt: 20, want: maxDelay},
-	}
-	for _, tc := range tests {
-		if got := retryDelay(tc.attempt, minDelay, maxDelay); got != tc.want {
-			t.Fatalf("retryDelay(%d)=%s want %s", tc.attempt, got, tc.want)
-		}
 	}
 }
 
@@ -389,12 +368,12 @@ func (h *apiHarness) requestWithHeaders(method string, path string, body io.Read
 }
 
 func newAPIHarness(t *testing.T, initialFiles map[string][]byte) *apiHarness {
-	return newAPIHarnessWithConfig(t, initialFiles, nil)
+	return newAPIHarnessWithOptions(t, testserver.Options{InitialFiles: initialFiles})
 }
 
-func newAPIHarnessWithConfig(t *testing.T, initialFiles map[string][]byte, configure func(*Manager)) *apiHarness {
+func newAPIHarnessWithOptions(t *testing.T, opts testserver.Options) *apiHarness {
 	t.Helper()
-	remote, err := testserver.New(testserver.Options{InitialFiles: initialFiles})
+	remote, err := testserver.New(opts)
 	if err != nil {
 		t.Fatalf("start test server: %v", err)
 	}
@@ -418,33 +397,12 @@ func newAPIHarnessWithConfig(t *testing.T, initialFiles map[string][]byte, confi
 	if len(vaults.Vaults) == 0 {
 		t.Fatal("test server returned no vaults")
 	}
-	vault := vaults.Vaults[0]
-	rawKey, err := vaultcrypto.DeriveKey(remote.VaultPassword(), vault.Salt)
-	if err != nil {
-		t.Fatalf("derive key: %v", err)
-	}
-	keyHash, err := vaultcrypto.KeyHash(rawKey, vault.Salt, vault.EncryptionVersion)
-	if err != nil {
-		t.Fatalf("derive key hash: %v", err)
-	}
-	state := vaultstore.VaultState{
-		VaultID:           vault.ID,
-		VaultName:         vault.Name,
-		Host:              vault.Host,
-		Region:            vault.Region,
-		EncryptionVersion: vault.EncryptionVersion,
-		EncryptionKey:     vaultcrypto.EncodeKey(rawKey),
-		Salt:              vault.Salt,
-		KeyHash:           keyHash,
-		DeviceName:        "api-test",
-		UserEmail:         remote.Email(),
-		ConfiguredAt:      time.Now().UTC(),
+	state := remote.VaultState("api-test")
+	if state.VaultID != vaults.Vaults[0].ID || state.Host != vaults.Vaults[0].Host {
+		t.Fatalf("listed vault %+v is not the one of the test server", vaults.Vaults[0])
 	}
 
-	manager := NewManager(root, logger, session.Token, state)
-	if configure != nil {
-		configure(manager)
-	}
+	manager := newTestManager(root, logger, session.Token, state)
 	if err := manager.Start(ctx); err != nil {
 		cancel()
 		remote.Close()
@@ -470,6 +428,27 @@ func newAPIHarnessWithConfig(t *testing.T, initialFiles map[string][]byte, confi
 		remote.Close()
 	})
 	return h
+}
+
+// newTestManager returns a manager that does not make tests wait for retries.
+func newTestManager(root string, logger *slog.Logger, token string, state vaultstore.VaultState) *Manager {
+	manager := NewManager(root, logger, token, state)
+	manager.config.RetryMin = 5 * time.Millisecond
+	manager.config.RetryMax = 50 * time.Millisecond
+	manager.config.FileRetryMin = 20 * time.Millisecond
+	manager.config.FileRetryMax = 100 * time.Millisecond
+	manager.config.MaxConnections = 1000
+	return manager
+}
+
+// sync waits until the mirror has every change made on the server so far.
+func (h *apiHarness) sync() {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.manager.engine.WaitSynced(ctx); err != nil {
+		h.t.Fatalf("wait for the mirror: %v, status %+v", err, h.manager.Status())
+	}
 }
 
 func waitFor(t *testing.T, timeout time.Duration, ready func() bool) {

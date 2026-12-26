@@ -3,12 +3,14 @@ package apiserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wojas/ob1/internal/testserver"
 )
@@ -17,13 +19,24 @@ func TestPutFailsWhenUploadPieceIsNotAcknowledged(t *testing.T) {
 	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("old")})
 	etag := h.get("a.md").header.Get("ETag")
 
-	replies := append([]string{`{}`, `{"res":"weird"}`, `{"op":"other"}`, `{"res":"ok","err":"boom"}`}, testserver.ErrorReplies...)
-	for _, reply := range replies {
+	replies := map[string]int{
+		// The server says no.
+		`{"res":"ok","err":"boom"}`: http.StatusInternalServerError,
+		// Nobody knows what the server did.
+		`{}`:              http.StatusBadGateway,
+		`{"res":"weird"}`: http.StatusBadGateway,
+		`{"op":"other"}`:  http.StatusBadGateway,
+	}
+	for _, reply := range testserver.ErrorReplies {
+		replies[reply] = http.StatusInternalServerError
+	}
+	for reply, status := range replies {
 		h.remote.SetHook(faultOn("chunk", "a.md", testserver.Fault{Reply: reply}))
 		resp := h.put("a.md", "new", map[string]string{"If-Match": etag})
-		if resp.status != http.StatusInternalServerError {
-			t.Fatalf("PUT with ack %s: status=%d body=%s", reply, resp.status, resp.body)
+		if resp.status != status {
+			t.Fatalf("PUT with ack %s: status=%d want %d body=%s", reply, resp.status, status, resp.body)
 		}
+		h.sync()
 		if got := h.get("a.md"); got.body != "old" || got.header.Get("ETag") != etag {
 			t.Fatalf("mirror changed after ack %s: %q", reply, got.body)
 		}
@@ -93,12 +106,20 @@ func TestDamagedMirrorFileIsNotServed(t *testing.T) {
 	if got.status != http.StatusServiceUnavailable || got.header.Get("ETag") != "" || !strings.Contains(got.body, "hint") {
 		t.Fatalf("GET damaged file: status=%d etag=%q body=%s", got.status, got.header.Get("ETag"), got.body)
 	}
-	h.tamper("a.md", "alpha")
+	h.sync()
+	h.requireSameETag("a.md")
+	if err := os.Remove(h.mirrorPath("a.md")); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.get("a.md"); got.status != http.StatusServiceUnavailable {
+		t.Fatalf("GET removed file: status=%d body=%s", got.status, got.body)
+	}
+	h.sync()
 	h.requireSameETag("a.md")
 }
 
-// A sync that fails halfway leaves a newer file next to an older index. If the
-// note then returns to the older version, the file must follow.
+// A download that fails must not hold up others, and a note that then returns
+// to its older version must have that version in the mirror.
 func TestMirrorFollowsNoteThatRevertsAfterFailedSync(t *testing.T) {
 	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("one"), "b.md": []byte("one")})
 	h.remote.SetHook(faultOn("pull", "b.md", testserver.Fault{Reply: `{"err":"boom"}`}))
@@ -107,22 +128,27 @@ func TestMirrorFollowsNoteThatRevertsAfterFailedSync(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := h.manager.Refresh(context.Background()); err == nil {
-		t.Fatal("refresh succeeded although b.md cannot be downloaded")
+	h.sync()
+	if got := h.get("a.md"); got.body != "two" {
+		t.Fatalf("a.md is %q while b.md cannot be downloaded", got.body)
 	}
 	h.requireSameETag("a.md")
+	if got := h.get("b.md"); got.body != "one" {
+		t.Fatalf("b.md is %q, want the previous version", got.body)
+	}
+	h.requireSameETag("b.md")
 
 	h.remote.SetHook(nil)
 	if err := h.remote.SetFileBody("a.md", []byte("one")); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.manager.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	h.sync()
 	if got := h.get("a.md"); got.body != "one" {
 		t.Fatalf("a.md is %q, status %d", got.body, got.status)
 	}
 	h.requireSameETag("a.md")
+	waitFor(t, 5*time.Second, func() bool { return h.get("b.md").body == "two" })
+	h.requireSameETag("b.md")
 }
 
 func TestPutPreconditionsOnExistence(t *testing.T) {
@@ -223,8 +249,9 @@ func TestFailedDownloadNeverReachesTheMirror(t *testing.T) {
 		if err := h.remote.SetFileBody("a.md", []byte("new "+reply)); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.manager.Refresh(context.Background()); err == nil {
-			t.Fatalf("refresh succeeded with pull reply %s", reply)
+		h.sync()
+		if unavailable := h.manager.Status().Unavailable; unavailable.Count != 1 || unavailable.List[0].Path != "a.md" {
+			t.Fatalf("unavailable files after pull reply %s: %+v", reply, unavailable)
 		}
 		if got := h.get("a.md"); got.body != "old" {
 			t.Fatalf("mirror has %q after pull reply %s", got.body, reply)
@@ -232,34 +259,35 @@ func TestFailedDownloadNeverReachesTheMirror(t *testing.T) {
 	}
 
 	h.remote.SetHook(nil)
-	if err := h.manager.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := h.get("a.md"); !strings.HasPrefix(got.body, "new ") {
-		t.Fatalf("mirror has %q after recovery", got.body)
-	}
+	waitFor(t, 5*time.Second, func() bool { return strings.HasPrefix(h.get("a.md").body, "new ") })
+	h.requireSameETag("a.md")
 }
 
+// One file that cannot be downloaded must not prevent the start.
 func TestFailedDownloadAtStartupIsRetried(t *testing.T) {
-	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("old")})
-	h.stop()
-	if err := h.remote.SetFileBody("a.md", []byte("precious")); err != nil {
-		t.Fatal(err)
-	}
-	for _, reply := range badPulls {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("old"), "b.md": []byte("old")})
+	for i, reply := range badPulls {
+		h.stop()
 		h.remote.SetHook(faultOn("pull", "a.md", testserver.Fault{Reply: reply}))
-		if err := h.start(); err == nil {
-			t.Fatalf("start succeeded with pull reply %s", reply)
+		for _, path := range []string{"a.md", "b.md"} {
+			if err := h.remote.SetFileBody(path, fmt.Appendf(nil, "precious %d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := h.start(); err != nil {
+			t.Fatalf("start with pull reply %s: %v", reply, err)
+		}
+		if got := h.get("a.md"); got.body != "old" {
+			t.Fatalf("a.md after pull reply %s: status=%d body=%q", reply, got.status, got.body)
+		}
+		if got := h.get("b.md"); got.body != fmt.Sprintf("precious %d", i) {
+			t.Fatalf("b.md after pull reply %s: status=%d body=%q", reply, got.status, got.body)
 		}
 	}
 
 	h.remote.SetHook(nil)
-	if err := h.start(); err != nil {
-		t.Fatal(err)
-	}
-	if got := h.get("a.md"); got.body != "precious" {
-		t.Fatalf("mirror has %q after recovery", got.body)
-	}
+	want := fmt.Sprintf("precious %d", len(badPulls)-1)
+	waitFor(t, 5*time.Second, func() bool { return h.get("a.md").body == want })
 }
 
 func TestEmptyNotes(t *testing.T) {
@@ -307,7 +335,10 @@ func (h *apiHarness) stop() {
 
 func (h *apiHarness) start() error {
 	h.t.Helper()
-	manager := NewManager(h.root, h.logger, h.userToken, h.vaultState)
+	manager := newTestManager(h.root, h.logger, h.userToken, h.vaultState)
+	if h.configure != nil {
+		h.configure(&manager.config)
+	}
 	if err := manager.Start(context.Background()); err != nil {
 		return err
 	}

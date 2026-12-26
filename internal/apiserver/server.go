@@ -2,9 +2,7 @@ package apiserver
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,14 +20,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wojas/ob1/internal/remotelist"
-	"github.com/wojas/ob1/internal/vaultstore"
+	"github.com/wojas/ob1/internal/syncengine"
 )
 
 const (
 	authFileName  = "api-auth.json"
 	cacheDirName  = "api-cache"
-	filesDirName  = "files"
 	logsDirName   = "logs"
 	configDirName = ".ob1"
 	dirPerm       = 0o700
@@ -59,12 +55,11 @@ type RipgrepMatch struct {
 }
 
 type httpError struct {
-	status  int
-	message string
-	hint    string
+	status     int
+	message    string
+	hint       string
+	retryAfter time.Duration
 }
-
-var errMirrorMismatch = errHTTP(http.StatusServiceUnavailable, "local copy does not match the synchronized version", "Wait briefly and retry the GET. If it repeats, ask the operator to restart the API, which downloads damaged copies again. Do not write this file until a GET succeeds.")
 
 type statusRecorder struct {
 	http.ResponseWriter
@@ -161,7 +156,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		body, etag, _, err := s.manager.ReadFile(vaultPath)
+		body, etag, err := s.manager.ReadFile(vaultPath)
 		if err == nil {
 			w.Header().Set("ETag", etag)
 			w.Header().Set("X-Ob1-ETag", unquoteETag(etag))
@@ -195,17 +190,22 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "read request body", "Send the raw file bytes as the request body; the maximum accepted size is 64 MiB.")
 			return
 		}
-		etag, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*")
+		result, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*")
 		if err != nil {
 			writeHTTPError(w, err)
 			return
 		}
-		w.Header().Set("ETag", etag)
-		writeJSON(w, http.StatusOK, map[string]any{
+		payload := map[string]any{
 			"ok":   true,
-			"path": vaultPath,
-			"etag": unquoteETag(etag),
-		})
+			"path": result.Path,
+			"etag": result.Hash,
+		}
+		if result.MirrorPending {
+			payload["mirror"] = "pending"
+			payload["hint"] = "The file is stored in the vault. Do not send it again. GET and search show the previous version until the local copy is repaired, which happens automatically."
+		}
+		w.Header().Set("ETag", quoteETag(result.Hash))
+		writeJSON(w, http.StatusOK, payload)
 	case http.MethodDelete:
 		if vaultPath == "" {
 			writeError(w, http.StatusBadRequest, "file path is required", "Use /api/notes/<vault-relative-file-path> for DELETE.")
@@ -340,44 +340,42 @@ func validateVaultPath(raw string, allowRoot bool) (string, error) {
 		}
 		return "", errHTTP(http.StatusBadRequest, "path is required", "Use a vault-relative file path after /api/notes/.")
 	}
-	if strings.Contains(value, "\\") || strings.ContainsRune(value, 0) || path.IsAbs(value) {
+	switch err := syncengine.CheckPath(value); {
+	case errors.Is(err, syncengine.ErrPathSyntax):
 		return "", errHTTP(http.StatusBadRequest, "invalid path", "Use a slash-separated vault-relative path; absolute paths, backslashes, and NUL bytes are not allowed.")
-	}
-	parts := strings.Split(value, "/")
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return "", errHTTP(http.StatusBadRequest, "invalid path", "Remove empty, '.', and '..' path segments and retry with a normal vault-relative path.")
-		}
-	}
-	if vaultstore.IsStatePath(value) {
+	case errors.Is(err, syncengine.ErrPathSegment):
+		return "", errHTTP(http.StatusBadRequest, "invalid path", "Remove empty, '.', and '..' path segments and retry with a normal vault-relative path.")
+	case errors.Is(err, syncengine.ErrPathState):
 		return "", errHTTP(http.StatusBadRequest, "paths with a .ob1 segment are not allowed", "The .ob1 directory is private ob1 state and is never part of the vault. Other dot folders such as .obsidian are allowed.")
+	case err != nil:
+		return "", err
 	}
-	return strings.Join(parts, "/"), nil
+	return value, nil
 }
 
-func directChild(prefix string, entry remotelist.Entry) (remotelist.Entry, bool) {
+func directChild(prefix string, entry syncengine.Entry) (syncengine.Entry, bool) {
 	if prefix == "" {
 		if strings.Contains(entry.Path, "/") {
 			childName := strings.Split(entry.Path, "/")[0]
-			return remotelist.Entry{Path: childName, Folder: true}, true
+			return syncengine.Entry{Path: childName, Folder: true}, true
 		}
 		return entry, true
 	}
 	if !strings.HasPrefix(entry.Path, prefix+"/") {
-		return remotelist.Entry{}, false
+		return syncengine.Entry{}, false
 	}
 	rest := strings.TrimPrefix(entry.Path, prefix+"/")
 	if rest == "" {
-		return remotelist.Entry{}, false
+		return syncengine.Entry{}, false
 	}
 	if strings.Contains(rest, "/") {
 		childName := strings.Split(rest, "/")[0]
-		return remotelist.Entry{Path: prefix + "/" + childName, Folder: true}, true
+		return syncengine.Entry{Path: prefix + "/" + childName, Folder: true}, true
 	}
 	return entry, true
 }
 
-func dtoFromEntry(entry remotelist.Entry) EntryDTO {
+func dtoFromEntry(entry syncengine.Entry) EntryDTO {
 	dto := EntryDTO{
 		Path:  entry.Path,
 		Name:  path.Base(entry.Path),
@@ -402,11 +400,6 @@ func sortDTOs(entries []EntryDTO) {
 		}
 		return entries[i].Path < entries[j].Path
 	})
-}
-
-func plaintextHash(body []byte) string {
-	sum := sha256.Sum256(body)
-	return hex.EncodeToString(sum[:])
 }
 
 func quoteETag(hash string) string {
@@ -499,9 +492,63 @@ func (e httpError) Error() string {
 	return e.message
 }
 
+// fromEngine translates the errors of the sync engine that have a status of
+// their own.
+func fromEngine(err error) error {
+	var (
+		parent      *syncengine.ParentIsFileError
+		tooLarge    *syncengine.TooLargeError
+		notReady    *syncengine.NotReadyError
+		unknown     *syncengine.UnknownOutcomeError
+		notMirrored *syncengine.NotMirroredError
+	)
+	switch {
+	case errors.As(err, &parent):
+		return errHTTP(http.StatusConflict, parent.Error(), "Choose a different path; files cannot contain child paths.")
+	case errors.As(err, &tooLarge):
+		return errHTTP(http.StatusRequestEntityTooLarge, tooLarge.Error(), "Nothing was sent. The sync server does not take files of this size; write a smaller file.")
+	case errors.As(err, &notReady):
+		return httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    notReady.Error(),
+			hint:       "The file was not changed. Writes are only possible while the API is connected and up to date. Wait for the time in Retry-After and send the same request again.",
+			retryAfter: notReady.RetryAfter,
+		}
+	case errors.As(err, &unknown):
+		status := http.StatusBadGateway
+		if unknown.Timeout {
+			status = http.StatusGatewayTimeout
+		}
+		return errHTTP(status, unknown.Error(), "Do not repeat the request blindly. Wait about ten seconds for the API to reconnect, then GET the file: if it has your change, the write was stored. If not, retry with the ETag of that GET.")
+	case errors.As(err, &notMirrored):
+		out := httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    notMirrored.Error(),
+			hint:       "The file exists, but the API has no copy of it yet. Wait and retry the GET. Do not write this file before a GET succeeds.",
+			retryAfter: 2 * time.Second,
+		}
+		if notMirrored.Problem != "" {
+			out.hint = "The file exists, but downloading it failed. The API tries again by itself, at the latest after the time in Retry-After. Do not write this file before a GET succeeds; tell the operator if it stays unavailable."
+			out.retryAfter = max(time.Until(notMirrored.RetryAt), out.retryAfter)
+		}
+		return out
+	case errors.Is(err, syncengine.ErrDamaged):
+		return httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    err.Error(),
+			hint:       "The API downloads the file again. Wait briefly and retry the GET. Do not write this file before a GET succeeds.",
+			retryAfter: 2 * time.Second,
+		}
+	}
+	return err
+}
+
 func writeHTTPError(w http.ResponseWriter, err error) {
 	var httpErr httpError
-	if errors.As(err, &httpErr) {
+	if errors.As(fromEngine(err), &httpErr) {
+		if httpErr.retryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(httpErr.retryAfter.Seconds()))))
+		}
 		writeError(w, httpErr.status, httpErr.message, httpErr.hint)
 		return
 	}
