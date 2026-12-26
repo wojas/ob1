@@ -208,6 +208,7 @@ func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opt
 		}
 		return nil
 	})
+	cause := err
 	var unknown *syncengine.UnknownOutcomeError
 	switch {
 	case errors.Is(err, syncengine.ErrIsFolder):
@@ -229,6 +230,7 @@ func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opt
 		}
 		err = errHTTP(status, unknown.Error(), hint)
 	}
+	err = keepFolders(err, cause)
 	if err != nil {
 		m.logger.Warn("api append failed", "path", vaultPath, "error", err)
 		m.logAction("append_error", "path", vaultPath, "error", err.Error())
@@ -257,6 +259,7 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, resume boo
 		}
 		return nil
 	})
+	cause := err
 	var partial *syncengine.RenameError
 	switch {
 	case errors.As(err, &partial):
@@ -273,6 +276,7 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, resume boo
 	case errors.Is(err, syncengine.ErrSamePath):
 		err = errHTTP(http.StatusConflict, "source and target are the same path", "Nothing was changed. Accented letters in new names are always composed (NFC), so a rename to the decomposed form is not possible.")
 	}
+	err = keepFolders(err, cause)
 	if err != nil {
 		m.logger.Warn("api rename failed", "from", from, "to", to, "error", err)
 		m.logAction("rename_error", "from", from, "to", to, "error", err.Error())

@@ -58,11 +58,12 @@ var errChanged = errors.New("the file was changed")
 // their version, at most appendAttempts times. The same goes if their version turns out to
 // have been overwritten, see mergeAppend. The errors are those of Put, and
 // ErrNotText, NotMirroredError, ContendedError and those above.
-func (e *Engine) Append(ctx context.Context, path string, text []byte, opts AppendOptions, check Check) (AppendResult, error) {
+func (e *Engine) Append(ctx context.Context, path string, text []byte, opts AppendOptions, check Check) (_ AppendResult, err error) {
 	if err := e.beginWrite(ctx, path); err != nil {
 		return AppendResult{}, err
 	}
 	defer e.endWrite()
+	defer func() { err = e.withCreated(err) }()
 
 	request := vaultcrypto.PlaintextHash([]byte(strconv.Quote(path) + fmt.Sprint(opts.NoNewline, opts.MustExist) + string(text)))
 	var earlier *KeyRecord

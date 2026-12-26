@@ -191,6 +191,7 @@ func errOccurrences(message string, hint string, count int) error {
 func (m *Manager) Edit(ctx context.Context, vaultPath string, old string, new string, opts EditOptions) (EditResult, error) {
 	m.logAction("edit_start", "path", vaultPath, "old_bytes", len(old), "new_bytes", len(new), "has_key", opts.Key != "", "has_if_match", strings.TrimSpace(opts.IfMatch) != "")
 	result, err := m.edit(ctx, vaultPath, old, new, opts)
+	cause := err
 	var unknown *syncengine.UnknownOutcomeError
 	switch {
 	case errors.Is(err, syncengine.ErrIsFolder):
@@ -206,6 +207,7 @@ func (m *Manager) Edit(ctx context.Context, vaultPath string, old string, new st
 		}
 		err = errHTTP(status, unknown.Error(), hint)
 	}
+	err = keepFolders(err, cause)
 	if err != nil {
 		m.logger.Warn("api edit failed", "path", vaultPath, "error", err)
 		m.logAction("edit_error", "path", vaultPath, "error", err.Error())

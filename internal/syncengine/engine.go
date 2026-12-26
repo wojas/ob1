@@ -66,7 +66,8 @@ type Engine struct {
 	lastScan     time.Time
 	scanErr      string
 
-	keys Keys
+	keys    Keys
+	created []string // folders made by the current write; only used by the holder of writing
 
 	overwrites     []Overwrite // the last ones
 	overwriteCount int

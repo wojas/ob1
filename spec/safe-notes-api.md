@@ -561,10 +561,12 @@ The following applies to all requests that change something:
   the change created it again. For a rename, `path` can be the source: the renamed file then
   misses that change.
 
+- `created_folders` in an error: the missing parent folders that were created on the server
+  before the file was refused, or before the connection broke. They are not removed. The hint
+  says so too. A folder that was being created when the connection broke is not in the list.
 - `503 Service Unavailable` with `Retry-After`, and the same number as
   `retry_after_seconds` in the JSON: not connected, not up to date yet,
-  or another write takes too long. The file was not changed. Missing parent
-  folders may have been created. In the state `auth_rejected` the hint says that only
+  or another write takes too long. The file was not changed. In the state `auth_rejected` the hint says that only
   the operator can help.
 - `502 Bad Gateway` (connection lost, or an unknown reply) and `504 Gateway Timeout`
   (no reply): the write was sent and may or may not be stored. The mirror shows

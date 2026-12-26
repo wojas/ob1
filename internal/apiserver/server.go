@@ -576,24 +576,52 @@ func errMirrorGone(gone *syncengine.MirrorGoneError) error {
 	}
 }
 
-func writeHTTPError(w http.ResponseWriter, err error) {
+// keepFolders makes an error that takes the place of another one name the folders that
+// the write had created before it failed.
+func keepFolders(err error, from error) error {
+	var had, has *syncengine.CreatedFoldersError
+	if err == nil || !errors.As(from, &had) || errors.As(err, &has) {
+		return err
+	}
+	return &syncengine.CreatedFoldersError{Folders: had.Folders, Err: err}
+}
+
+const createdFoldersHint = "The parent folders in created_folders were created before that, and stay."
+
+// describe returns what to tell the client about an error.
+func describe(err error) httpError {
+	out := describeOne(err)
+	extra := map[string]any{}
+	if out.retryAfter > 0 {
+		extra["retry_after_seconds"] = int(math.Ceil(out.retryAfter.Seconds()))
+	}
+	var created *syncengine.CreatedFoldersError
+	if errors.As(err, &created) {
+		extra["created_folders"] = created.Folders
+		out.hint = strings.TrimSpace(out.hint + " " + createdFoldersHint)
+	}
+	maps.Copy(extra, out.extra)
+	out.extra = extra
+	return out
+}
+
+func describeOne(err error) httpError {
 	var httpErr httpError
 	if errors.As(fromEngine(err), &httpErr) {
-		if httpErr.retryAfter > 0 {
-			seconds := int(math.Ceil(httpErr.retryAfter.Seconds()))
-			w.Header().Set("Retry-After", strconv.Itoa(seconds))
-			extra := map[string]any{"retry_after_seconds": seconds}
-			maps.Copy(extra, httpErr.extra)
-			httpErr.extra = extra
-		}
-		writeErrorWith(w, httpErr.status, httpErr.message, httpErr.hint, httpErr.extra)
-		return
+		return httpErr
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		writeError(w, http.StatusNotFound, "path does not exist", "Look for the path with GET /api/list?ignore_case=true&regexp=<part of the name>; letter case matters in paths. The note can have been renamed or deleted.")
-		return
+		return httpError{status: http.StatusNotFound, message: "path does not exist", hint: "Look for the path with GET /api/list?ignore_case=true&regexp=<part of the name>; letter case matters in paths. The note can have been renamed or deleted."}
 	}
-	writeError(w, http.StatusInternalServerError, err.Error(), "The request failed, and repeating it at once will most likely fail again. GET the file to see what is there before you try again, and tell the operator if the error repeats.")
+	return httpError{status: http.StatusInternalServerError, message: err.Error(), hint: "The request failed, and repeating it at once will most likely fail again. GET the file to see what is there before you try again, and tell the operator if the error repeats."}
+}
+
+func writeHTTPError(w http.ResponseWriter, err error) {
+	httpErr := describe(err)
+	if seconds, ok := httpErr.extra["retry_after_seconds"].(int); ok {
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	}
+	writeErrorWith(w, httpErr.status, httpErr.message, httpErr.hint, httpErr.extra)
 }
 
 func writeError(w http.ResponseWriter, status int, message string, hint string) {

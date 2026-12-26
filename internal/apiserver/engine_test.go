@@ -1,6 +1,8 @@
 package apiserver
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -108,6 +110,43 @@ func TestPutOverTheServerLimit(t *testing.T) {
 	if resp := h.put("a.md", "x", nil); resp.status != http.StatusOK {
 		t.Fatalf("status=%d body=%s", resp.status, resp.body)
 	}
+}
+
+// A folder is a change of its own, and stays if the file in it is refused.
+func TestFoldersOfARefusedWrite(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("a"), "old/x.md": []byte("x")})
+	writes := []struct {
+		name  string
+		write func(path string) apiResponse
+	}{
+		{"put", func(path string) apiResponse { return h.put(path, "new", nil) }},
+		{"append", func(path string) apiResponse { return h.post("/api/append/"+path, "new") }},
+		{"rename", func(path string) apiResponse { return h.rename("a.md", path, etagOf("a")) }},
+	}
+	for _, tc := range writes {
+		folder := "old/" + tc.name
+		path := folder + "/deep/new.md"
+		h.remote.SetHook(faultOn("push", path, testserver.Fault{Reply: `{"err":"boom"}`}))
+		resp := tc.write(path)
+		resp.require(t, http.StatusInternalServerError, "boom", createdFoldersHint)
+		var reply struct {
+			Folders []string `json:"created_folders"`
+		}
+		requireNoError(t, json.Unmarshal([]byte(resp.body), &reply))
+		if fmt.Sprint(reply.Folders) != fmt.Sprint([]string{folder, folder + "/deep"}) {
+			t.Fatalf("%s: %s", tc.name, resp.body)
+		}
+		// They exist now, so another refusal does not name them.
+		if resp := tc.write(path); resp.status != http.StatusInternalServerError || strings.Contains(resp.body, "created_folders") {
+			t.Fatalf("%s: %s", tc.name, resp.body)
+		}
+		// An unknown outcome names them too, also where the API has other words for it.
+		h.remote.SetHook(faultOn("push", folder+"/2/new.md", testserver.Fault{Drop: true}))
+		tc.write(folder+"/2/new.md").require(t, http.StatusBadGateway, createdFoldersHint, `"created_folders"`)
+		h.remote.SetHook(nil)
+		h.sync()
+	}
+	h.requireContents(map[string]string{"a.md": "a", "old/x.md": "x"})
 }
 
 func TestPutThatCannotBeMirrored(t *testing.T) {

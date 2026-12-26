@@ -129,6 +129,17 @@ func (e *InitialSyncError) Error() string {
 	return "initial sync in progress: " + e.Reason
 }
 
+// CreatedFoldersError is an error of a write that has created parent folders before it
+// failed. They stay.
+type CreatedFoldersError struct {
+	Folders []string // in the order of their creation
+	Err     error
+}
+
+func (e *CreatedFoldersError) Error() string { return e.Err.Error() }
+
+func (e *CreatedFoldersError) Unwrap() error { return e.Err }
+
 // UnknownOutcomeError means that the connection broke during a write. The server
 // may or may not have stored it. The mirror shows which after the reconnect.
 type UnknownOutcomeError struct {

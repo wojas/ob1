@@ -312,9 +312,11 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 		}
 		return nil
 	})
+	cause := err
 	if errors.Is(err, syncengine.ErrIsFolder) {
 		err = errHTTP(http.StatusConflict, "path is a folder", "Choose a file path, or list the folder with GET before deciding where to write.")
 	}
+	err = keepFolders(err, cause)
 	if err != nil {
 		m.logger.Warn("api write failed", "path", vaultPath, "error", err)
 		m.logAction("put_error", "path", vaultPath, "error", err.Error())

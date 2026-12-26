@@ -44,11 +44,13 @@ func (own *ownWrite) matches(v version) bool {
 // error, the server has confirmed that it stored the file. An existing file is
 // only replaced under its exact path, see OtherNameError. If ctx ends before the
 // upload starts, Put returns its error and has written nothing.
-func (e *Engine) Put(ctx context.Context, path string, body []byte, check Check) (PutResult, error) {
+// If it fails after it has created parent folders, the error is a CreatedFoldersError.
+func (e *Engine) Put(ctx context.Context, path string, body []byte, check Check) (_ PutResult, err error) {
 	if err := e.beginWrite(ctx, path); err != nil {
 		return PutResult{}, err
 	}
 	defer e.endWrite()
+	defer func() { err = e.withCreated(err) }()
 
 	hash := vaultcrypto.PlaintextHash(body)
 	target, over, err := e.send(ctx, path, version{hash: hash, size: int64(len(body))}, body, check)
@@ -114,6 +116,7 @@ func (e *Engine) beginWrite(ctx context.Context, path string, more ...string) er
 		<-e.writing
 		return e.notReady("")
 	}
+	e.created = nil
 	return nil
 }
 
@@ -123,6 +126,14 @@ func (e *Engine) endWrite() {
 	e.broadcastLocked()
 	e.mu.Unlock()
 	<-e.writing
+}
+
+// withCreated adds the folders that this write has created to its error.
+func (e *Engine) withCreated(err error) error {
+	if err == nil || len(e.created) == 0 {
+		return err
+	}
+	return &CreatedFoldersError{Folders: e.created, Err: err}
 }
 
 // finishLocked hands the path of a write back to the worker.
@@ -230,6 +241,9 @@ func (e *Engine) push(ctx context.Context, s *session, own *ownWrite, renamedFro
 		return nil, err
 	}
 	e.confirm(own)
+	if own.want.folder {
+		e.created = append(e.created, own.path)
+	}
 	return over, nil
 }
 

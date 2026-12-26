@@ -103,11 +103,12 @@ func (e *Engine) knownRename(from string, to string, hash string) *KeyRecord {
 // interrupted after it may have stored the target, the same call completes it: only
 // the source is deleted, or nothing if that is gone. The engine remembers its renames as
 // long as Keys; resume says that the caller knows of one.
-func (e *Engine) Rename(ctx context.Context, from string, to string, resume bool, check Check) (RenameResult, error) {
+func (e *Engine) Rename(ctx context.Context, from string, to string, resume bool, check Check) (_ RenameResult, err error) {
 	if err := e.beginWrite(ctx, from, to); err != nil {
 		return RenameResult{}, err
 	}
 	defer e.endWrite()
+	defer func() { err = e.withCreated(err) }()
 
 	// The server can ask for the body again. If the source is gone, admitRename
 	// finds out what that means.
