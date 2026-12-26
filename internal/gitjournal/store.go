@@ -58,6 +58,9 @@ func openStore(path string, ref plumbing.ReferenceName) (*store, *config.Config,
 		}
 	}
 	dir, err := gitDir(path)
+	if errors.Is(err, git.ErrRepositoryNotExists) {
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -112,6 +115,28 @@ func gitDir(path string) (string, error) {
 		}
 	}
 	return dir, nil
+}
+
+// Folders returns the folders that belong to the repository at path: path itself,
+// the git directory, and the top folders of all worktrees. If there is no
+// repository, that is only path.
+func Folders(path string) []string {
+	out := []string{path}
+	dir, err := gitDir(path)
+	if err != nil {
+		return out
+	}
+	out = append(out, dir)
+	if filepath.Base(dir) == ".git" {
+		out = append(out, filepath.Dir(dir))
+	}
+	linked, _ := filepath.Glob(filepath.Join(escapeGlob(dir), "worktrees", "*", "gitdir"))
+	for _, name := range linked {
+		if data, err := os.ReadFile(name); err == nil {
+			out = append(out, filepath.Dir(resolve(filepath.Dir(name), strings.TrimSpace(string(data)))))
+		}
+	}
+	return out
 }
 
 func resolve(base, path string) string {

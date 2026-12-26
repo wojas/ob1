@@ -5,9 +5,9 @@ import (
 	"strings"
 )
 
-// checkPath rejects anything that is not a plain, slash-separated, relative
+// CheckPath rejects anything that is not a plain, slash-separated, relative
 // path, and any path that has a segment named .git or .ob1.
-func checkPath(p string) error {
+func CheckPath(p string) error {
 	for seg := range strings.SplitSeq(p, "/") {
 		if err := checkSegment(seg); err != nil {
 			return fmt.Errorf("%w %q: %w", ErrInvalidPath, p, err)

@@ -1,9 +1,11 @@
 package gitjournal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -227,11 +229,16 @@ func TestPushErrorHidesPassword(t *testing.T) {
 	defer srv.Close()
 	path := filepath.Join(t.TempDir(), "repo")
 	remote := strings.Replace(srv.URL, "://", "://user:s3cret%2F@", 1) + "/x"
-	j := openTest(t, Options{Path: path, PushRemote: remote, PushInterval: time.Millisecond})
+	var logs bytes.Buffer
+	j := openTest(t, Options{Path: path, PushRemote: remote, PushInterval: time.Millisecond, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 	must(j.Record(ctx, []Change{up("a", "1")}, ""))(t)
 	st := waitFor(t, j, "failure", func(st Status) bool { return st.PushError != "" })
-	if strings.Contains(st.PushError, "s3cret") {
-		t.Errorf("password in status: %s", st.PushError)
+	_ = j.Close(ctx) // ends the logging
+	if strings.Contains(st.PushError+st.PushRemote+logs.String(), "s3cret") {
+		t.Errorf("password in status or log: %+v %s", st, logs.String())
+	}
+	if !strings.Contains(logs.String(), "cannot push") {
+		t.Errorf("not logged: %s", logs.String())
 	}
 
 	p := &pusher{endpoint: transport.Endpoint{Protocol: "https", User: "t0ken"}}

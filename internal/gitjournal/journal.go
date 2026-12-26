@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +24,8 @@ var (
 	// ErrBranchCheckedOut means that the branch is checked out in a worktree,
 	// which would look modified after every commit.
 	ErrBranchCheckedOut = errors.New("journal branch is checked out in a worktree")
+	// ErrInvalidOptions means that Open can never work with these Options.
+	ErrInvalidOptions = errors.New("invalid journal settings")
 	// ErrInvalidPath means that a Change has a path that cannot be recorded.
 	ErrInvalidPath = errors.New("invalid path")
 	// ErrPushRejected means that the branch on the remote has commits that are
@@ -29,6 +33,18 @@ var (
 	ErrPushRejected = errors.New("push rejected: not a fast-forward, the remote branch has other commits")
 	// ErrClosed is returned after Close.
 	ErrClosed = errors.New("journal is closed")
+)
+
+// Change.Open can return these instead of contents.
+var (
+	// ErrGone means that the file does not exist any more. It is deleted.
+	ErrGone = errors.New("file is gone")
+	// ErrLeaveOut means that the file exists but is not to be recorded. It is
+	// deleted from the branch, and the commit message says why.
+	ErrLeaveOut = errors.New("file is left out")
+	// ErrKeep means that the contents are not known now. The branch keeps what it
+	// has.
+	ErrKeep = errors.New("contents are not known")
 )
 
 // Options configures a Journal. Path and Branch are required.
@@ -58,15 +74,24 @@ type Options struct {
 	// PushTimeout limits one push. It defaults to 30 minutes, because the
 	// first push sends everything.
 	PushTimeout time.Duration
+
+	// Logger is told about every push. It defaults to nothing.
+	Logger *slog.Logger
 }
 
 // Change is the new state of one file. Either Delete is set, or the content is
-// in Body, or it is read from Open if that is not nil.
+// in Body, or it is read from Open if that is not nil. Open is called while
+// recording, so only one body at a time is in memory.
 type Change struct {
 	Path   string // slash-separated, relative to the top of the vault
 	Body   []byte
 	Open   func() (io.ReadCloser, error)
 	Delete bool
+	// LeftOut says of a Delete that the file still exists, see ErrLeaveOut.
+	LeftOut bool
+	// Origin says in the commit message where the change comes from. It defaults
+	// to "sync".
+	Origin string
 }
 
 // Result describes what Record or Reconcile did.
@@ -85,9 +110,10 @@ type Status struct {
 	CommitTime time.Time `json:"commit_time,omitzero"`
 	Error      string    `json:"error,omitempty"` // of the last Record or Reconcile, cleared by a success
 
-	Push         bool      `json:"push"`          // a remote is configured
-	PushPending  bool      `json:"push_pending"`  // the tip is not known to be on the remote
-	PushRejected bool      `json:"push_rejected"` // see ErrPushRejected; no more pushes until the next Open
+	Push         bool      `json:"push"`                  // a remote is configured
+	PushRemote   string    `json:"push_remote,omitempty"` // as in Options, without credentials
+	PushPending  bool      `json:"push_pending"`          // the tip is not known to be on the remote
+	PushRejected bool      `json:"push_rejected"`         // see ErrPushRejected; no more pushes until the next Open
 	PushTime     time.Time `json:"push_time,omitzero"`
 	PushError    string    `json:"push_error,omitempty"` // of the last push, cleared by a success
 }
@@ -115,11 +141,11 @@ type Journal struct {
 // even if nothing is recorded.
 func Open(opts Options) (*Journal, error) {
 	if opts.Path == "" {
-		return nil, errors.New("no repository path")
+		return nil, fmt.Errorf("%w: no repository path", ErrInvalidOptions)
 	}
 	ref := plumbing.NewBranchReferenceName(opts.Branch)
 	if err := ref.Validate(); err != nil || strings.HasPrefix(opts.Branch, "refs/") {
-		return nil, fmt.Errorf("invalid branch name %q", opts.Branch)
+		return nil, fmt.Errorf("%w: branch name %q", ErrInvalidOptions, opts.Branch)
 	}
 	j := &Journal{
 		name:   orDefault(opts.AuthorName, "ob1"),
@@ -129,7 +155,7 @@ func Open(opts Options) (*Journal, error) {
 		status: Status{Branch: opts.Branch},
 	}
 	if strings.ContainsAny(j.name+j.email, "<>\n\x00") {
-		return nil, fmt.Errorf("invalid author %q <%s>", j.name, j.email)
+		return nil, fmt.Errorf("%w: author %q <%s>", ErrInvalidOptions, j.name, j.email)
 	}
 
 	st, cfg, err := openStore(opts.Path, ref)
@@ -161,6 +187,7 @@ func Open(opts Options) (*Journal, error) {
 			return nil, err
 		}
 		j.status.Push = true
+		j.status.PushRemote = redactURL(opts.PushRemote)
 		j.status.PushPending = !j.tip.IsZero()
 		go j.pusher.run(j.tip)
 	}
@@ -184,43 +211,106 @@ func orDefault(s, def string) string {
 // does not matter when a file and a folder trade places. If any path is invalid,
 // nothing is recorded and the error is ErrInvalidPath.
 func (j *Journal) Record(ctx context.Context, changes []Change, message string) (Result, error) {
-	for _, c := range changes {
-		if err := checkPath(c.Path); err != nil {
-			return Result{}, j.done(err)
-		}
+	if err := checkPaths(changes); err != nil {
+		return Result{}, j.done(err)
 	}
 	return j.update(ctx, message, func(root *node) (Result, []Change, error) {
-		var applied []Change
-		for _, c := range changes {
-			if err := ctx.Err(); err != nil {
+		applied, err := j.applyAll(ctx, root, changes)
+		return Result{}, applied, err
+	})
+}
+
+// ReconcileFiles is like Record, but files names everything that exists: all
+// other files are deleted from the branch. The commit message calls every change
+// a "reconcile". A file whose Open returns ErrKeep stays as it is in the branch.
+//
+// Unlike Reconcile, it depends neither on how a filesystem spells the names of
+// the files, nor on all of them being there.
+func (j *Journal) ReconcileFiles(ctx context.Context, files []Change, message string) (Result, error) {
+	if err := checkPaths(files); err != nil {
+		return Result{}, j.done(err)
+	}
+	files = slices.Clone(files)
+	named := make(map[string]bool, len(files))
+	for i := range files {
+		files[i].Origin = originReconcile
+		named[files[i].Path] = true
+	}
+	return j.update(ctx, message, func(root *node) (Result, []Change, error) {
+		var before []string
+		top := &entry{dir: root}
+		if err := top.files(j.store, "", func(p string) { before = append(before, strings.TrimPrefix(p, "/")) }); err != nil {
+			return Result{}, nil, err
+		}
+		slices.Sort(before)
+		applied, err := j.applyAll(ctx, root, files)
+		if err != nil {
+			return Result{}, nil, err
+		}
+		for _, p := range before {
+			if named[p] {
+				continue
+			}
+			// It does nothing if another file has taken the place already.
+			if _, err := root.remove(j.store, p); err != nil {
 				return Result{}, nil, err
 			}
-			changed, err := j.apply(root, c)
-			if err != nil {
-				return Result{}, nil, fmt.Errorf("record %q: %w", c.Path, err)
-			}
-			if changed {
-				applied = append(applied, Change{Path: c.Path, Delete: c.Delete})
-			}
+			applied = append(applied, Change{Path: p, Delete: true, Origin: originReconcile})
 		}
 		return Result{}, applied, nil
 	})
 }
 
-func (j *Journal) apply(root *node, c Change) (bool, error) {
+func checkPaths(changes []Change) error {
+	for _, c := range changes {
+		if err := CheckPath(c.Path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyAll returns the changes that had an effect, without their contents.
+func (j *Journal) applyAll(ctx context.Context, root *node, changes []Change) ([]Change, error) {
+	var applied []Change
+	for _, c := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		changed, err := j.apply(root, &c)
+		if err != nil {
+			return nil, fmt.Errorf("record %q: %w", c.Path, err)
+		}
+		if changed {
+			applied = append(applied, Change{Path: c.Path, Delete: c.Delete, LeftOut: c.LeftOut, Origin: c.Origin})
+		}
+	}
+	return applied, nil
+}
+
+// apply updates c if its Open turns it into a Delete.
+func (j *Journal) apply(root *node, c *Change) (bool, error) {
+	data := c.Body
+	if c.Open != nil && !c.Delete {
+		r, err := c.Open()
+		switch {
+		case errors.Is(err, ErrKeep):
+			return false, nil
+		case errors.Is(err, ErrGone):
+			c.Delete = true
+		case errors.Is(err, ErrLeaveOut):
+			c.Delete, c.LeftOut = true, true
+		case err != nil:
+			return false, err
+		default:
+			data, err = io.ReadAll(r)
+			if err := errors.Join(err, r.Close()); err != nil {
+				return false, err
+			}
+		}
+	}
 	if c.Delete {
 		return root.remove(j.store, c.Path)
-	}
-	data := c.Body
-	if c.Open != nil {
-		r, err := c.Open()
-		if err != nil {
-			return false, err
-		}
-		data, err = io.ReadAll(r)
-		if err := errors.Join(err, r.Close()); err != nil {
-			return false, err
-		}
 	}
 	h := plumbing.ComputeHash(plumbing.BlobObject, data)
 	changed, err := root.set(j.store, c.Path, h)

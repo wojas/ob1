@@ -309,6 +309,9 @@ func TestOpenErrors(t *testing.T) {
 			if err == nil {
 				t.Fatal("no error")
 			}
+			if tt.name != "a file" && !errors.Is(err, ErrInvalidOptions) {
+				t.Errorf("not reported as invalid: %v", err)
+			}
 			if strings.Contains(err.Error(), "secret") {
 				t.Errorf("password in error: %v", err)
 			}
@@ -404,6 +407,67 @@ func TestReconcile(t *testing.T) {
 	must(j.Reconcile(ctx, t.TempDir(), nil, "all gone"))(t)
 	wantContent(t, path, map[string]string{})
 	fsck(t, path)
+}
+
+func opening(path string, body string, err error) Change {
+	return Change{Path: path, Open: func() (io.ReadCloser, error) {
+		if err != nil {
+			return nil, err
+		}
+		return io.NopCloser(strings.NewReader(body)), nil
+	}}
+}
+
+func TestOpenDecides(t *testing.T) {
+	path := t.TempDir()
+	j := openTest(t, Options{Path: path})
+	must(j.Record(ctx, []Change{up("gone", "1"), up("out", "1"), up("kept", "1")}, ""))(t)
+	res := must(j.Record(ctx, []Change{
+		opening("gone", "", ErrGone), opening("out", "", ErrLeaveOut), opening("kept", "", ErrKeep),
+		opening("no1", "", ErrGone), opening("no2", "", ErrLeaveOut), opening("no3", "", ErrKeep),
+	}, ""))(t)
+	wantContent(t, path, map[string]string{"kept": "1"})
+	if got := tipCommit(t, path, testBranch).Message; res.Changed != 2 || got != "sync: 2 files\n\ndelete gone\nleave out out\n" {
+		t.Errorf("%+v, message %q", res, got)
+	}
+}
+
+func TestReconcileFiles(t *testing.T) {
+	path := t.TempDir()
+	j := openTest(t, Options{Path: path})
+	must(j.Record(ctx, []Change{
+		up("same", "1"), up("dir/changed", "1"), up("dir/unlisted", "1"), up("kept", "1"), up("out", "1"),
+		up("folder/x", "1"), up("file", "1"),
+	}, ""))(t)
+	files := []Change{
+		opening("same", "1", nil), opening("dir/changed", "2", nil), opening("kept", "", ErrKeep), opening("out", "", ErrLeaveOut),
+		opening("folder", "now a file", nil), opening("file/x", "now a folder", nil), opening("Same", "other case", nil),
+	}
+	want := map[string]string{
+		"same": "1", "dir/changed": "2", "kept": "1", "folder": "now a file", "file/x": "now a folder", "Same": "other case",
+	}
+	must(j.ReconcileFiles(ctx, files, ""))(t)
+	wantContent(t, path, want)
+	wantMessage := "reconcile: 8 files\n\nupdate dir/changed\nleave out out\nupdate folder\nupdate file/x\nupdate Same\n" +
+		"delete dir/unlisted\ndelete file\ndelete folder/x\n"
+	if got := tipCommit(t, path, testBranch).Message; got != wantMessage {
+		t.Errorf("message %q\nwant %q", got, wantMessage)
+	}
+	fsck(t, path)
+
+	if res := must(j.ReconcileFiles(ctx, files, ""))(t); res.Commit != "" {
+		t.Error("a second commit without changes")
+	}
+	if _, err := j.ReconcileFiles(ctx, []Change{up(".git/x", "")}, ""); !errors.Is(err, ErrInvalidPath) {
+		t.Error(err)
+	}
+	bad := errors.New("bad disk")
+	if _, err := j.ReconcileFiles(ctx, []Change{opening("same", "", bad)}, ""); !errors.Is(err, bad) {
+		t.Error(err)
+	}
+	wantContent(t, path, want)
+	must(j.ReconcileFiles(ctx, nil, ""))(t)
+	wantContent(t, path, map[string]string{})
 }
 
 func TestReconcileReplacesOtherModes(t *testing.T) {
@@ -581,6 +645,28 @@ func TestNonBareRepository(t *testing.T) {
 	}
 }
 
+func TestFolders(t *testing.T) {
+	needGit(t)
+	dir := must(filepath.EvalSymlinks(t.TempDir()))(t)
+	main, linked, bare := filepath.Join(dir, "main"), filepath.Join(dir, "linked"), filepath.Join(dir, "bare")
+	runGit(t, dir, "init", "-q", main)
+	runGit(t, main, "commit", "-q", "--allow-empty", "-m", "x")
+	runGit(t, main, "worktree", "add", "-q", linked)
+	runGit(t, dir, "init", "-q", "--bare", bare)
+	gitDir := filepath.Join(main, ".git")
+	for path, want := range map[string][]string{
+		main:                      {main, gitDir, main, linked},
+		gitDir:                    {gitDir, gitDir, main, linked},
+		linked:                    {linked, gitDir, main, linked},
+		bare:                      {bare, bare},
+		filepath.Join(dir, "new"): {filepath.Join(dir, "new")},
+	} {
+		if got := Folders(path); !slices.Equal(got, want) {
+			t.Errorf("%s: %q", path, got)
+		}
+	}
+}
+
 func TestRefusesSHA256(t *testing.T) {
 	needGit(t)
 	path := t.TempDir()
@@ -670,6 +756,9 @@ func TestMessage(t *testing.T) {
 		{[]Change{del("a.md")}, "sync: delete a.md\n"},
 		{[]Change{up("a\nb", "")}, "sync: update \"a\\nb\"\n"},
 		{[]Change{up("a", ""), del("b")}, "sync: 2 files\n\nupdate a\ndelete b\n"},
+		{[]Change{{Path: "a", Delete: true, LeftOut: true, Origin: "api"}}, "api: leave out a\n"},
+		{[]Change{{Path: "a", Origin: "api"}, {Path: "b", Origin: "api"}}, "api: 2 files\n\nupdate a\nupdate b\n"},
+		{[]Change{up("a", ""), {Path: "b", Origin: "api"}}, "api+sync: 2 files\n\nsync: update a\napi: update b\n"},
 	}
 	for _, tt := range tests {
 		if got := Message(tt.changes); got != tt.want {

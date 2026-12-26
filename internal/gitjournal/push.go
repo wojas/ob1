@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -40,6 +41,7 @@ type pusher struct {
 	interval time.Duration
 	backoff  time.Duration // maximum
 	timeout  time.Duration
+	logger   *slog.Logger
 
 	tips    chan plumbing.Hash // newest tip, at most one
 	closing chan struct{}
@@ -52,14 +54,14 @@ func newPusher(j *Journal, cfg *config.Config, opts Options) (*pusher, error) {
 	target := opts.PushRemote
 	if r, ok := cfg.Remotes[target]; ok {
 		if len(r.URLs) == 0 {
-			return nil, fmt.Errorf("push remote %q has no URL", target)
+			return nil, fmt.Errorf("%w: push remote %q has no URL", ErrInvalidOptions, target)
 		}
 		target = r.URLs[len(r.URLs)-1] // a pushurl comes last
 		if ep, err := transport.NewEndpoint(target); err == nil && ep.Protocol == "file" && !strings.Contains(target, "://") {
 			target = resolve(opts.Path, target)
 		}
 	} else if !strings.ContainsAny(target, `/\:`) {
-		return nil, fmt.Errorf("push remote %q is not in the repository config, and is not a URL or path", target)
+		return nil, fmt.Errorf("%w: push remote %q is not in the repository config, and is not a URL or path", ErrInvalidOptions, target)
 	}
 	ep, err := transport.NewEndpoint(target)
 	if err == nil {
@@ -67,7 +69,7 @@ func newPusher(j *Journal, cfg *config.Config, opts Options) (*pusher, error) {
 	}
 	if err != nil {
 		// Leave out the error, which may have the URL with a password.
-		return nil, fmt.Errorf("push remote %q: unsupported or invalid URL", redactURL(target))
+		return nil, fmt.Errorf("%w: push remote %q: unsupported or invalid URL", ErrInvalidOptions, redactURL(target))
 	}
 	p := &pusher{
 		j:        j,
@@ -76,8 +78,12 @@ func newPusher(j *Journal, cfg *config.Config, opts Options) (*pusher, error) {
 		backoff:  durationOr(opts.PushMaxBackoff, time.Hour),
 		timeout:  durationOr(opts.PushTimeout, 30*time.Minute),
 		tips:     make(chan plumbing.Hash, 1),
+		logger:   opts.Logger,
 		closing:  make(chan struct{}),
 		done:     make(chan struct{}),
+	}
+	if p.logger == nil {
+		p.logger = slog.New(slog.DiscardHandler)
 	}
 	p.backoff = max(p.backoff, p.interval)
 	p.ctx, p.cancel = context.WithCancel(context.Background())
@@ -182,16 +188,23 @@ func (p *pusher) run(tip plumbing.Hash) {
 func (p *pusher) report(tip plumbing.Hash, err error) (rejected bool) {
 	st := &p.j.status
 	p.j.mu.Lock()
-	defer p.j.mu.Unlock()
 	if err == nil {
 		st.PushError = ""
 		st.PushTime = time.Now()
 		st.PushPending = st.Commit != tip.String()
-		return false
+	} else {
+		st.PushError = p.redact(err.Error())
+		st.PushRejected = errors.Is(err, ErrPushRejected)
 	}
-	st.PushError = p.redact(err.Error())
-	st.PushRejected = errors.Is(err, ErrPushRejected)
-	return st.PushRejected
+	now := *st
+	p.j.mu.Unlock()
+
+	if err == nil {
+		p.logger.Info("journal pushed", "branch", now.Branch, "commit", tip.String())
+	} else {
+		p.logger.Warn("cannot push the journal", "branch", now.Branch, "error", now.PushError, "gives_up", now.PushRejected)
+	}
+	return now.PushRejected
 }
 
 // redact removes the password from msg. For http(s) a user name without a
