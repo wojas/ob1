@@ -518,7 +518,8 @@ Writes raw request bytes as a vault file.
 
 The following applies to all requests that change something:
 
-- `503 Service Unavailable` with `Retry-After`: not connected, not up to date yet,
+- `503 Service Unavailable` with `Retry-After`, and the same number as
+  `retry_after_seconds` in the JSON: not connected, not up to date yet,
   or another write takes too long. The file was not changed. Missing parent
   folders may have been created. In the state `auth_rejected` the hint says that only
   the operator can help.
@@ -526,7 +527,8 @@ The following applies to all requests that change something:
   (no reply): the write was sent and may or may not be stored. The mirror shows
   the truth after the reconnect.
 - `413 Content Too Large`: the encrypted file is larger than the
-  `perFileMax` of the server, or 199 MiB if it did not send one. Nothing was sent.
+  `perFileMax` of the server, or 199 MiB if it did not send one, or the request body is
+  larger than 64 MiB (64 KiB for a rename). Nothing was sent.
 - `500 Internal Server Error`: the server refused the change.
 
 Example:
@@ -609,7 +611,7 @@ If-Match: "abc123..."
   with a slash returns `400`.
 - `resume` is optional. `true` says that an earlier attempt was interrupted, see below. Do
   not send it otherwise.
-- `409 Conflict`: the source is a folder, the target exists, a path
+- `409 Conflict`: the source is a folder, the target exists or is a folder, a path
   differs only in letter case or Unicode form from another existing file, or both are the
   same path. A rename that changes only the letter case of the source is possible, on
   every filesystem.
@@ -737,6 +739,10 @@ clear recovery path exists:
   "hint": "Refetch the file, merge your intended change with the latest body, then retry with the new ETag."
 }
 ```
+
+An error with a `Retry-After` header has the same number of seconds as `retry_after_seconds`.
+An unknown endpoint returns `404` with a hint that names the endpoints, and a path that is
+not in the vault `404` with a hint that says how to look for it.
 
 Helpful hints are expected for authentication failures, invalid paths, invalid
 regexp or ripgrep parameters, missing or stale `If-Match`, unsupported folder

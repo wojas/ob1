@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -24,9 +25,22 @@ const (
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 	if err != nil {
-		return nil, errHTTP(http.StatusBadRequest, "read request body", "Send the raw file bytes as the request body; the maximum accepted size is 64 MiB.")
+		return nil, errBody(err, "Send the text or the file as the raw request body.")
 	}
 	return body, nil
+}
+
+// errBody translates an error of reading a request body that may have a limit.
+func errBody(err error, hint string) error {
+	var tooLong *http.MaxBytesError
+	if errors.As(err, &tooLong) {
+		limit := fmt.Sprintf("%d KiB", tooLong.Limit>>10)
+		if tooLong.Limit >= 1<<20 {
+			limit = fmt.Sprintf("%d MiB", tooLong.Limit>>20)
+		}
+		return errHTTP(http.StatusRequestEntityTooLarge, "the request body is larger than "+limit, "Nothing was changed. The API takes at most "+limit+" in the body of this request. Repeating it does not help.")
+	}
+	return errHTTP(http.StatusBadRequest, "invalid request body: "+err.Error(), hint)
 }
 
 // writeStored reports a file that the server has stored. payload gets the fields
@@ -115,7 +129,7 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error(), usage)
+		writeHTTPError(w, errBody(err, usage))
 		return
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
@@ -202,6 +216,9 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, resume boo
 		return syncengine.RenameResult{}, err // rather than ask for an ETag first
 	}
 	if strings.TrimSpace(ifMatch) == "" {
+		if m.isFolder(from) { // which has no ETag to send
+			return syncengine.RenameResult{}, errFolderRename(from)
+		}
 		return syncengine.RenameResult{}, errHTTP(http.StatusPreconditionRequired, "If-Match is required for a rename", "GET the source first, then retry with its ETag in If-Match.")
 	}
 	m.logAction("rename_start", "from", from, "to", to, "resume", resume)
@@ -215,7 +232,9 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, resume boo
 	switch {
 	case errors.As(err, &partial):
 	case errors.Is(err, syncengine.ErrIsFolder):
-		err = errHTTP(http.StatusConflict, "folder renames are not supported", "Nothing was changed. Rename the files in the folder one by one; GET /api/notes/"+escapePath(from)+" lists them. The empty folder remains.")
+		err = errFolderRename(from)
+	case errors.Is(err, syncengine.ErrTargetExists) && m.isFolder(to):
+		err = errHTTP(http.StatusConflict, "the target is a folder", "Nothing was changed. To move the file into that folder, add the file name: \"to\": \""+to+"/"+path.Base(from)+"\".")
 	case errors.Is(err, syncengine.ErrTargetExists):
 		err = errHTTP(http.StatusConflict, "the target exists with other contents", "Nothing was changed. Choose another target. To replace the existing file, PUT the text there with its ETag and then DELETE the source.")
 	case errors.Is(err, syncengine.ErrTargetSame):
@@ -231,6 +250,10 @@ func (m *Manager) Rename(ctx context.Context, from string, to string, resume boo
 	m.logger.Info("api rename completed", "from", from, "to", result.Path, "resumed", result.Resumed)
 	m.logAction("rename_complete", "from", from, "to", result.Path, "etag", result.Hash, "resumed", result.Resumed, "mirror_pending", result.MirrorPending)
 	return result, nil
+}
+
+func errFolderRename(folder string) error {
+	return errHTTP(http.StatusConflict, "folder renames are not supported", "Nothing was changed. Rename the files in the folder one by one; GET /api/list?path="+url.QueryEscape(folder)+" lists them. The empty folder remains.")
 }
 
 // errRename says which files there are after a rename that stopped halfway.

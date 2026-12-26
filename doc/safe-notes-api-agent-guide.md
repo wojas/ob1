@@ -8,7 +8,8 @@ the first request of a session; `GET /api` returns it.
 - Send `Authorization: Bearer <token>` with every request. Get the token from the operator
   or the environment.
 - Never read or touch anything in a `.ob1/` directory. It holds credentials and state.
-- Errors are JSON with `error` and `hint`. The hint is your next step.
+- Errors are JSON with `error` and `hint`. The hint is your next step. With `503` there is
+  also `retry_after_seconds`.
 
 ```sh
 api() { curl -sS -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" "$@"; }
@@ -151,7 +152,7 @@ nothing about matches: wait for `Retry-After` and search again.
 | `404` | Look for the path with `GET /api/list`. |
 | `409` | The path is a folder, exists, or is spelled differently; or a rename or append needs a look at the file. Follow the hint. |
 | `412` | The note has changed. `GET` it, merge your change into the new text, and retry with the new ETag. For a delete or rename, check that you still want it. If the `GET` returns `404`, the note was deleted or renamed: look for it, and do not create it again at the old path unless you mean to. |
-| `413` | Too large for the sync server. Nothing was sent. |
+| `413` | More than 64 MiB, or too large for the sync server. Nothing was sent. |
 | `428` | Add `If-Match` from a `GET`. |
 | `503` on a read | The file is not downloaded yet, or "initial sync in progress". It does not mean that the file is missing. Wait for `Retry-After`, and do not write the file before a `GET` succeeds. |
 | `503` on a write | Nothing was changed. Wait for `Retry-After` and send the same request again. |

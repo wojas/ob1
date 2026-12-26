@@ -318,7 +318,7 @@ func apiPath(r *http.Request, prefix string, allowRoot bool) (string, error) {
 		if allowRoot {
 			return "", nil
 		}
-		return "", errHTTP(http.StatusBadRequest, "path is required", "Use /api/notes/<vault-relative-file-path> for file operations.")
+		return "", errHTTP(http.StatusBadRequest, "path is required", "Put the path of the file in the vault after "+prefix+"/.")
 	}
 	if !strings.HasPrefix(escaped, prefix+"/") {
 		return "", errHTTP(http.StatusNotFound, "not found", "")
@@ -326,6 +326,9 @@ func apiPath(r *http.Request, prefix string, allowRoot bool) (string, error) {
 	raw, err := url.PathUnescape(strings.TrimPrefix(escaped, prefix+"/"))
 	if err != nil {
 		return "", errHTTP(http.StatusBadRequest, "invalid path encoding", "URL-encode only the path bytes that require escaping, and keep the vault path slash-separated.")
+	}
+	if !allowRoot && strings.Trim(raw, "/") == "" {
+		return "", errHTTP(http.StatusBadRequest, "path is required", "Put the path of the file in the vault after "+prefix+"/.")
 	}
 	return validateVaultPath(raw, allowRoot)
 }
@@ -336,7 +339,7 @@ func validateVaultPath(raw string, allowRoot bool) (string, error) {
 		if allowRoot {
 			return "", nil
 		}
-		return "", errHTTP(http.StatusBadRequest, "path is required", "Use a vault-relative file path after /api/notes/.")
+		return "", errHTTP(http.StatusBadRequest, "path is required", "Give a path in the vault, such as projects/note.md.")
 	}
 	switch err := syncengine.CheckPath(value); {
 	case errors.Is(err, syncengine.ErrPathSyntax):
@@ -511,12 +514,12 @@ func fromEngine(err error) error {
 		if unknown.Timeout {
 			status = http.StatusGatewayTimeout
 		}
-		return errHTTP(status, unknown.Error(), "Do not repeat the request blindly. Wait about ten seconds for the API to reconnect, then GET the file: if it has your change, the write was stored. If not, retry with the ETag of that GET.")
+		return errHTTP(status, unknown.Error(), "Do not repeat the request blindly. Wait about ten seconds for the API to reconnect, then GET the file. If it has your change, or is gone after a DELETE, the write was stored. If it has the old text, or does not exist after a PUT that creates it, send the same request again. If it has other text, somebody else changed it: merge your change and use the ETag of that GET.")
 	case errors.As(err, &notMirrored):
 		out := httpError{
 			status:     http.StatusServiceUnavailable,
 			message:    notMirrored.Error(),
-			hint:       "The file exists, but the API has no copy of it yet. Wait and retry the GET. Do not write this file before a GET succeeds.",
+			hint:       "The file exists, but the API has no copy of it yet. Nothing was changed. Wait for the time in Retry-After and send the same request again. Do not write this file before a GET succeeds.",
 			retryAfter: 2 * time.Second,
 		}
 		if notMirrored.Problem != "" {
@@ -527,7 +530,12 @@ func fromEngine(err error) error {
 	case errors.As(err, &gone):
 		return errMirrorGone(gone)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return errHTTP(http.StatusServiceUnavailable, "the request was cancelled before the change was sent", "The file was not changed. Send the same request again if you still want the change.")
+		return httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    "the request was cancelled before the change was sent",
+			hint:       "The file was not changed. Send the same request again if you still want the change.",
+			retryAfter: time.Second,
+		}
 	case errors.Is(err, syncengine.ErrDamaged):
 		return httpError{
 			status:     http.StatusServiceUnavailable,
@@ -552,16 +560,20 @@ func writeHTTPError(w http.ResponseWriter, err error) {
 	var httpErr httpError
 	if errors.As(fromEngine(err), &httpErr) {
 		if httpErr.retryAfter > 0 {
-			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(httpErr.retryAfter.Seconds()))))
+			seconds := int(math.Ceil(httpErr.retryAfter.Seconds()))
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			extra := map[string]any{"retry_after_seconds": seconds}
+			maps.Copy(extra, httpErr.extra)
+			httpErr.extra = extra
 		}
 		writeErrorWith(w, httpErr.status, httpErr.message, httpErr.hint, httpErr.extra)
 		return
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		writeError(w, http.StatusNotFound, "not found", "Call GET /api/list to verify the path, or create the file with PUT if that was your intent.")
+		writeError(w, http.StatusNotFound, "path does not exist", "Look for the path with GET /api/list?ignore_case=true&regexp=<part of the name>; letter case matters in paths. The note can have been renamed or deleted.")
 		return
 	}
-	writeError(w, http.StatusInternalServerError, err.Error(), "The API could not complete the remote sync operation. Wait briefly and retry; if it repeats, refetch the file before changing it.")
+	writeError(w, http.StatusInternalServerError, err.Error(), "The request failed, and repeating it at once will most likely fail again. GET the file to see what is there before you try again, and tell the operator if the error repeats.")
 }
 
 func writeError(w http.ResponseWriter, status int, message string, hint string) {
@@ -588,7 +600,7 @@ func defaultErrorHint(status int) string {
 	case http.StatusMethodNotAllowed:
 		return "Use GET for /api, /api/status, /api/notes, /api/list, and /api/ripgrep; use PUT or DELETE only with /api/notes/<path>, and POST only with /api/append/<path> and /api/rename."
 	case http.StatusNotFound:
-		return "Call GET /api/list to discover valid vault paths."
+		return "There is no such endpoint. The endpoints are GET /api (the instructions), /api/status, /api/notes/<path>, /api/list and /api/ripgrep (search in the text), PUT and DELETE /api/notes/<path>, and POST /api/append/<path> and /api/rename."
 	default:
 		return ""
 	}

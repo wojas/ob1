@@ -105,7 +105,7 @@ the last sync. GET /api/status has the same state and all details:
 
 Without a connection, reads and searches continue from the mirror, while changes
 return 503 with a Retry-After header. A file larger than the limit of the
-sync server is refused with 413. If the connection breaks during an upload, the
+sync server, or a request body of more than 64 MiB, is refused with 413. If the connection breaks during an upload, the
 result is 502 or 504 and the file may or may not be stored: GET it after the
 reconnect before writing again.
 

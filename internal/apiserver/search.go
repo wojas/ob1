@@ -234,7 +234,7 @@ func (m *Manager) search(ctx context.Context, query search) (*SearchResult, erro
 	mirrored := true
 	if query.path != "" {
 		if query.path, mirrored, err = m.engine.Find(query.path); errors.Is(err, os.ErrNotExist) {
-			return nil, errHTTP(http.StatusNotFound, "path does not exist", "Call GET /api/list to find the folder or file to search in, or leave path out to search everything.")
+			return nil, errHTTP(http.StatusNotFound, "path does not exist", "Letter case matters in path. Call GET /api/list?ignore_case=true&regexp=... to find the folder or file to search in, or leave path out to search everything.")
 		} else if err != nil {
 			return nil, err
 		}

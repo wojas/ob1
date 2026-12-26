@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -198,6 +199,14 @@ func (m *Manager) Resolve(vaultPath string) string {
 	return m.engine.Resolve(vaultPath)
 }
 
+// isFolder reports whether the vault has a folder at a path, as far as known.
+func (m *Manager) isFolder(vaultPath string) bool {
+	vaultPath = m.engine.Resolve(vaultPath)
+	return slices.ContainsFunc(m.engine.Entries(), func(entry syncengine.Entry) bool {
+		return entry.Folder && entry.Path == vaultPath
+	})
+}
+
 // List returns the direct children of a folder, or with recursive everything below
 // it whose path matches pattern. An empty prefix is the root of the vault.
 func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([]EntryDTO, error) {
@@ -298,7 +307,7 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMatch string) error {
 	if strings.TrimSpace(ifMatch) == "" {
 		m.logAction("delete_rejected", "path", vaultPath, "reason", "missing_if_match")
-		return errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE", "GET the file first, then retry the DELETE with the returned ETag or X-Ob1-ETag in If-Match.")
+		return errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE", "GET the file first and look at it, then retry the DELETE with the returned ETag or X-Ob1-ETag in If-Match.")
 	}
 
 	m.logAction("delete_start", "path", vaultPath)

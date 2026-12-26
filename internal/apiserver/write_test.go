@@ -138,7 +138,9 @@ func TestRenameEndpoint(t *testing.T) {
 	h.requireContents(want)
 
 	h.rename("b.md", "copy.md", etagOf("b")).require(t, http.StatusConflict, "target exists")
-	h.rename("b.md", "dir", etagOf("b")).require(t, http.StatusConflict, "target exists")
+	h.rename("b.md", "dir", etagOf("b")).require(t, http.StatusConflict, "target is a folder", "dir/b.md")
+	h.rename("dir", "dir2", "").require(t, http.StatusConflict, "folder", "one by one")
+	h.rename("b.md", strings.Repeat("x", 64<<10), etagOf("b")).require(t, http.StatusRequestEntityTooLarge, "64 KiB")
 	h.rename("dir", "dir2", etagOf("b")).require(t, http.StatusConflict, "folder", "one by one")
 	h.rename("b.md", "b.md", etagOf("b")).require(t, http.StatusConflict, "same path")
 	h.rename("B.md", "c.md", etagOf("b")).require(t, http.StatusConflict, "/api/notes/b.md")
@@ -229,4 +231,26 @@ func TestPutWithoutABody(t *testing.T) {
 	put("empty.md", "If-Match", etagOf("")).require(t, http.StatusOK)
 	put("a.md?empty=true", "If-Match", etagOf("text")).require(t, http.StatusOK, `"size": 0`)
 	h.requireContents(map[string]string{"a.md": "", "empty.md": "", "new.md": ""})
+}
+
+func TestHintsOfErrors(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("text")})
+	for _, path := range []string{"/api/search", "/api/note/a.md", "/notes/a.md"} {
+		resp := h.request(http.MethodGet, path, nil, testAPIToken)
+		resp.require(t, http.StatusNotFound, "/api/ripgrep", "/api/append/", "GET /api (")
+		if strings.Contains(resp.body, "vault paths") {
+			t.Fatalf("%s: %s", path, resp.body)
+		}
+	}
+	h.request(http.MethodGet, "/api/append", nil, testAPIToken).require(t, http.StatusMethodNotAllowed, "POST only with /api/append/")
+	h.get("missing.md").require(t, http.StatusNotFound, "ignore_case=true")
+	h.post("/api/append/", "x").require(t, http.StatusBadRequest, "after /api/append/")
+	big := h.put("a.md", strings.Repeat("x", maxBodySize+1), map[string]string{"If-Match": etagOf("text")})
+	big.require(t, http.StatusRequestEntityTooLarge, "64 MiB")
+
+	h.remote.SetHook(faultOn("ping", "", testserver.Fault{Drop: true}))
+	resp := h.put("a.md", "x", map[string]string{"If-Match": etagOf("text")})
+	resp.require(t, http.StatusServiceUnavailable, `"retry_after_seconds": `+resp.header.Get("Retry-After"))
+	h.remote.SetHook(nil)
+	h.requireContents(map[string]string{"a.md": "text"})
 }
