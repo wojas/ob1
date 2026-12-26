@@ -36,6 +36,8 @@ command succeeded, so never send it back after a failure.
 - `503`: nothing was changed. Wait `retry_after_seconds`, then send the same request again.
 - `502`, `504`: the change may or may not be stored. Wait ten seconds. Append and edit with
   an `Idempotency-Key`: repeat the same request. Everything else: `GET` the note first.
+- `rejected_changes` in any reply: files were changed directly in the mirror folder. That was
+  undone and is not in the vault. See "The mirror folder".
 
 ## Other requests, and paths
 
@@ -50,6 +52,14 @@ ripgrep flags. Do not work around that.
 Paths are relative to the vault, without `.`, `..`, empty segments or backslashes. Use them
 exactly as listings show them: a write to one that differs only in letter case or accents
 returns `409`. Change dot folders such as `.obsidian/` only when asked: that affects the apps.
+
+## What you may change
+
+The operator can make the API read-only, or allow changes in some folders only. `writes` in
+`GET /api/status` is `"all"`, `"none"`, or the list of these folders. A change outside returns
+`403`. Do not retry it, and do not look for another way: choose a path inside an allowed
+folder, or tell the operator. For a rename, both paths must be inside. An allowed folder
+itself cannot be deleted.
 
 ## Search
 
@@ -134,9 +144,21 @@ Reads come from a local copy, the mirror. Every reply has the headers `X-Ob1-Syn
 | `mirror_error` | Reads return old texts. Tell the operator, and do not write until it is solved. |
 | `auth_rejected` | No writing. The operator has to run `ob1 login` and restart the API. |
 
-**The files in the mirror folder are for reading only.** A change there never reaches the
-vault and is undone. Read there only if `mirror.readable` in the status is `true`. Files in
-`mirror.collisions` are missing.
+## The mirror folder
+
+`mirror.path` in the status is the folder with the local copy. You may read files there
+directly, but never change them.
+
+- Read there only while `mirror.readable` is `true`. It is `false` until all files have been
+  downloaded, so a search there would miss notes. Files in `mirror.collisions` are never there.
+- The folder is read-only. After "permission denied", do not change the modes: send the change
+  through the API.
+- The header `X-Ob1-Rejected-Changes`, or `rejected_changes` in the JSON, says that files were
+  changed there directly in the last 24 hours. Those changes were undone and are not in the
+  vault. `mirror.foreign_changes` in the status lists them. If they were yours, make them
+  again through the API.
+- Do not use `ob1 put`, `rm`, `mv`, `get` or `pull` in the directory of a running API. They are
+  refused there.
 
 ## Other replies
 

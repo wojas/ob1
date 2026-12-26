@@ -171,12 +171,12 @@ func TestARefusedRequestStopsTheScript(t *testing.T) {
 func TestTheGuideStartsWithTheEverydayRequests(t *testing.T) {
 	lines := strings.Split(agentInstructions, "\n")
 	first := strings.Join(lines[:40], "\n")
-	for _, part := range []string{"/list", "/ripgrep", "/notes/", "/edit/", "/append/", "If-None-Match: *", "`503`", "`502`", "hint"} {
+	for _, part := range []string{"/list", "/ripgrep", "/notes/", "/edit/", "/append/", "If-None-Match: *", "`503`", "`502`", "hint", "rejected_changes"} {
 		if !strings.Contains(first, part) {
 			t.Errorf("%s comes too late", part)
 		}
 	}
-	if len(agentInstructions) > 7800 {
+	if len(agentInstructions) > 9000 {
 		t.Errorf("the guide has %d bytes; agents read it in every session", len(agentInstructions))
 	}
 }

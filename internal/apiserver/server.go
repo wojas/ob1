@@ -193,7 +193,7 @@ func (s *Server) checkWrite(route route, r *http.Request) error {
 
 func (s *Server) handleInstructions(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	_, _ = io.WriteString(w, agentInstructions)
+	_, _ = io.WriteString(w, instructions(s.manager.WriteLimit()))
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
