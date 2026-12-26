@@ -120,7 +120,8 @@ const (
 	SourceAPI  Source = "api"  // Put or Delete
 )
 
-// Change is a file that was written to the mirror or removed from it.
+// Change is a file that was written to the mirror or removed from it. A file that the
+// mirror did not have is also reported when it is deleted from the vault.
 type Change struct {
 	Path    string
 	Deleted bool

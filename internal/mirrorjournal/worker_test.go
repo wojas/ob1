@@ -837,3 +837,27 @@ func TestReadOnlyAPI(t *testing.T) {
 	}
 	h.expect(map[string]string{"a.md": "a2"}, "reconcile: update a.md\n", "sync: update a.md\n")
 }
+
+// A file can be deleted from the vault while the mirror does not have it.
+func TestUnavailableFileIsDeleted(t *testing.T) {
+	h := newHarness(t, map[string]string{"a.md": "a", "b.md": "b"}, nil)
+	h.settled()
+	h.stop()
+	makeWritable(h.vault)
+	if err := os.Remove(filepath.Join(h.vault, ".ob1", "api-cache", "files", "a.md")); err != nil {
+		t.Fatal(err)
+	}
+	h.server.SetHook(func(ev testserver.Event) testserver.Fault {
+		if ev.Op == "pull" {
+			return testserver.Fault{Reply: `{"err":"boom"}`}
+		}
+		return testserver.Fault{}
+	})
+	h.start()
+	h.settled()
+	if err := h.server.DeleteFile("a.md"); err != nil {
+		t.Fatal(err)
+	}
+	h.settled()
+	h.expect(map[string]string{"b.md": "b"}, "reconcile: 2 files\n\nupdate a.md\nupdate b.md\n", "sync: delete a.md\n")
+}
