@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -28,10 +29,12 @@ const (
 	dirPerm         = 0o700
 	filePerm        = 0o600
 
-	// Permissions of a mirror outside of the cache directory, which others may
-	// read. They are set regardless of the umask.
-	visibleDirPerm  = 0o755
-	visibleFilePerm = 0o444
+	// folderWrite is the permission that the folders of a mirror only have while the
+	// engine changes something in them.
+	folderWrite = 0o200
+
+	// locksFolders is false on Windows, where the mode of a folder has no effect.
+	locksFolders = runtime.GOOS != "windows"
 )
 
 // mirror is the local copy of the file bodies. Bodies are not flushed to disk:
@@ -39,6 +42,13 @@ const (
 //
 // Its methods delete nothing that the engine did not write, except where they
 // say so. What may be foreign goes through setAside.
+//
+// The folders below dir, and dir itself, are read-only, so that an agent that edits a
+// file there gets an error at once: that needs a new file in the folder, or a rename.
+// Every method that changes something makes the folders that it needs writable, and
+// read-only again before it returns. After a crash in between, lockFolder does that at
+// the next start and in every scan. A mode that cannot be set is not an error: the
+// folder can belong to somebody else, and the change itself shows if it is possible.
 type mirror struct {
 	dir      string                  // of the files under their own names
 	files    atomic.Pointer[os.Root] // the same; see check
@@ -80,7 +90,10 @@ func openMirror(cacheDir string, place location, probe func(*os.Root) (NameRules
 		_ = files.Close()
 		return nil, fmt.Errorf("open mirror directory: %w", err)
 	}
-	if m.rules, err = probe(files); err != nil {
+	lock := m.unlock(".")
+	m.rules, err = probe(files)
+	lock()
+	if err != nil {
 		_ = m.close()
 		return nil, fmt.Errorf("mirror folder %s: %w", dir, err)
 	}
@@ -155,18 +168,91 @@ func (m *mirror) createAgain() error {
 	return nil
 }
 
+// dirPerm returns the permissions of folders, which are set regardless of the umask.
+// Others may read a mirror outside of the cache directory.
 func (m *mirror) dirPerm() os.FileMode {
+	perm := os.FileMode(0o500)
 	if m.visible {
-		return visibleDirPerm
+		perm = 0o555
 	}
-	return dirPerm
+	if !locksFolders {
+		perm |= folderWrite
+	}
+	return perm
 }
 
 func (m *mirror) filePerm() os.FileMode {
-	if m.visible {
-		return visibleFilePerm
+	switch {
+	case m.visible:
+		return 0o444
+	case runtime.GOOS == "windows":
+		return filePerm // a read-only file cannot be replaced there
 	}
-	return filePerm
+	return 0o400
+}
+
+// setFolderPerm does nothing for anything but a folder.
+func (m *mirror) setFolderPerm(name string, perm os.FileMode) {
+	root := m.files.Load()
+	info, err := root.Lstat(name)
+	if err == nil && info.IsDir() && info.Mode().Perm() != perm {
+		_ = root.Chmod(name, perm)
+	}
+}
+
+// lockFolder makes a folder read-only.
+func (m *mirror) lockFolder(name string) {
+	if locksFolders {
+		m.setFolderPerm(name, m.dirPerm())
+	}
+}
+
+// unlock makes folders writable. The caller calls the result after its change.
+func (m *mirror) unlock(folders ...string) (lock func()) {
+	if !locksFolders {
+		return func() {}
+	}
+	for _, folder := range folders {
+		m.setFolderPerm(folder, m.dirPerm()|folderWrite)
+	}
+	return func() {
+		for _, folder := range folders {
+			m.lockFolder(folder)
+		}
+	}
+}
+
+// makeFolders creates a folder and those around it, and unlocks it. lock is never nil.
+func (m *mirror) makeFolders(dir string) (lock func(), err error) {
+	root := m.files.Load()
+	above, locks := ".", []func(){}
+	lock = func() {
+		for _, lock := range slices.Backward(locks) {
+			lock()
+		}
+	}
+	if dir != "." {
+		for _, folder := range append(parents(dir), dir) {
+			info, err := root.Lstat(folder)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				locks = append(locks, m.unlock(above))
+				if err := root.Mkdir(folder, m.dirPerm()|folderWrite); err != nil {
+					return lock, err
+				}
+				locks = append(locks, func() { m.lockFolder(folder) })
+			case err != nil:
+				return lock, err
+			case !info.IsDir():
+				return lock, fmt.Errorf("%s is not a folder", folder)
+			default:
+				m.lockFolder(folder) // it could also have lost the permission to be read
+			}
+			above = folder
+		}
+	}
+	locks = append(locks, m.unlock(dir))
+	return lock, nil
 }
 
 // locate returns where the copy of a vault path is stored.
@@ -237,27 +323,23 @@ func (m *mirror) hash(vaultPath string, side bool, info os.FileInfo) (string, er
 // is its modification time for localCopy.
 func (m *mirror) write(vaultPath string, side bool, body []byte) (modified int64, err error) {
 	root, name := m.locate(vaultPath, side)
-	if dir := path.Dir(name); dir != "." {
-		if err := root.MkdirAll(dir, m.dirPerm()); err != nil {
+	if !side {
+		lock, err := m.makeFolders(path.Dir(name))
+		defer lock()
+		if err != nil {
 			return 0, err
-		}
-		if m.visible {
-			for _, parent := range parents(name) {
-				if err := m.setPerm(parent, visibleDirPerm); err != nil {
-					return 0, err
-				}
-			}
 		}
 	}
 
-	temp := tempName("tmp")
+	// In the same folder, so that no other one has to be writable.
+	temp := path.Join(path.Dir(name), tempName("tmp"))
 	perm := m.filePerm()
 	file, err := m.create(root, temp, perm, int64(len(body)))
 	if err != nil {
 		return 0, err
 	}
 	_, err = file.Write(body)
-	if err == nil && m.visible {
+	if err == nil && m.visible { // whatever the umask is
 		err = file.Chmod(perm)
 	}
 	if closeErr := file.Close(); err == nil {
@@ -307,15 +389,16 @@ func (m *mirror) probe(vaultPath string, side bool, size int64) (err error) {
 				continue
 			}
 			dir = here
-			if m.visible && !side {
-				if err := m.setPerm(dir, visibleDirPerm); err != nil {
-					return err
-				}
+			if !side {
+				m.lockFolder(dir)
 			}
 		}
 	}
+	if !side {
+		defer m.unlock(dir)()
+	}
 
-	temp, target := tempName("probe"), path.Join(dir, tempName("probe"))
+	temp, target := path.Join(dir, tempName("probe")), path.Join(dir, tempName("probe"))
 	file, err := m.create(root, temp, filePerm, size)
 	if err != nil {
 		return err
@@ -351,6 +434,14 @@ func (m *mirror) probeAll() error {
 	return m.probe("", true, size)
 }
 
+// lockFile makes a file read-only, which only matters where others can read it.
+func (m *mirror) lockFile(name string) error {
+	if err := m.setPerm(name, m.filePerm()); m.visible {
+		return err
+	}
+	return nil
+}
+
 func (m *mirror) setPerm(name string, perm os.FileMode) error {
 	root := m.files.Load()
 	info, err := root.Lstat(name)
@@ -371,15 +462,37 @@ func (m *mirror) remove(vaultPath string, side bool) error {
 		return err
 	}
 	root, name := m.locate(vaultPath, side)
-	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if side {
+		err = root.Remove(name)
+	} else {
+		err = m.removeEntry(name)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-		if root.Remove(dir) != nil {
+		if m.hasEntries(dir) || m.removeEntry(dir) != nil {
 			break
 		}
 	}
 	return nil
+}
+
+// removeEntry removes a file or an empty folder from its folder.
+func (m *mirror) removeEntry(name string) error {
+	defer m.unlock(path.Dir(name))()
+	return m.files.Load().Remove(name)
+}
+
+// hasEntries reports whether a folder is not empty, or cannot be read.
+func (m *mirror) hasEntries(dir string) bool {
+	folder, err := m.files.Load().Open(dir)
+	if err != nil {
+		return true
+	}
+	defer folder.Close()
+	_, err = folder.Readdirnames(1)
+	return !errors.Is(err, io.EOF)
 }
 
 func (m *mirror) isFolder(vaultPath string) bool {
@@ -439,6 +552,7 @@ func (m *mirror) removeEmpty(folder string) bool {
 	if err != nil {
 		return false
 	}
+	defer m.unlock(slices.Concat(folders, []string{path.Dir(folder)})...)()
 	slices.Reverse(folders) // subfolders first
 	for _, name := range append(files, folders...) {
 		// Not RemoveAll: something could have been added by now.
@@ -457,6 +571,7 @@ func (m *mirror) setAside(name string, at time.Time) (kept string, err error) {
 	if err != nil {
 		return "", err
 	}
+	defer m.unlock(".", path.Dir(name))()
 	if info.IsDir() && info.Mode().Perm()&0o700 != 0o700 {
 		if err := root.Chmod(name, info.Mode().Perm()|0o700); err != nil {
 			return "", err

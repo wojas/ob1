@@ -125,6 +125,11 @@ folder was restored or copied, or is empty and is to be filled again, start once
 --mirror-moved. Do not keep that flag: it would also confirm the empty folder of a
 disk that is not mounted.
 
+The folders of the mirror are read-only as well, except on Windows, also without --mirror,
+so that a direct edit fails at once. The API makes a folder writable only while it changes
+something in it. Before you move a mirror to another place, run "chmod u+w DIR". To delete
+one, or .ob1, stop the API and run "chmod -R u+w DIR && rm -rf DIR".
+
 For 24 hours after such a change was found, every reply has the header
 X-Ob1-Rejected-Changes with their number, and the JSON reply to every request that changes
 something has it in "rejected_changes".

@@ -24,6 +24,7 @@ func TestMirrorFolderThatIsGone(t *testing.T) {
 		t.Fatalf("status %+v", report)
 	}
 
+	makeWritable(dir)
 	requireNoError(t, os.Rename(dir, dir+".away"))
 	h.waitForState(syncengine.StateMirrorError)
 	if report := h.status().Mirror; !strings.Contains(report.Error, dir) || report.RetryAt.IsZero() || report.ScanError == "" || report.Readable {
@@ -107,6 +108,10 @@ func TestMirrorOutsideOfTheStateDirectory(t *testing.T) {
 	if err := os.WriteFile(draft, []byte("agent"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Rename(draft, name); !os.IsPermission(err) && os.Getuid() != 0 {
+		t.Fatalf("replacing a file in the mirror: %v", err)
+	}
+	makeWritable(dir)
 	if err := os.Rename(draft, name); err != nil {
 		t.Fatal(err)
 	}

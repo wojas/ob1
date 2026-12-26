@@ -87,11 +87,8 @@ func (e *Engine) setLocation(index indexFile) (location, *filelock.Lock, error) 
 	}
 
 	if before == nil {
-		if err := os.Mkdir(loc.dir, visibleDirPerm); err != nil {
+		if err := os.Mkdir(loc.dir, 0o755); err != nil {
 			return location{}, nil, fmt.Errorf("create the mirror folder: %w", err)
-		}
-		if err := os.Chmod(loc.dir, visibleDirPerm); err != nil {
-			return location{}, nil, err
 		}
 	}
 	lock, err := filelock.Dir(loc.dir)
@@ -146,7 +143,7 @@ func (c *Config) locate() (location, error) {
 		}
 		return location{}, fmt.Errorf("the mirror of this vault is in %s, not in %s. "+
 			"To keep it where it is, start with the same --mirror as before (none if it is in .ob1). "+
-			"To move it, move that folder to the new place and start with %s--mirror-moved. "+
+			"To move it, move that folder to the new place (after `chmod u+w` on it, because it is read-only) and start with %s--mirror-moved. "+
 			"To download everything again instead, start with the same flags while there is nothing at the new place",
 			current, wanted.dir, flag)
 	}

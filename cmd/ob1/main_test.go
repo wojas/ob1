@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -764,6 +765,14 @@ func newCLIHarness(t *testing.T, apiBase string) *cliHarness {
 	t.Helper()
 
 	rootDir := t.TempDir()
+	t.Cleanup(func() { // the folders of a mirror are read-only
+		_ = filepath.WalkDir(rootDir, func(name string, entry fs.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				_ = os.Chmod(name, 0o700)
+			}
+			return nil
+		})
+	})
 	homeDir := filepath.Join(rootDir, "home")
 	workDir := filepath.Join(rootDir, "vault")
 

@@ -232,6 +232,7 @@ func TestSearchShowsOnlyTheVault(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir = h.manager.CacheFilesDir()
+			makeWritable(dir)
 			for _, name := range []string{".ob1-tmp-0123456789abcdef", ".ob1/x.md", "dir/.ob1/x.md", "foreign.md", "dir/foreign.md"} {
 				name = filepath.Join(dir, name)
 				if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
@@ -256,6 +257,7 @@ func TestSearchShowsOnlyTheVault(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(outside, "a.md"), []byte("needle outside"), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			makeWritable(dir)
 			if err := os.RemoveAll(filepath.Join(dir, "dir")); err != nil {
 				t.Fatal(err)
 			}
@@ -365,6 +367,7 @@ func TestSearchForRemovedFiles(t *testing.T) {
 			}
 			return fault
 		})
+		makeWritable(h.mirrorPath(""))
 		requireNoError(t, os.RemoveAll(h.mirrorPath(tc.remove)))
 		params := append([]string{"q", "needle"}, tc.params...)
 		resp := h.rawSearch(params...)

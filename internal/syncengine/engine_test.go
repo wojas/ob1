@@ -508,9 +508,6 @@ func TestFullDisk(t *testing.T) {
 }
 
 func TestMirrorThatCannotBeWritten(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("file modes do not stop root")
-	}
 	files := make(map[string]string)
 	for i := range 30 {
 		files[fmt.Sprintf("dir%d/%d.md", i%3, i)] = fmt.Sprint(i)
@@ -525,13 +522,12 @@ func TestMirrorThatCannotBeWritten(t *testing.T) {
 		dir := h.engine.FilesDir()
 		entries, err := os.ReadDir(dir)
 		must(t, err)
-		h.engine.mirrorMu.Lock() // no scan in between
-		for _, entry := range entries {
-			must(t, os.RemoveAll(filepath.Join(dir, entry.Name())))
-		}
-		must(t, os.Chmod(dir, 0o555))
-		h.engine.mirrorMu.Unlock()
-		defer os.Chmod(dir, 0o755)
+		h.meddle(func() {
+			for _, entry := range entries {
+				must(t, os.RemoveAll(filepath.Join(dir, entry.Name())))
+			}
+			h.engine.mirror.writeError = func(int64) error { return syscall.EACCES }
+		})
 
 		h.eventually("it is reported", func() bool { return h.engine.Status().Unavailable.Count == len(files) })
 		h.put2("api.md", "new") // stored on the server
@@ -541,7 +537,9 @@ func TestMirrorThatCannotBeWritten(t *testing.T) {
 		if pulls() != 0 || status.State != StateMirrorError || !strings.Contains(status.MirrorError, "permission denied") {
 			t.Fatalf("%d downloads, status %+v", pulls(), status)
 		}
-		must(t, os.Chmod(dir, 0o755))
+		h.engine.mirrorMu.Lock()
+		h.engine.mirror.writeError = nil
+		h.engine.mirrorMu.Unlock()
 		h.eventually("everything is there", func() bool { return h.diff() == "" })
 		h.eventually("live", func() bool { return h.engine.Status().State == StateLive })
 		if got := pulls(); got != len(files)+2 {
@@ -723,18 +721,16 @@ func TestWriteNeverHitsANoteWithASimilarName(t *testing.T) {
 }
 
 func TestMirrorFailureAfterAnUpload(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("file modes do not stop root")
-	}
 	for _, echo := range []bool{true, false} {
 		t.Run(fmt.Sprintf("echo=%v", echo), func(t *testing.T) {
 			h := newHarness(t, map[string]string{"a.md": "old", "b.md": "old"}, nil)
 			h.server.SetEcho(echo)
-			if err := os.Chmod(h.engine.FilesDir(), 0o500); err != nil {
-				t.Fatal(err)
+			fail := func(err error) {
+				h.engine.mirrorMu.Lock()
+				defer h.engine.mirrorMu.Unlock()
+				h.engine.mirror.writeError = func(int64) error { return err }
 			}
-			restore := func() { _ = os.Chmod(h.engine.FilesDir(), 0o700) }
-			defer restore()
+			fail(syscall.EACCES)
 			result, err := h.engine.Put(h.ctx, "a.md", []byte("new"), anything)
 			if err != nil || !result.MirrorPending || result.Hash != vaultcrypto.PlaintextHash([]byte("new")) {
 				t.Fatalf("PUT returned %+v, %v", result, err)
@@ -745,7 +741,7 @@ func TestMirrorFailureAfterAnUpload(t *testing.T) {
 			if got := h.read("a.md"); got != "old" {
 				t.Fatalf("mirror has %q", got)
 			}
-			restore()
+			fail(nil)
 			h.eventually("the mirror is repaired", func() bool { return h.readOr("a.md", "") == "new" })
 			h.sync()
 			h.requireEqual()
@@ -1294,6 +1290,8 @@ func (h *harness) start() {
 	h.t.Cleanup(func() {
 		_ = engine.Close()
 		cancel()
+		makeWritable(cfg.Dir)
+		makeWritable(engine.FilesDir())
 	})
 }
 

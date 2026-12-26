@@ -428,6 +428,7 @@ func newAPIHarnessWithOptions(t *testing.T, opts testserver.Options) *apiHarness
 		ctxCancel:  cancel,
 	}
 	t.Cleanup(func() {
+		defer makeWritable(root)
 		httpServer.Close()
 		cancel()
 		_ = manager.Close()

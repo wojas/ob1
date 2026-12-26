@@ -111,28 +111,17 @@ func TestPutOverTheServerLimit(t *testing.T) {
 }
 
 func TestPutThatCannotBeMirrored(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("file modes do not stop root")
-	}
 	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("old")})
-	etag := h.get("a.md").header.Get("ETag")
-	files := filepath.Dir(h.mirrorPath("a.md"))
-	if err := os.Chmod(files, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(files, 0o700)
-	resp := h.put("a.md", "new", map[string]string{"If-Match": etag})
-	if resp.status != http.StatusOK || !strings.Contains(resp.body, `"mirror": "pending"`) || resp.header.Get("ETag") == etag {
-		t.Fatalf("status=%d etag=%s body=%s", resp.status, resp.header.Get("ETag"), resp.body)
-	}
-	if got := h.get("a.md"); got.body != "old" || got.header.Get("ETag") != etag {
-		t.Fatalf("mirror has %q", got.body)
-	}
-	if err := os.Chmod(files, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, 5*time.Second, func() bool { return h.get("a.md").body == "new" })
-	h.requireSameETag("a.md")
+	// Something foreign is in the way, and it cannot be moved aside.
+	rejected := filepath.Join(h.root, ".ob1", "api-cache", "rejected")
+	requireNoError(t, os.WriteFile(rejected, nil, 0o600))
+	h.tamper("dir", "in the way")
+	h.put("dir/new.md", "new", nil).require(t, http.StatusOK, `"mirror": "pending"`)
+	h.get("dir/new.md").require(t, http.StatusServiceUnavailable)
+	h.get("a.md").require(t, http.StatusOK, "old")
+	requireNoError(t, os.Remove(rejected))
+	waitFor(t, 5*time.Second, func() bool { return h.get("dir/new.md").body == "new" })
+	h.requireSameETag("dir/new.md")
 }
 
 func TestFileWithoutACopy(t *testing.T) {

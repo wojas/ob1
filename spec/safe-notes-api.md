@@ -148,9 +148,23 @@ change. The API never uploads and never deletes it, but moves it to
 
 ### Mirror folder
 
-With `--mirror DIR` the files have mode `0444` and folders `0755`, whatever the umask
-is. The mode of an existing `DIR` is not changed. Agents may read `DIR` directly. Files
-with a colliding name are not in it, see "Colliding names".
+With `--mirror DIR` the files have mode `0444`, and all folders and `DIR` itself `0555`,
+whatever the umask is. Agents may read `DIR` directly. Files with a colliding name are not
+in it, see "Colliding names". Without `--mirror` the modes are `0400` and `0500`.
+
+Editing, creating, moving and deleting a file all need a writable file or folder, so an agent
+that tries it gets "permission denied" at once, unless it changes the modes or runs as root.
+
+- The API makes a folder writable for its owner while it changes something in it, and then
+  read-only again. Only the folder of the file is concerned, the folders in which it creates
+  or removes another one, and `DIR` while something foreign is moved aside.
+- After a crash in between, the start makes all folders of the vault in the mirror read-only,
+  and so does every scan. That also converts the mirror of an earlier version.
+- A mode that cannot be set is not an error, for example because `DIR` belongs to another
+  user. The API logs a warning at startup if `DIR` is not read-only.
+- To move a mirror to another folder, its owner has to run `chmod u+w DIR` first. To delete
+  it: `chmod -R u+w DIR && rm -rf DIR`. The same goes for `.ob1/`.
+- On Windows the mode of a folder has no effect, so only the files of `DIR` are read-only.
 
 Everything in `DIR` that is not part of the vault is moved out of it, so the API must
 never take a folder that is used for something else. It refuses to start, without

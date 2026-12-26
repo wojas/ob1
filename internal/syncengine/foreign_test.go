@@ -39,9 +39,35 @@ func (h *harness) file(path string) string {
 	return filepath.Join(h.engine.FilesDir(), filepath.FromSlash(path))
 }
 
-// tamper replaces a file as an editor does, which the read-only mode does not
-// prevent.
+// makeWritable is chmod -R u+rwx for the folders in dir, which agents can do, and which
+// is needed to delete a mirror.
+func makeWritable(dir string) {
+	_ = filepath.WalkDir(dir, func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			if info, err := entry.Info(); err == nil && info.Mode().Perm()&0o700 != 0o700 {
+				_ = os.Chmod(name, info.Mode().Perm()|0o700)
+			}
+		}
+		return nil
+	})
+}
+
+// meddle calls change with all folders of the mirror writable, and with the engine kept
+// from making them read-only again.
+func (h *harness) meddle(change func()) {
+	h.engine.mirrorMu.Lock()
+	defer h.engine.mirrorMu.Unlock()
+	makeWritable(h.engine.FilesDir())
+	change()
+}
+
+// tamper replaces a file as an editor does, after making the folders writable.
 func (h *harness) tamper(path string, body string) {
+	h.t.Helper()
+	h.meddle(func() { h.replace(path, body) })
+}
+
+func (h *harness) replace(path string, body string) {
 	h.t.Helper()
 	name := h.file(path)
 	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
@@ -107,15 +133,15 @@ func (h *harness) kinds() map[string]ForeignKind {
 
 func TestForeignChangesAreMovedAsideAndUndone(t *testing.T) {
 	files := map[string]string{"a.md": "a", "dir/b.md": "b", "dir/c.md": "c", "dir2/d.md": "d", "e.md": "e"}
-	damage := func(h *harness) {
-		h.tamper("a.md", "A") // the same size
-		h.tamper("dir/b.md", "changed")
-		h.tamper("dir/new.md", "added")
-		h.tamper("folder/x/y.md", "in a folder")
-		h.tamper(".hidden", "hidden")
-		h.tamper("dir/.DS_Store", "Finder")
-		h.tamper(".ob1-tmp-0123456789abcdef", "a leftover")
-		h.tamper(".ob1-tmp-mine", "not a leftover")
+	meddle := func(h *harness) {
+		h.replace("a.md", "A") // the same size
+		h.replace("dir/b.md", "changed")
+		h.replace("dir/new.md", "added")
+		h.replace("folder/x/y.md", "in a folder")
+		h.replace(".hidden", "hidden")
+		h.replace("dir/.DS_Store", "Finder")
+		h.replace("dir/.ob1-tmp-0123456789abcdef", "a leftover")
+		h.replace(".ob1-tmp-mine", "not a leftover")
 		for _, err := range []error{
 			os.Remove(h.file("dir/c.md")),
 			os.RemoveAll(h.file("dir2")),
@@ -130,14 +156,13 @@ func TestForeignChangesAreMovedAsideAndUndone(t *testing.T) {
 			}
 		}
 	}
+	damage := func(h *harness) { h.meddle(func() { meddle(h) }) }
 	check := func(h *harness) {
 		t := h.t
 		t.Helper()
 		h.eventually("all is found", func() bool { return h.engine.Status().ForeignCount >= 10 })
 		h.sync()
-		if err := os.Remove(h.file("dir/.DS_Store")); err != nil {
-			t.Fatal(err)
-		}
+		h.meddle(func() { must(t, os.Remove(h.file("dir/.DS_Store"))) })
 		h.requireEqual()
 		h.requireRejected(map[string]string{
 			"a.md": "A", "dir/b.md": "changed", "dir/new.md": "added", "folder/x/y.md": "in a folder", ".hidden": "hidden",
@@ -297,6 +322,7 @@ func TestReplacedMirrorFolder(t *testing.T) {
 			lt.sync()
 			lt.waitForScan()
 			lt.engine.mirrorMu.Lock() // so that the engine does not see half of it
+			makeWritable(lt.engine.FilesDir())
 			putBack := replace(t, lt.base)
 			lt.engine.mirrorMu.Unlock()
 			before := lt.tree("vault")
@@ -345,7 +371,7 @@ func TestReplacedMirrorFolder(t *testing.T) {
 		lt := newLocationTest(t, "")
 		lt.start()
 		lt.sync()
-		must(t, os.RemoveAll(lt.engine.FilesDir()))
+		lt.meddle(func() { must(t, os.RemoveAll(lt.engine.FilesDir())) })
 		lt.eventually("the files are back", func() bool { return lt.diff() == "" })
 	})
 }
@@ -420,8 +446,10 @@ func TestScanTakesOverTheCurrentVersion(t *testing.T) {
 		}
 		return fault
 	})
-	must(t, os.Remove(h.file("dir/a.md")))
-	must(t, os.Remove(h.file("b.md")))
+	h.meddle(func() {
+		must(t, os.Remove(h.file("dir/a.md")))
+		must(t, os.Remove(h.file("b.md")))
+	})
 	h.engine.scan()
 	if got := h.engine.Status().ForeignCount; got != 2 {
 		t.Fatalf("%d foreign changes", got)
@@ -435,7 +463,7 @@ func TestScanTakesOverTheCurrentVersion(t *testing.T) {
 		t.Fatal("the file was not taken over")
 	}
 	h.requireRejected(map[string]string{"b.md": "other"})
-	if info, err := os.Stat(h.file("dir/a.md")); err != nil || info.Mode().Perm() != visibleFilePerm {
+	if info, err := os.Stat(h.file("dir/a.md")); err != nil || info.Mode().Perm() != 0o444 {
 		t.Fatalf("mode: %v, %v", info, err)
 	}
 }
@@ -550,4 +578,31 @@ func TestRecentForeignChanges(t *testing.T) {
 	check(50, 50, 80)
 	note(2*maxRecentForeign, time.Minute)
 	check(maxRecentForeign, maxRecentForeign, 80+2*maxRecentForeign)
+}
+
+// requireReadOnly checks the modes of everything in the mirror.
+func (h *harness) requireReadOnly() {
+	h.t.Helper()
+	if !locksFolders {
+		return
+	}
+	h.engine.mirrorMu.Lock()
+	defer h.engine.mirrorMu.Unlock()
+	must(h.t, filepath.WalkDir(h.engine.FilesDir(), func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		want := h.engine.mirror.filePerm()
+		if entry.IsDir() {
+			want = h.engine.mirror.dirPerm()
+		}
+		if info.Mode().Perm() != want {
+			h.t.Errorf("%s has mode %v, want %v", name, info.Mode(), want)
+		}
+		return nil
+	}))
 }

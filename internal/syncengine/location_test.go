@@ -23,6 +23,7 @@ type locationTest struct {
 func newLocationTest(t *testing.T, mirror string) *locationTest {
 	t.Helper()
 	base := t.TempDir()
+	t.Cleanup(func() { makeWritable(base) })
 	lt := &locationTest{base: base, vault: filepath.Join(base, "vault")}
 	server := newServer(t, map[string]string{"a.md": "a", "dir/b.md": "b"})
 	lt.harness = &harness{t: t, server: server, cfg: testConfig(t, server)}
@@ -41,6 +42,7 @@ func (lt *locationTest) path(name string) string { return filepath.Join(lt.base,
 
 func (lt *locationTest) mkdir(name string) {
 	lt.t.Helper()
+	makeWritable(lt.base)
 	if err := os.MkdirAll(lt.path(name), 0o755); err != nil {
 		lt.t.Fatal(err)
 	}
@@ -56,6 +58,7 @@ func (lt *locationTest) write(name string, body string) {
 
 func (lt *locationTest) move(from string, to string) {
 	lt.t.Helper()
+	makeWritable(lt.path(from)) // moving a folder to another one changes it
 	if err := os.Rename(lt.path(from), lt.path(to)); err != nil {
 		lt.t.Fatal(err)
 	}
@@ -256,6 +259,7 @@ func TestMovingTheMirror(t *testing.T) {
 	lt.start()
 	lt.sync()
 	lt.stop()
+	makeWritable(lt.base)
 	if err := os.Remove(lt.path("m1/.DS_Store")); err != nil {
 		t.Fatal(err)
 	}
@@ -341,6 +345,7 @@ func TestAnotherFolderAtThePlaceOfTheMirror(t *testing.T) {
 	}
 	changed := func(lt *locationTest) {
 		lt.copyMirror()
+		makeWritable(lt.base)
 		must(lt.t, os.Remove(lt.path("mirror/a.md")))
 		lt.write("mirror/a.md", "edited")
 	}

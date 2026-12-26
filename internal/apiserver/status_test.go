@@ -202,6 +202,7 @@ func TestSecondManagerIsRefused(t *testing.T) {
 func TestSecondManagerTouchesNothing(t *testing.T) {
 	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
 	cacheDir := filepath.Join(h.root, ".ob1", "api-cache")
+	makeWritable(h.mirrorPath(""))
 	index, stray := filepath.Join(cacheDir, "index.json"), filepath.Join(cacheDir, "collisions", "stray")
 	for _, name := range []string{index, stray, h.mirrorPath("newer.md")} {
 		if err := os.WriteFile(name, []byte("not json"), 0o600); err != nil {

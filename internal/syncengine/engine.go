@@ -165,8 +165,13 @@ func (e *Engine) Start(ctx context.Context) error {
 		_ = m.close()
 		return err
 	}
-	if !e.unclean {
+	if e.unclean {
+		e.lockFolders()
+	} else {
 		e.scan()
+	}
+	if info, err := m.files.Load().Lstat("."); locksFolders && err == nil && info.Mode().Perm() != m.dirPerm() {
+		e.logger.Warn("cannot make the folders of the mirror read-only, so agents get no error when they change files there", "path", e.files, "mode", info.Mode().Perm())
 	}
 	e.budget.load(time.Now())
 	e.action("mirror_opened", "path", e.files, "folds_case", m.rules.FoldsCase, "folds_unicode", m.rules.FoldsUnicode)

@@ -181,7 +181,7 @@ func (e *Engine) takeOver(path string) bool {
 		return false
 	}
 	info, err := e.mirror.verify(ent.path, false, remote.hash)
-	if err != nil || e.mirror.visible && e.mirror.setPerm(ent.path, visibleFilePerm) != nil {
+	if err != nil || e.mirror.lockFile(ent.path) != nil {
 		return false
 	}
 	e.mu.Lock()
@@ -247,6 +247,36 @@ func (e *Engine) waitIdle(ctx context.Context) bool {
 	}
 }
 
+// foldersLocked returns the keys of all folders that belong in the mirror.
+func (e *Engine) foldersLocked() map[string]bool {
+	folders := make(map[string]bool)
+	for key := range e.state.slots {
+		for _, folder := range parents(key) {
+			folders[folder] = true
+		}
+	}
+	for folder := range e.state.below {
+		folders[folder] = true
+	}
+	return folders
+}
+
+// lockFolders makes all folders of the mirror read-only. A scan does that too, but after
+// a crash the first one can be a long time away. Foreign folders are left alone.
+func (e *Engine) lockFolders() {
+	folders := e.foldersLocked()
+	_ = fs.WalkDir(e.mirror.files.Load().FS(), ".", func(name string, item fs.DirEntry, err error) error {
+		switch {
+		case item == nil || !item.IsDir():
+		case name != "." && !folders[e.mirror.rules.key(name)]:
+			return fs.SkipDir
+		case err == nil:
+			e.mirror.lockFolder(name)
+		}
+		return nil
+	})
+}
+
 // scan finds what something else did to the mirror, and undoes it.
 func (e *Engine) scan() {
 	started := time.Now()
@@ -278,20 +308,14 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 
 	// The slots only change with mirrorMu held. What does change is taken here.
 	copies := make(map[string]localCopy)
-	folders := make(map[string]bool)
 	files := make(map[string]string) // the exact name of the file that belongs there
 	e.mu.Lock()
+	folders := e.foldersLocked()
 	for key, owner := range e.state.slots {
 		copies[key] = e.state.entries[owner].copy
-		for _, folder := range parents(key) {
-			folders[folder] = true
-		}
 	}
 	for key, owners := range e.state.files {
 		files[key] = path.Base(owners[0])
-	}
-	for folder := range e.state.below {
-		folders[folder] = true
 	}
 	e.mu.Unlock()
 
@@ -314,6 +338,7 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 			return nil
 		}
 		if name == "." {
+			e.mirror.lockFolder(name)
 			return nil
 		}
 		key := e.mirror.rules.key(name)
@@ -324,6 +349,7 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 		}
 		if item.IsDir() {
 			if folders[key] {
+				e.mirror.lockFolder(name)
 				return nil
 			}
 			if !e.mirror.removeEmpty(name) {
@@ -334,7 +360,7 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 		}
 		if !tracked && isLitter(name) {
 			if path.Base(name) != finderFile {
-				_ = root.Remove(name)
+				_ = e.mirror.removeEntry(name)
 			}
 			return nil
 		}
@@ -357,10 +383,8 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 				}
 			}
 			if same {
-				if e.mirror.visible {
-					if err := e.mirror.setPerm(name, visibleFilePerm); err != nil {
-						problems = append(problems, err)
-					}
+				if err := e.mirror.lockFile(name); err != nil {
+					problems = append(problems, err)
 				}
 				return nil
 			}

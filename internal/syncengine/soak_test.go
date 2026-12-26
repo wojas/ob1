@@ -143,6 +143,7 @@ func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe fu
 			r := rand.New(rand.NewPCG(seed, 10))
 			for time.Now().Before(stop) {
 				// Errors are fine here too.
+				makeWritable(h.engine.FilesDir())
 				name := filepath.Join(h.engine.FilesDir(), filepath.FromSlash(random(r)))
 				switch r.IntN(6) {
 				case 0:
@@ -211,6 +212,7 @@ func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe fu
 	}
 	h.restart()
 	h.requireEqual()
+	h.requireReadOnly()
 }
 
 // classify fails the test for errors that a write must not have.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -68,6 +69,7 @@ func TestStartupReplacesDamagedMirrorFiles(t *testing.T) {
 	h.tamper("a.md", "ALPHA") // same size
 	h.tamper("dir/b.md", "")
 	outside := filepath.Join(h.root, "outside")
+	makeWritable(h.mirrorPath(""))
 	if err := os.Rename(h.mirrorPath("c.md"), outside); err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +124,7 @@ func TestDamagedMirrorFileIsNotServed(t *testing.T) {
 	}
 	h.sync()
 	h.requireSameETag("a.md")
+	makeWritable(h.mirrorPath(""))
 	if err := os.Remove(h.mirrorPath("a.md")); err != nil {
 		t.Fatal(err)
 	}
@@ -370,6 +373,10 @@ func (h *apiHarness) startOffline() error {
 	h.manager = manager
 	h.httpServer = httptest.NewServer(NewServer(testAPIToken, manager, h.logger).Handler())
 	h.t.Cleanup(func() {
+		defer func() {
+			makeWritable(h.root)
+			makeWritable(manager.engine.FilesDir())
+		}()
 		h.httpServer.Close()
 		_ = manager.Close()
 	})
@@ -387,9 +394,21 @@ func (h *apiHarness) mirrorHas(path string) bool {
 
 func (h *apiHarness) tamper(path string, body string) {
 	h.t.Helper()
+	makeWritable(h.mirrorPath(""))
+	_ = os.Chmod(h.mirrorPath(path), 0o600)
 	if err := os.WriteFile(h.mirrorPath(path), []byte(body), 0o600); err != nil {
 		h.t.Fatal(err)
 	}
+}
+
+// makeWritable makes the folders in dir writable, which are read-only in a mirror.
+func makeWritable(dir string) {
+	_ = filepath.WalkDir(dir, func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			_ = os.Chmod(name, 0o700)
+		}
+		return nil
+	})
 }
 
 // requireSameETag checks that GET and the listing agree on the ETag.
