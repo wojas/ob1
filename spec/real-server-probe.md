@@ -118,3 +118,10 @@ device used three.
   seen with the real server; the probe covered what the server replays.
 - The API cannot delete folders, so the two folders of this run stayed behind empty
   until `ob1-probe cleanup` removed them.
+
+A second short run on the same day, with the changes that followed the first one: the
+sizes in the list were the real file sizes, `POST /api/edit` changed a note and refused
+a text that was not there, an empty `PUT` was refused, the note and then its empty
+folder were deleted through the API, a direct edit of the read-only mirror failed with
+"permission denied", and `ob1 rm` in the directory of the running API was refused. A
+second `ob1 pull` on the other device downloaded nothing.
