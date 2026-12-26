@@ -411,6 +411,20 @@ func makeWritable(dir string) {
 	})
 }
 
+// meddle makes one change in a mirror. If a scan makes the folders read-only again just
+// before it, it is tried again.
+func meddle(t *testing.T, dir string, change func() error) {
+	t.Helper()
+	var err error
+	for range 100 {
+		makeWritable(dir)
+		if err = change(); !os.IsPermission(err) {
+			break
+		}
+	}
+	requireNoError(t, err)
+}
+
 // requireSameETag checks that GET and the listing agree on the ETag.
 func (h *apiHarness) requireSameETag(path string) {
 	h.t.Helper()

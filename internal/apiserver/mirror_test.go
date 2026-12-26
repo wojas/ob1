@@ -111,10 +111,7 @@ func TestMirrorOutsideOfTheStateDirectory(t *testing.T) {
 	if err := os.Rename(draft, name); !os.IsPermission(err) && os.Getuid() != 0 {
 		t.Fatalf("replacing a file in the mirror: %v", err)
 	}
-	makeWritable(dir)
-	if err := os.Rename(draft, name); err != nil {
-		t.Fatal(err)
-	}
+	meddle(t, dir, func() error { return os.Rename(draft, name) })
 	waitFor(t, 10*time.Second, func() bool { return h.status().Mirror.Foreign.Count == 1 })
 	h.sync()
 	if h.get("dir/b.md").body != "beta" || strings.Contains(search("agent"), "b.md") {
@@ -206,8 +203,7 @@ func TestMirrorIsNotReadableUntilALostFileIsBack(t *testing.T) {
 			h.waitForState(syncengine.StateOffline)
 
 			remove := func() {
-				requireNoError(t, os.Chmod(dir, 0o755))
-				requireNoError(t, os.Remove(filepath.Join(dir, "b.md")))
+				meddle(t, dir, func() error { return os.Remove(filepath.Join(dir, "b.md")) })
 			}
 			if whileRunning {
 				remove()
