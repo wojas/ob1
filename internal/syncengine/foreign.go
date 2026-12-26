@@ -15,8 +15,14 @@ import (
 // the engine finds there and did not write itself is moved to the directory for
 // rejected files. It is never uploaded and never deleted.
 
-// maxForeign limits the changes that are remembered, not those that are counted.
-const maxForeign = 20
+const (
+	// maxForeign limits the changes that Status lists, not those that are counted.
+	maxForeign = 20
+	// foreignWindow is how long RecentForeign counts a change, and maxRecentForeign
+	// how many it can count.
+	foreignWindow    = 24 * time.Hour
+	maxRecentForeign = 1000
+)
 
 // ForeignKind says what somebody else did to the mirror.
 type ForeignKind string
@@ -32,6 +38,7 @@ type ForeignChange struct {
 	Path   string      `json:"path"`
 	Kind   ForeignKind `json:"kind"`
 	At     time.Time   `json:"at"`                // when it was found
+	Size   int64       `json:"size"`              // of the file that was moved aside; 0 for anything else
 	KeptAs string      `json:"kept_as,omitempty"` // where the file is now
 }
 
@@ -44,7 +51,11 @@ func (e *Engine) reject(name string, kind ForeignKind, at time.Time) error {
 		return fmt.Errorf("move aside a foreign file: %w", err)
 	}
 	e.logger.Warn("something else changed the mirror; moved it aside", "path", name, "kind", string(kind), "kept_as", kept)
-	e.noteForeign(ForeignChange{Path: name, Kind: kind, At: at.UTC(), KeptAs: kept})
+	change := ForeignChange{Path: name, Kind: kind, At: at.UTC(), KeptAs: kept}
+	if info, err := os.Lstat(kept); err == nil && info.Mode().IsRegular() {
+		change.Size = info.Size()
+	}
+	e.noteForeign(change)
 	return nil
 }
 
@@ -54,10 +65,30 @@ func (e *Engine) noteForeign(change ForeignChange) {
 	defer e.mu.Unlock()
 	e.foreignCount++
 	e.foreign = append(e.foreign, change)
-	if len(e.foreign) > maxForeign {
-		e.foreign = slices.Clone(e.foreign[len(e.foreign)-maxForeign:])
+	drop := max(len(e.foreign)-maxRecentForeign, 0)
+	for len(e.foreign)-drop > maxForeign && time.Since(e.foreign[drop].At) >= foreignWindow {
+		drop++
 	}
+	e.foreign = slices.Clone(e.foreign[drop:])
 	e.dirty = true
+}
+
+// RecentForeign returns the number of foreign changes in the last 24 hours, at most
+// maxRecentForeign.
+func (e *Engine) RecentForeign() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.recentForeignLocked()
+}
+
+func (e *Engine) recentForeignLocked() int {
+	n := 0
+	for _, change := range e.foreign {
+		if time.Since(change.At) < foreignWindow {
+			n++
+		}
+	}
+	return n
 }
 
 // makeWay moves everything foreign away from the name of ent, so that the name

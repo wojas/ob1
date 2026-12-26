@@ -333,6 +333,19 @@ nothing is missing, which happens about every 20 seconds. It survives a restart.
 The first line that applies counts, in the order `auth_rejected`, `mirror_error`, `live`, `syncing`
 while caught up, `stale`, `offline`, `syncing`.
 
+### Rejected changes
+
+An agent that edits the mirror directly has to find out that this has no effect. While
+there are foreign changes (see above) that were found in the last 24 hours, every
+authenticated reply has their number, at most 1000, in the header `X-Ob1-Rejected-Changes`.
+The JSON of every reply to a `PUT`, `POST` or `DELETE`, whether it worked or not, then also has
+
+```json
+"rejected_changes": {"count": 2, "hint": "Files that were changed directly in the mirror folder were put back as they are in the vault; ..."}
+```
+
+A successful `DELETE` has no body, so there only the header says it.
+
 ### `GET /api/status`
 
 Returns JSON. Times that never happened are left out. The lists of files have at most 20
@@ -377,11 +390,13 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
     "collisions": {"count": 0, "files": []},
     "foreign_changes": {
       "count": 1,
+      "last_24_hours": 1,
       "rejected_dir": "/Users/you/vault/.ob1/api-cache/rejected",
       "recent": [{
         "path": "todo.md",
         "kind": "changed",
         "at": "2026-12-27T09:55:00Z",
+        "size": 123,
         "kept_as": "/Users/you/vault/.ob1/api-cache/rejected/20261227T095500.000000000Z/todo.md"
       }]
     },
@@ -407,7 +422,9 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
   Agents must not touch `path` otherwise.
 - `search.available` is false if the API cannot find ripgrep, and `error` then says why.
 - `foreign_changes.count` is a total that survives restarts. `recent` has the last 20,
-  newest last. `kind` is `changed`, `added` or `removed`; the last has no `kept_as`.
+  newest last. `kind` is `changed`, `added` or `removed`; the last has no `kept_as`. `size`
+  is that of the file that was moved aside, and 0 for everything else. The contents are
+  only in `rejected_dir`, for the operator.
 - A later `journal` section is reserved for the git journal (`StatusReport.Journal`,
   `Manager.SetJournalStatus`).
 

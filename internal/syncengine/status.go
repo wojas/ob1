@@ -61,8 +61,9 @@ type Status struct {
 	Collisions  Problems // the local name is taken; only reachable through Read
 
 	// Foreign are changes of the mirror that something else made. The count is of
-	// all time, the list has the last ones, oldest first.
+	// all time, the list has the last ones, oldest first. See also RecentForeign.
 	ForeignCount int
+	ForeignDay   int
 	Foreign      []ForeignChange
 	RejectedDir  string    // where the files of those changes are kept
 	LastScan     time.Time // when the mirror was last checked for them
@@ -158,7 +159,8 @@ func (e *Engine) Status() Status {
 		AuthRejected: e.refused,
 		LastError:    e.lastErr,
 		ForeignCount: e.foreignCount,
-		Foreign:      slices.Clone(e.foreign),
+		ForeignDay:   e.recentForeignLocked(),
+		Foreign:      slices.Clone(e.foreign[max(len(e.foreign)-maxForeign, 0):]),
 		RejectedDir:  filepath.Join(e.cfg.Dir, rejectedDirName),
 		LastScan:     e.lastScan,
 		ScanError:    e.scanErr,

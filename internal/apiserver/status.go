@@ -85,6 +85,7 @@ type MirrorReport struct {
 // them were undone, and what was changed or added is kept in RejectedDir.
 type ForeignReport struct {
 	Count       int                        `json:"count"`
+	LastDay     int                        `json:"last_24_hours"`
 	RejectedDir string                     `json:"rejected_dir"`
 	Recent      []syncengine.ForeignChange `json:"recent"` // newest last
 }
@@ -140,6 +141,7 @@ func (m *Manager) Report() StatusReport {
 			Collisions:  problemReport(status.Collisions),
 			Foreign: ForeignReport{
 				Count:       status.ForeignCount,
+				LastDay:     status.ForeignDay,
 				RejectedDir: status.RejectedDir,
 				Recent:      append([]syncengine.ForeignChange{}, status.Foreign...),
 			},

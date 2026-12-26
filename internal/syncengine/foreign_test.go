@@ -528,3 +528,26 @@ func TestFailedMoveAsideKeepsTheFile(t *testing.T) {
 		t.Fatalf("rejected %q", got)
 	}
 }
+
+func TestRecentForeignChanges(t *testing.T) {
+	e := &Engine{state: newState(NameRules{})}
+	now := time.Now()
+	note := func(n int, age time.Duration) {
+		for range n {
+			e.noteForeign(ForeignChange{Path: "a.md", At: now.Add(-age)})
+		}
+	}
+	check := func(recent int, kept int, total int) {
+		t.Helper()
+		status := e.Status()
+		if e.RecentForeign() != recent || status.ForeignDay != recent || len(e.foreign) != kept || status.ForeignCount != total || len(status.Foreign) != min(kept, maxForeign) {
+			t.Fatalf("%d recent, %d kept, status %+v", e.RecentForeign(), len(e.foreign), status)
+		}
+	}
+	note(30, 25*time.Hour)
+	check(0, maxForeign, 30)
+	note(50, 23*time.Hour)
+	check(50, 50, 80)
+	note(2*maxRecentForeign, time.Minute)
+	check(maxRecentForeign, maxRecentForeign, 80+2*maxRecentForeign)
+}

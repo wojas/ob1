@@ -128,9 +128,10 @@ full remote listing.
   must be inside. `GET /api/status` shows the limit as `writes`.
 - With `--mirror <dir>`, the mirror is in a visible folder with read-only files, which
   agents may read directly. The folder must be empty or not exist the first time, and
-  must be outside of the vault directory. As long as it does not have all files yet,
-  `mirror.readable` in `GET /api/status` is `false`. To move it later, stop the API, move the
+  must be outside of the vault directory. To move it later, stop the API, move the
   folder, and add `--mirror-moved` for one start.
+- As long as the mirror does not have all files yet, `mirror.readable` in `GET /api/status` is
+  `false`, and agents must not read it directly.
 - The API remembers which folder is the mirror, not only its path. If another or an empty
   one is there, for example because a disk is not mounted, nothing in it is changed and
   nothing is downloaded. `--mirror-moved` confirms a restored copy, or an empty folder to
@@ -139,6 +140,8 @@ full remote listing.
   minutes (`--scan-interval`), moves such files to `.ob1/api-cache/rejected/`,
   restores the version of the vault, and reports it in `GET /api/status`. Nothing in
   that directory is uploaded or deleted; clean it up yourself.
+- For 24 hours after such a change was found, every reply has their number in the header
+  `X-Ob1-Rejected-Changes`, and the JSON replies to changes have it in `rejected_changes`.
 - A file that cannot be downloaded does not stop the others. `GET` returns its
   previous version, or `503` if there is none, and the download is retried after
   1 minute, doubling to 1 hour. While the mirror takes no files, because its disk is full

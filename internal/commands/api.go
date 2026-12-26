@@ -125,6 +125,10 @@ folder was restored or copied, or is empty and is to be filled again, start once
 --mirror-moved. Do not keep that flag: it would also confirm the empty folder of a
 disk that is not mounted.
 
+For 24 hours after such a change was found, every reply has the header
+X-Ob1-Rejected-Changes with their number, and the JSON reply to every request that changes
+something has it in "rejected_changes".
+
 With --read-only, every request that would change something is refused with 403. With
 --write-path FOLDER, which can be repeated, changes are only possible inside of these
 folders of the vault; others get 403, and for a rename both paths must be inside. FOLDER

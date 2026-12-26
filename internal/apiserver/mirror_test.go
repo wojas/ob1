@@ -185,3 +185,42 @@ func TestMirrorIsReadableOnceItIsComplete(t *testing.T) {
 		t.Fatalf("b.md: %q, %v", body, err)
 	}
 }
+
+func TestRejectedChangesAreInTheReplies(t *testing.T) {
+	const header, field = "X-Ob1-Rejected-Changes", `"rejected_changes"`
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "b.md": []byte("beta")})
+	for _, resp := range []apiResponse{h.get("a.md"), h.put("new.md", "1", nil), h.put("a.md", "x", nil), h.request(http.MethodGet, "/api/status", nil, testAPIToken)} {
+		if resp.header.Get(header) != "" || strings.Contains(resp.body, field) {
+			t.Fatalf("without rejected changes: %v %s", resp.header, resp.body)
+		}
+	}
+
+	// This write finds the change itself.
+	h.tamper("a.md", "secret text of the agent")
+	resp := h.put("a.md", "alpha 2", map[string]string{"If-Match": etagOf("alpha")})
+	resp.require(t, http.StatusOK, field, `"count": 1`, "send changes through this API")
+	if resp.header.Get(header) != "1" {
+		t.Fatalf("headers %v", resp.header)
+	}
+	for _, resp := range []apiResponse{
+		h.put("a.md", "x", nil), h.put("a.md", "x", map[string]string{"If-Match": "old"}), h.put("", "x", nil),
+		h.post("/api/append/a.md", "more"), h.rename("none.md", "c.md", "x"), h.delete("b.md", ""), h.post("/api/list", ""),
+	} {
+		if !strings.Contains(resp.body, field) || resp.header.Get(header) != "1" {
+			t.Errorf("status %d, headers %v: %s", resp.status, resp.header, resp.body)
+		}
+	}
+	reads := append([]apiResponse{h.delete("b.md", etagOf("beta")), h.get("a.md"), h.get("none.md")}, h.request(http.MethodGet, "/api", nil, testAPIToken))
+	for _, resp := range reads {
+		if resp.header.Get(header) != "1" || strings.Contains(resp.body, field) {
+			t.Errorf("status %d, headers %v: %s", resp.status, resp.header, resp.body)
+		}
+	}
+	if resp := h.request(http.MethodGet, "/api/list", nil, "wrong"); resp.header.Get(header) != "" {
+		t.Error("it is told without a token")
+	}
+	resp = h.request(http.MethodGet, "/api/status", nil, testAPIToken)
+	if foreign := h.status().Mirror.Foreign; foreign.LastDay != 1 || foreign.Recent[0].Size != 24 || foreign.Recent[0].At.IsZero() || strings.Contains(resp.body, "secret") {
+		t.Fatalf("status %s", resp.body)
+	}
+}

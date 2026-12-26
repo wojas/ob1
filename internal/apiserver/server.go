@@ -130,6 +130,11 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Ob1-Last-Sync", lastSync.UTC().Format(time.RFC3339))
 	}
 
+	setRejected(w.Header(), s.manager.engine.RecentForeign())
+	if r.Method != http.MethodGet {
+		w = &writeReply{ResponseWriter: w, rejected: s.manager.engine.RecentForeign}
+	}
+
 	for _, route := range routes {
 		if !route.matches(r.URL.Path) {
 			continue
@@ -567,7 +572,31 @@ func defaultErrorHint(status int) string {
 	}
 }
 
+// writeReply is the reply to a request that would change something. An agent that also
+// changes files in the mirror has to find out that this has no effect, so writeJSON adds
+// that to the payload.
+type writeReply struct {
+	http.ResponseWriter
+	rejected func() int // the number of changes in the last 24 hours
+}
+
+const rejectedHint = "Files that were changed directly in the mirror folder were put back as they are in the vault; send changes through this API only. GET /api/status lists them in mirror.foreign_changes, and the operator has the rejected versions."
+
+func setRejected(header http.Header, count int) {
+	if count != 0 {
+		header.Set("X-Ob1-Rejected-Changes", strconv.Itoa(count))
+	}
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
+	if reply, ok := w.(*writeReply); ok {
+		fields, _ := payload.(map[string]any)
+		// Again, because the request itself can have found some.
+		if count := reply.rejected(); count != 0 && fields != nil {
+			setRejected(w.Header(), count)
+			fields["rejected_changes"] = map[string]any{"count": count, "hint": rejectedHint}
+		}
+	}
 	body, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		http.Error(w, "encode response", http.StatusInternalServerError)
