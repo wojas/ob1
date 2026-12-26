@@ -190,14 +190,25 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 		// Resume says that the target is there because of an earlier attempt.
 		Resume bool `json:"resume"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err == nil && !utf8.Valid(body) {
+		err = errors.New("it is not valid UTF-8")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
+	if err == nil {
+		err = decoder.Decode(&request)
+	}
+	if err != nil {
 		writeHTTPError(w, errBody(err, renameUsage))
 		return
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid request body: more than one JSON value", renameUsage)
+		return
+	}
+	if err := checkEscapes(body); err != nil {
+		writeHTTPError(w, err)
 		return
 	}
 	result, err := s.manager.Rename(r.Context(), request.From, request.To, request.Resume, r.Header.Get("If-Match"))

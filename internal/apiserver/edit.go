@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/wojas/ob1/internal/syncengine"
@@ -126,16 +127,61 @@ func parseEdit(body []byte) (old string, new string, err error) {
 		// A forgotten "new" must not delete the text.
 		return "", "", errHTTP(http.StatusBadRequest, "old and new are both required", usage+` To delete the text, send "new": "".`)
 	}
-	return *request.Old, *request.New, checkEscapes(body, *request.Old+*request.New)
+	return *request.Old, *request.New, checkEscapes(body)
 }
 
-// checkEscapes looks for half of a surrogate pair, such as \ud83d alone, in JSON, from
-// which texts were decoded. The JSON packages replace it without an error.
-func checkEscapes(encoded []byte, texts string) error {
-	if strings.ContainsRune(texts, utf8.RuneError) && !bytes.Contains(encoded, []byte("\ufffd")) && !bytes.Contains(bytes.ToLower(encoded), []byte(`\ufffd`)) {
-		return errHTTP(http.StatusBadRequest, `invalid \u escape in the JSON`, "Send the characters themselves in UTF-8 instead of \\u escapes.")
+// checkEscapes looks for half of a surrogate pair, such as \ud83d alone, in the strings of
+// a valid JSON object. The JSON packages replace it without an error, and the result cannot
+// be told from a U+FFFD that was meant.
+func checkEscapes(encoded []byte) error {
+	depth, name := 0, ""
+	for at := 0; at < len(encoded); at++ {
+		switch encoded[at] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case '"':
+			start := at
+			half := ""
+			for at++; at < len(encoded) && encoded[at] != '"'; at++ {
+				if encoded[at] != '\\' {
+					continue
+				}
+				first := escapedUnit(encoded[at:])
+				switch {
+				case !utf16.IsSurrogate(first):
+					at++ // the character after the backslash can be a quote
+				case utf16.DecodeRune(first, escapedUnit(encoded[at+6:])) != utf8.RuneError:
+					at += 11
+				default:
+					half = string(encoded[at : at+6])
+					at += 5
+				}
+			}
+			end := min(at+1, len(encoded))
+			if rest := bytes.TrimLeft(encoded[end:], " \t\r\n"); depth == 1 && len(rest) != 0 && rest[0] == ':' {
+				_ = json.Unmarshal(encoded[start:end], &name)
+			}
+			if half != "" {
+				return errHTTP(http.StatusBadRequest, fmt.Sprintf(`invalid \u escape in %s: %s is half of a surrogate pair`, name, half), "Nothing was changed. Send the characters themselves in UTF-8 instead of \\u escapes.")
+			}
+		}
 	}
 	return nil
+}
+
+// escapedUnit returns the UTF-16 unit of an escape such as \ud83d at the start of encoded,
+// or -1.
+func escapedUnit(encoded []byte) rune {
+	if len(encoded) < 6 || encoded[0] != '\\' || encoded[1] != 'u' {
+		return -1
+	}
+	unit, err := strconv.ParseUint(string(encoded[2:6]), 16, 16)
+	if err != nil {
+		return -1
+	}
+	return rune(unit)
 }
 
 func checkEdit(old string, new string) error {

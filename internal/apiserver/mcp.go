@@ -135,7 +135,7 @@ func addTool[In any](s *Server, server *mcp.Server, tool mcpTool, run func(conte
 			s.logger.Info("mcp tool completed", "tool", tool.name, "refused", err != nil, "duration", time.Since(started))
 			result = s.manager.toolResult(tool, out, err, notices)
 		}()
-		if err = checkInput(req.Params.Arguments, in); err == nil {
+		if err = checkInput(req.Params.Arguments); err == nil {
 			out, err = run(ctx, in)
 		}
 		return nil, nil, nil
@@ -158,15 +158,11 @@ func inputSchema[In any]() *jsonschema.Schema {
 }
 
 // checkInput refuses what the JSON package has replaced without an error.
-func checkInput(arguments json.RawMessage, in any) error {
-	decoded, err := json.Marshal(in)
-	if err != nil {
-		return err
-	}
+func checkInput(arguments json.RawMessage) error {
 	if !utf8.Valid(arguments) {
 		return errHTTP(http.StatusBadRequest, "the arguments are not valid UTF-8", "Nothing was changed. Send the text in UTF-8.")
 	}
-	return checkEscapes(arguments, string(decoded))
+	return checkEscapes(arguments)
 }
 
 // withoutPlaces takes the folders of the API out of a text. An agent with these tools does

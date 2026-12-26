@@ -1043,9 +1043,42 @@ func TestMCPRefusesDamagedText(t *testing.T) {
 			t.Errorf("%q: %d %s", text, resp.status, resp.body)
 		}
 	}
+	// A U+FFFD that is meant does not hide another one.
+	for _, body := range []string{
+		`{"name":"create_note","arguments":{"path":"new.md","text":"\ufffd \ud800"}}`,
+		`{"name":"create_note","arguments":{"path":"new.md","text":"` + "\ufffd" + ` \uDC00\uD800"}}`,
+		`{"name":"rename_note","arguments":{"from":"a.md","version":"` + etagOf("alpha") + `","text":"","to":"\ufffd\ud800x.md"}}`,
+	} {
+		name := "text"
+		if strings.Contains(body, "rename") {
+			name, body = "to", strings.Replace(body, `"text":"",`, "", 1)
+		}
+		resp := h.requestWithHeaders(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+body+`}`), map[string]string{
+			"Authorization": "Bearer " + testAPIToken, "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+		})
+		if !strings.Contains(resp.body, `"isError":true`) || !strings.Contains(resp.body, "escape in "+name+": ") {
+			t.Errorf("%s: %d %s", body, resp.status, resp.body)
+		}
+	}
+	h.post("/api/edit/a.md", `{"old":"alpha","new":"\ufffd \ud800"}`).require(t, http.StatusBadRequest, "escape in new: ")
+	h.post("/api/rename", `{"from":"a.md","to":"\ufffd\ud800.md"}`, "If-Match", etagOf("alpha")).require(t, http.StatusBadRequest, "escape in to: ")
+	h.post("/api/rename", `{"from":"a.md","to":"`+"\xff"+`.md"}`, "If-Match", etagOf("alpha")).require(t, http.StatusBadRequest, "UTF-8")
 	h.requireContents(map[string]string{"a.md": "alpha"})
 	h.mcp().ok("append_to_note", args{"path": "a.md", "text": "\U0001f600 \ufffd <&>\u2028"})
 	h.requireContents(map[string]string{"a.md": "alpha\n\U0001f600 \ufffd <&>\u2028"})
+}
+
+func TestCheckEscapes(t *testing.T) {
+	for encoded, bad := range map[string]string{
+		`{}`: "", `{"a":"\ud83d\ude00 \uD83D\uDE00"}`: "", `{"a":"\\ud800"}`: "", `{"a":"\"\\","b":"\u0041\ufffd"}`: "",
+		`{"a":"\ud83d"}`: "a", `{"a":"x","b":"\ude00"}`: "b", `{"a":"\ud83d\ud83d\ude00"}`: "a", `{"a":"\ud83d\n"}`: "a", `{"a":"\\\ud83d"}`: "a",
+		`{ "a" : "x\"" , "b" : [ {"c": "\ud83dx"} ] }`: "b", `{"a":"\ud83d\u0041"}`: "a", `{"a":"\ud83d\\ude00"}`: "a",
+	} {
+		err := checkEscapes([]byte(encoded))
+		if (err != nil) != (bad != "") || err != nil && !strings.Contains(err.Error(), "escape in "+bad+": ") {
+			t.Errorf("%s: %v", encoded, err)
+		}
+	}
 }
 
 // A panic outside of the goroutine of the request would end the process.

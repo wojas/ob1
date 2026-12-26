@@ -755,6 +755,7 @@ If-Match: "abc123..."
   match: `412`.
 - Both paths are complete vault paths with the rules above. A path that starts or ends
   with a slash returns `400`.
+- `400`: the JSON is not valid UTF-8, or has half of a surrogate pair as a `\u` escape.
 - `resume` is optional. `true` says that an earlier attempt was interrupted, see below. Do
   not send it otherwise.
 - `409 Conflict`: the source is a folder, the target exists or is a folder, a path
@@ -963,7 +964,7 @@ them. It is a second front of the same functions, not of the REST API:
 - `rename_note` has no `resume`. The engine remembers an interrupted rename for a day, so the same
   call completes it. After that, the hint says to delete the source if both have the same version.
 - Text with half of a surrogate pair, or that is not UTF-8, is refused, because decoding would
-  replace it.
+  replace it. That is looked for in the JSON itself, so a genuine U+FFFD is allowed.
 - No tool leaves a note without text: a change is refused if the result would be empty or have
   nothing but whitespace. REST only looks at files of zero bytes, and has `?empty=true`. An edit
   or append is also not made again on top of a version of another device if that would be the
