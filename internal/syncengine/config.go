@@ -36,6 +36,7 @@ type Config struct {
 	RequestTimeout  time.Duration // for connecting and for each reply (60 s)
 	PingTimeout     time.Duration // for the reply to a ping (20 s)
 	TransferTimeout time.Duration // for each 2 MiB piece (2 min)
+	ReplayTimeout   time.Duration // for everything from connecting to being up to date (15 min)
 	WriteWait       time.Duration // how long a write waits for its turn (1 min)
 	CloseGrace      time.Duration // how long Close lets a write continue (5 s)
 
@@ -67,6 +68,7 @@ func (c Config) withDefaults() Config {
 		{&c.RequestTimeout, time.Minute},
 		{&c.PingTimeout, 20 * time.Second},
 		{&c.TransferTimeout, 2 * time.Minute},
+		{&c.ReplayTimeout, 15 * time.Minute},
 		{&c.WriteWait, time.Minute},
 		{&c.CloseGrace, 5 * time.Second},
 		{&c.KeepaliveInterval, 20 * time.Second},

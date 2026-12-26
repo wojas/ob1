@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -150,8 +151,9 @@ func (s *session) init(version int64, initial bool) error {
 	if err := s.sendText(s.codec.Init(s.cfg.Token, version, initial)); err != nil {
 		return err
 	}
+	deadline := time.Now().Add(s.cfg.RequestTimeout) // a pong is not a reply
 	for {
-		data, binary, err := s.read(s.cfg.RequestTimeout)
+		data, binary, err := s.read(time.Until(deadline))
 		if err != nil {
 			return err
 		}
@@ -185,15 +187,21 @@ func (s *session) init(version int64, initial bool) error {
 
 // run reads frames until the connection ends.
 func (s *session) run(h handler) {
+	// Until ready, only the replay itself counts as progress, and even that has a
+	// limit. Otherwise a server that just sends pongs could hold everything up.
+	started := time.Now()
+	progress := started
 	for {
 		timeout := s.cfg.IdleTimeout
-		select {
-		case <-s.ready:
-		default:
-			timeout = s.cfg.RequestTimeout
+		replaying := !isDone(s.ready)
+		if replaying {
+			timeout = min(time.Until(progress.Add(s.cfg.RequestTimeout)), time.Until(started.Add(s.cfg.ReplayTimeout)))
 		}
 		data, binary, err := s.read(timeout)
 		if err != nil {
+			if replaying && errors.Is(err, os.ErrDeadlineExceeded) {
+				err = &lostError{err: fmt.Errorf("the server did not finish the list of changes in time: %w", err), timeout: true}
+			}
 			s.fail(err)
 			return
 		}
@@ -216,6 +224,7 @@ func (s *session) run(h handler) {
 		switch msg.Op {
 		case "push":
 			h.onPush(s, data)
+			progress = time.Now()
 		case "ready":
 			if err := h.onReady(s, msg.Version); err != nil {
 				s.fail(err)

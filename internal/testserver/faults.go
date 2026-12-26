@@ -61,6 +61,9 @@ type Fault struct {
 	// ends there. After init the connection is closed too, otherwise it stays
 	// usable.
 	Reply string
+	// Repeat sends Reply again and again, this long apart, until the connection
+	// is closed. Nothing else is handled on it.
+	Repeat time.Duration
 	// LoseReply handles the request, so an upload is committed, but closes the
 	// connection instead of replying.
 	LoseReply bool
@@ -152,7 +155,10 @@ func (s *Server) runHook(c *client, ev Event) (Fault, bool) {
 		c.mute()
 		return fault, false
 	case fault.Reply != "":
-		_ = c.send(frame{websocket.TextMessage, []byte(fault.Reply)})
+		reply := frame{websocket.TextMessage, []byte(fault.Reply)}
+		for c.send(reply) == nil && fault.Repeat > 0 {
+			time.Sleep(fault.Repeat)
+		}
 		return fault, false
 	case fault.LoseReply:
 		c.mute()

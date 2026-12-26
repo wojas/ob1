@@ -234,6 +234,32 @@ func TestSilentConnection(t *testing.T) {
 	})
 }
 
+// Frames that bring the replay no further must not keep a connection alive.
+func TestReplayThatNeverEnds(t *testing.T) {
+	const deadline = 60 * time.Millisecond
+	for _, tc := range []struct {
+		name, op, reply string
+		limit           time.Duration
+	}{
+		{"pongs instead of a reply to init", "init", `{"op":"pong"}`, time.Hour},
+		{"pongs instead of ready", "replay", `{"op":"pong"}`, time.Hour},
+		{"unknown events instead of ready", "replay", `{"op":"news"}`, time.Hour},
+		{"changes without end", "replay", `{"op":"push","uid":1,"path":"00"}`, 4 * deadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newServer(t, map[string]string{"a.md": "a"})
+			server.SetHook(func(ev testserver.Event) testserver.Fault {
+				if ev.Op == tc.op && ev.Conn == 1 {
+					return testserver.Fault{Reply: tc.reply, Repeat: deadline / 10}
+				}
+				return testserver.Fault{}
+			})
+			h := startHarness(t, server, func(cfg *Config) { cfg.RequestTimeout, cfg.ReplayTimeout = deadline, tc.limit })
+			h.eventually("the next connection works", func() bool { return h.readOr("a.md", "") == "a" })
+		})
+	}
+}
+
 func TestCloseLetsAWriteFinish(t *testing.T) {
 	h := newHarness(t, map[string]string{"a.md": "old"}, nil)
 	pushed := make(chan struct{})

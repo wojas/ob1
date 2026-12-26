@@ -165,7 +165,9 @@ downloads, uploads and deletes.
   other text frame answers the request in progress, and binary frames belong to
   the download in progress. Requests are sent one at a time.
 - Every network operation has a deadline: 60 seconds for a reply, 20 for a pong,
-  2 minutes for each 2 MiB piece. After a missed deadline, or a reply that does
+  2 minutes for each 2 MiB piece. While the server sends the changes after connecting,
+  the next one must come within 60 seconds, whatever else it sends, and the last one
+  within 15 minutes. After a missed deadline, or a reply that does
   not fit, the connection is closed and opened again. An idle connection is
   checked with a ping every 20 seconds.
 - Changes are applied per path to one state, and only if their `uid` is not older
