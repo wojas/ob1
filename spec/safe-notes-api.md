@@ -10,8 +10,35 @@ access to the configured vault.
 - `--listen` is required and must include an explicit host and port.
 - By default, the host must be loopback: `127.0.0.1`, `::1`, or `localhost`.
 - Non-loopback binds require an explicit `--allow-non-loopback` flag.
-- `--dry-run` is rejected before auth files, caches, remote state, or other
-  state can be written.
+- `--dry-run` is rejected before auth files, caches, the lock file, remote state,
+  or other state can be written.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--mirror DIR` | `.ob1/api-cache/files/` | Folder of the mirror, see "Mirror folder" |
+| `--mirror-moved` | off | Confirms that the mirror is in another place than before |
+| `--scan-interval D` | `5m` | How often foreign changes of the mirror are looked for |
+| `--stale-after D` | `2m` | Age of the last sync that makes the state `stale` |
+| `--log-max-mib N` | `10` | Size of an action log file |
+| `--log-max-files N` | `10` | Number of action log files |
+| `--log-max-age D` | `720h` | Age of the last line in an action log file |
+
+### Start
+
+1. Take an exclusive lock on `.ob1/api-cache/lock`. A second API in the directory
+   fails here, before it writes anything else.
+2. Bind the port.
+3. Load or create the token.
+4. Load the index and check the mirror against it.
+5. Answer requests, and synchronize in the background. A failing connection never ends
+   the process.
+
+### Stop
+
+`SIGINT` and `SIGTERM` end the context of every command. The API then takes no new
+requests, waits at most 10 seconds for those in progress, closes the sync engine, which
+lets a write finish and saves the index (at most 15 seconds), and exits with 0. A
+second signal ends the process at once.
 
 ## Authentication
 
@@ -43,25 +70,30 @@ The API server continuously materializes a complete mirror of remote vault
 contents under
 `.ob1/api-cache/`.
 
-- File bodies live under `.ob1/api-cache/files/`, under their vault paths.
+- File bodies live under `.ob1/api-cache/files/`, or in the folder given with
+  `--mirror`, under their vault paths.
 - `.ob1/api-cache/collisions/` holds files whose name is taken, see "Colliding
   names". The names there are hashes of the vault paths.
 - API metadata/index state lives outside `files/` under `.ob1/api-cache/`.
 - Private operator diagnostics live under `.ob1/api-cache/logs/` as JSON lines.
   They should include paths, counts, sync decisions, and errors, but never
-  bearer tokens or file bodies.
+  bearer tokens or file bodies. A file is continued after a restart, and followed by a
+  new one at 10 MiB. At most 10 files are kept, and none whose last line is older than
+  30 days.
 - `.ob1/api-cache/index.json` stores the sync cursor and, per path, the remote
   version and the version in the mirror. It is written at most every 5 seconds,
   also during the first sync, and when the API stops.
+  It also has the time of the last sync, and whether the first sync was completed.
   Startup must load it, verify every referenced local file against its hash in
-  the index, prune untracked partial cache files, and perform a full remote
+  the index, and perform a full remote
   reconciliation so files deleted upstream are deleted locally. A file that is
   missing or does not match its hash is downloaded again. After a crash this and
   the replay of changes since the saved cursor cover what the index misses.
 - An index of an earlier version (`schema_version` 1) is read as a mirror in which
   every file has the listed version.
 - An empty or corrupt `index.json` is renamed to
-  `index.json.corrupt-<timestamp>` and the whole vault is downloaded again.
+  `index.json.corrupt-<timestamp>`. A file in the mirror that has the contents of the
+  version on the server is taken over; the rest is downloaded again.
 - A downloaded body is stored only if its size and hash match what the server
   announced. An error reply never becomes a file.
 - Normal `GET`, list, and ripgrep requests read from this synchronized mirror
@@ -70,8 +102,58 @@ contents under
   when it is read, and downloaded again. It is never uploaded.
 
 All cache filesystem access must be rooted. The implementation should use
-`os.OpenRoot` / `os.Root` for `.ob1/api-cache/files/` operations where possible,
+`os.OpenRoot` / `os.Root` for operations in the mirror where possible,
 plus explicit vault-path validation.
+
+### Foreign changes
+
+The mirror belongs to the API. Whatever it did not write there itself is a foreign
+change. The API never uploads and never deletes it, but moves it to
+`.ob1/api-cache/rejected/<time>/<path>` and restores the version of the server.
+
+- A scan looks for foreign changes at startup and every `--scan-interval`. A tracked
+  file whose size or modification time is not the recorded one is hashed. If the hash
+  differs too, it is moved aside (`changed`). An untracked file, or a folder without
+  tracked files in it, is moved aside as a whole (`added`). A missing file is downloaded
+  again (`removed`). Symbolic links count as files and are never followed.
+- Before the API writes to a name in the mirror or removes it, it compares the hash of
+  what is there, so that a foreign change between two scans is moved aside too.
+- An untracked `.DS_Store` stays where it is. Folders with nothing else in them, and
+  temporary files of the API itself, are deleted.
+- A changed file with its old size and modification time is only found when it is read
+  through the API, when it is about to be replaced, or at the next start.
+- If the API did not stop in order, or lost its index, files that it wrote last are not in
+  the index. The first scan then waits until the mirror is up to date, so without a
+  connection foreign files stay in the mirror for that long. A version that was
+  written before a crash, and is not the current one any more, counts as foreign.
+- If the mirror folder itself is removed or replaced while the API runs, it is created
+  again and filled. If its parent folder is missing too, as when a disk is not
+  mounted, that is an error in the status until it is back.
+
+### Mirror folder
+
+With `--mirror DIR` the files have mode `0444` and folders `0755`, whatever the umask
+is. The mode of an existing `DIR` is not changed. Agents may read `DIR` directly. Files
+with a colliding name are not in it, see "Colliding names".
+
+Everything in `DIR` that is not part of the vault is moved out of it, so the API must
+never take a folder that is used for something else. It refuses to start, without
+changing anything, if
+
+- `DIR` is a symbolic link or not a folder, or its parent folder does not exist,
+- `DIR` is the working directory or its `.ob1/`, is inside one of them, or contains one of
+  them, under any name that the filesystem has for them,
+- `DIR` has a `.ob1` segment in its path,
+- another running API uses `DIR`,
+- `DIR` is not empty, unless `.ob1/api-cache/mirror.json` says that this absolute path,
+  with symbolic links in it resolved, is the mirror of this vault,
+- the mirror of this vault is recorded in another place. That includes a start without
+  `--mirror` after one with it, and the reverse.
+
+`--mirror-moved` lifts only the last two, and only if every file in the folder is in the
+index with the same hash, so for a mirror that was moved as a whole, or an empty folder.
+`mirror.json` is separate from the index so that a corrupt index does not make the
+folder unusable.
 
 ## Synchronization
 
@@ -124,10 +206,8 @@ Colliding names:
 - After a rename that only changes the letter case of a folder, that folder can
   keep its old name in the mirror, which then shows in ripgrep results.
 
-The engine has a status (connection, cursor, times of the last sync, counts and
-first paths of pending, unavailable and colliding files, connection budget,
-refused token) and can report each change of the mirror to an observer. Neither
-has an endpoint yet.
+The engine can report each change of the mirror to an observer
+(`Manager.SetObserver`). Nothing uses it yet.
 
 ## Path Rules
 
@@ -142,7 +222,7 @@ Reject paths that:
 - contain backslashes
 - contain NUL bytes
 - contain a `.ob1` segment anywhere, in any letter case (`.OB1/x`, `a/.ob1/x`)
-- escape `.ob1/api-cache/files/` after URL decoding
+- escape the mirror folder after URL decoding
 
 Remote entries with such a path are left out of the mirror and the listing.
 
@@ -157,6 +237,97 @@ Folders may be listed, but this API does not support folder writes, folder
 deletes, or renames.
 
 ## Endpoints
+
+### Sync state
+
+Every authenticated reply has the header `X-Ob1-Sync-State`, and `X-Ob1-Last-Sync` with
+the time of the last sync in RFC 3339 form, unless there never was one. Both are read
+before the reply is made. The last sync is the last time that the server confirmed that
+nothing is missing, which happens about every 20 seconds. It survives a restart.
+
+| State | Meaning |
+|---|---|
+| `live` | Every change up to now is known and in the mirror, except for files that cannot be downloaded. |
+| `syncing` | Connecting, catching up, or downloading files. |
+| `offline` | The connection failed, and the last sync was within `--stale-after`. |
+| `stale` | Not connected and caught up, and the last sync is longer ago than `--stale-after`. |
+| `auth_rejected` | The server refuses the account token. Lasts until the operator runs `ob1 login` and restarts the API. |
+
+The first line that applies counts, in the order `auth_rejected`, `live`, `syncing`
+while caught up, `stale`, `offline`, `syncing`.
+
+### `GET /api/status`
+
+Returns JSON. Times that never happened are left out. The lists of files have at most 20
+entries; the counts are complete. `retry_at` and `error` are left out if there is none.
+
+```json
+{
+  "state": "live",
+  "version": "v0.5.0 (commit 0123456789ab)",
+  "started_at": "2026-12-26T10:00:00Z",
+  "uptime_seconds": 86400,
+  "sync": {
+    "connected": true,
+    "caught_up": true,
+    "initial_sync": false,
+    "auth_rejected": false,
+    "cursor": 12345,
+    "last_sync": "2026-12-27T10:00:00Z",
+    "last_full_sync": "2026-12-27T09:59:58Z",
+    "stale_after_seconds": 120,
+    "last_error": "read websocket message: EOF",
+    "connections": {
+      "used": 1,
+      "max": 12,
+      "window_seconds": 600,
+      "exhausted": false,
+      "next_attempt": "2026-12-27T10:00:02Z"
+    }
+  },
+  "mirror": {
+    "path": "/Users/you/notes-mirror",
+    "readable": true,
+    "files": 3075,
+    "folders": 210,
+    "pending": {"count": 0, "files": []},
+    "unavailable": {
+      "count": 1,
+      "files": [{"path": "a.pdf", "error": "download: boom", "retry_at": "2026-12-27T10:01:00Z"}]
+    },
+    "collisions": {"count": 0, "files": []},
+    "foreign_changes": {
+      "count": 1,
+      "rejected_dir": "/Users/you/vault/.ob1/api-cache/rejected",
+      "recent": [{
+        "path": "todo.md",
+        "kind": "changed",
+        "at": "2026-12-27T09:55:00Z",
+        "kept_as": "/Users/you/vault/.ob1/api-cache/rejected/20261227T095500.000000000Z/todo.md"
+      }]
+    },
+    "last_scan": "2026-12-27T09:55:00Z",
+    "scan_error": "left out if there is none"
+  }
+}
+```
+
+- `initial_sync` is true until everything was downloaded once. Until then `files` minus
+  `pending.count` is the progress.
+- `last_error` and `next_attempt` are there while there is no connection.
+- `readable` is true with `--mirror`. Agents must not touch `path` otherwise.
+- `foreign_changes.count` is a total that survives restarts. `recent` has the last 20,
+  newest last. `kind` is `changed`, `added` or `removed`; the last has no `kept_as`.
+- A later `journal` section is reserved for the git journal (`StatusReport.Journal`,
+  `Manager.SetJournalStatus`).
+
+### Before the first sync
+
+As long as no listing was ever received, `GET /api/notes`, `GET /api/list` and
+`GET /api/ripgrep` return `503 Service Unavailable` with `Retry-After` and the error
+"initial sync in progress", never `404`. After that, only files that were not downloaded
+yet return `503`, and searches do so until all files were downloaded once or found to be
+unavailable.
 
 ### `GET /api`
 
@@ -219,7 +390,8 @@ The following applies to `PUT` and `DELETE`:
 
 - `503 Service Unavailable` with `Retry-After`: not connected, not up to date yet,
   or another write takes too long. The file was not changed. Missing parent
-  folders may have been created.
+  folders may have been created. In the state `auth_rejected` the hint says that only
+  the operator can help.
 - `502 Bad Gateway` (connection lost, or an unknown reply) and `504 Gateway Timeout`
   (no reply): the write was sent and may or may not be stored. The mirror shows
   the truth after the reconnect.
@@ -252,7 +424,7 @@ Deletes a vault file.
 
 ### `GET /api/ripgrep?q=...`
 
-Runs ripgrep against the synchronized mirror under `.ob1/api-cache/files/`,
+Runs ripgrep against the synchronized mirror,
 constrained to Markdown files.
 
 - Only `.md` files are searched.

@@ -649,6 +649,14 @@ Read:
 - ` + "`GET /api/list`" + ` lists the full vault tree.
 - ` + "`GET /api/list?regexp=project`" + ` filters full vault paths with Go regexp syntax.
 
+Freshness:
+
+- Reading and searching use a local copy of the vault. Every reply has the header ` + "`X-Ob1-Sync-State`" + `; ` + "`X-Ob1-Last-Sync`" + ` has the time of the last sync. ` + "`GET /api/status`" + ` has the same ` + "`state`" + ` and the details.
+- ` + "`live`" + `: the copy is up to date. ` + "`syncing`" + ` or ` + "`offline`" + `: it can miss recent changes; go on, but read a note again before you rely on its details. ` + "`stale`" + `: it can be old; tell the user so when it matters. In these states a write can return ` + "`503`" + `.
+- ` + "`auth_rejected`" + `: writing is not possible until the operator runs ` + "`ob1 login`" + ` and restarts the API. Tell them, and do not keep trying.
+- ` + "`503`" + ` on a read with "initial sync in progress" does not mean that a file is missing. Wait for the seconds in ` + "`Retry-After`" + `.
+- If ` + "`mirror.readable`" + ` in ` + "`GET /api/status`" + ` is ` + "`true`" + `, you may also read the files below ` + "`mirror.path`" + ` directly, for example with ` + "`rg`" + ` or ` + "`cat`" + `. Never create, change, move or delete anything there: that is not saved in the vault, and is undone and reported to the operator. Write with ` + "`PUT`" + ` and ` + "`DELETE`" + ` only. If it is ` + "`false`" + `, stay away from that path.
+
 Write:
 
 - New files: ` + "`PUT /api/notes/path.md`" + ` with the raw body. Add ` + "`If-None-Match: *`" + ` to be sure you create it: the API returns ` + "`412`" + ` if the file exists.

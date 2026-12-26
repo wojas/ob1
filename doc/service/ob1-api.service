@@ -1,0 +1,26 @@
+# Runs `ob1 api` as a systemd user service. See doc/running-as-a-service.md.
+# Copy to ~/.config/systemd/user/ob1-api.service and adjust the paths. %h is your
+# home directory.
+
+[Unit]
+Description=ob1 Safe Notes API
+Documentation=https://github.com/wojas/ob1
+# Keep trying. RestartSec below is what limits the rate.
+StartLimitIntervalSec=0
+
+[Service]
+# The directory where you ran `ob1 vault setup`.
+WorkingDirectory=%h/vault
+ExecStart=%h/go/bin/ob1 api --listen 127.0.0.1:27123 --mirror %h/notes-mirror
+# Search needs rg.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+Restart=on-failure
+# Together with the limit of 12 connections in 10 minutes that ob1 keeps itself,
+# this spares the sync server in a crash loop.
+RestartSec=60
+# Time to finish requests and close the mirror after SIGTERM.
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target

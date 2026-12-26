@@ -45,6 +45,12 @@ in .ob1/api-auth.json and generated once when missing. Agents should receive
 the token from their operator or environment and must never read or modify
 .ob1/ state directly.
 
+Start it in the directory where "ob1 vault setup" was run, after "ob1 login".
+Only one API can run per directory. It runs until SIGINT or SIGTERM: then it takes
+no new requests, gives those in progress 10 seconds, and closes the mirror. A
+second signal ends it at once. doc/running-as-a-service.md in the repository has
+examples for launchd and systemd.
+
 The API keeps a complete local mirror synchronized with the remote vault while
 running. Existing-file PUT and all DELETE requests require If-Match. The HTTP
 ETag header is quoted as required by the RFC; JSON etag fields and X-Ob1-ETag
@@ -52,12 +58,22 @@ use the bare hash, and If-Match accepts either form. A PUT with If-Match on a
 note that was deleted or renamed returns 412 instead of recreating it. A PUT with
 "If-None-Match: *" only creates a file and returns 412 if it exists.
 
-Startup waits until the mirror is complete, and fails if the sync server cannot
-be reached or rejects the account token. Files that cannot be downloaded are
-skipped and retried after 1 minute, doubling to 1 hour. While running, the API
-uses one connection to the sync server. It reconnects after 2 seconds, doubling
-to 60, with at most 12 connections in 10 minutes, also across restarts. Startup
-waits when that limit is reached.
+The API answers as soon as it has checked the files of an earlier run, without
+waiting for the network. Before the first sync has delivered the list of files,
+reads return 503 instead of 404, and searches do so until every file has been
+downloaded once. Files that cannot be downloaded are skipped and retried after 1
+minute, doubling to 1 hour. The API uses one connection to the sync server. It
+reconnects after 2 seconds, doubling to 60, with at most 12 connections in 10
+minutes, also across restarts.
+
+Every reply has the header X-Ob1-Sync-State, and X-Ob1-Last-Sync with the time of
+the last sync. GET /api/status has the same state and all details:
+  live           the mirror is up to date
+  syncing        connecting, catching up, or downloading files
+  offline        no connection, but the last sync was not long ago
+  stale          not connected and up to date for longer than --stale-after
+  auth_rejected  the sync server refuses the account token: run "ob1 login" and
+                 restart the API; it retries after 1 minute, doubling to 1 hour
 
 Without a connection, reads and searches continue from the mirror, while PUT and
 DELETE return 503 with a Retry-After header. A file larger than the limit of the
@@ -65,9 +81,24 @@ sync server is refused with 413. If the connection breaks during an upload, the
 result is 502 or 504 and the file may or may not be stored: GET it after the
 reconnect before writing again.
 
+With --mirror DIR, the mirror is in a folder that agents may read directly, but
+never write to. Its files are read-only. Whatever something else changes or adds
+there is moved to .ob1/api-cache/rejected/ at the next check (--scan-interval, and
+at startup), is reported in GET /api/status, and is never uploaded. DIR must be
+empty or not exist the first time, its parent folder must exist, and it must not
+be a symbolic link, have .ob1 in its path, or be the working directory, inside it,
+or around it. Without --mirror, the mirror is private in .ob1/api-cache/files/.
+To move a mirror, stop the API, move the folder, and start with the new --mirror
+(or none) and --mirror-moved. That is refused if the folder has anything in it
+that the API does not know. If the new place is empty, all files are downloaded
+again.
+
 Operator diagnostics are written as JSON lines under .ob1/api-cache/logs/.
 These logs include paths, counts, sync decisions, and errors, but not bearer
-tokens or file bodies.
+tokens or file bodies. They are limited by --log-max-mib per file, --log-max-files
+and --log-max-age.
+
+--dry-run is not supported: the command fails before it writes anything.
 
 Path constraints: paths are vault-relative slash paths. Absolute paths, "." and
 ".." segments, backslashes, empty interior segments, and NUL bytes are rejected.
@@ -77,11 +108,14 @@ be read and written.
 
 Ripgrep is exposed only as /api/ripgrep?q=... against the synchronized Markdown
 mirror. Only safe query parameters are accepted; arbitrary command-line flags
-are not.
+are not. It needs rg in the PATH of the API.
 `),
 		Example: strings.TrimSpace(`
   ob1 api --listen 127.0.0.1:27123
+  ob1 api --listen 127.0.0.1:27123 --mirror ~/notes-mirror
+  ob1 api --listen 127.0.0.1:27123 --mirror /data/notes-mirror --mirror-moved
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api
+  curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api/status
 `),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if rt.IsDryRun() {

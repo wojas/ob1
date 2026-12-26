@@ -2,7 +2,8 @@
 
 This guide is for AI agents and automation using `ob1 api`.
 
-Start the API from the vault root:
+The operator starts the API from the vault root, usually as a service (see
+`running-as-a-service.md`):
 
 ```sh
 ob1 api --listen 127.0.0.1:27123
@@ -17,11 +18,49 @@ Authorization: Bearer <token>
 
 Never read, write, delete, rename, or otherwise inspect files under `.ob1/`.
 That directory is private ob1 state. Use only the HTTP API described here for
-vault content.
+vault content, with one exception: see "Reading The Mirror Folder".
+
+## Is The Copy Up To Date?
+
+Reads, listings and searches come from a local copy of the vault, the mirror. Every
+reply says how current that is:
+
+```http
+X-Ob1-Sync-State: live
+X-Ob1-Last-Sync: 2026-12-26T10:00:00Z
+```
+
+| State | What it means for you |
+|---|---|
+| `live` | Up to date. |
+| `syncing` | The API is catching up. A recent change can be missing. Check again in a few seconds. |
+| `offline` | No connection for a short time. Reading works. A write returns `503`. |
+| `stale` | No sync for some minutes or longer. Reading works, but the notes can be old: say so to the user when it matters, with the time in `X-Ob1-Last-Sync`. |
+| `auth_rejected` | The account token of the API is not valid any more. Tell the operator to run `ob1 login` and to restart `ob1 api`. Do not keep trying to write. |
+
+`GET /api/status` has the same word in `state` and the details, such as
+`sync.last_error`, `mirror.pending` (files still being downloaded) and
+`mirror.unavailable` (files that cannot be downloaded). You do not have to call it before
+each request; the headers are enough.
+
+## Reading The Mirror Folder
+
+If `mirror.readable` in `GET /api/status` is `true`, the operator has put the mirror in a
+folder that you may read, at `mirror.path`. You can use `rg`, `cat` and the like there.
+If it is `false`, do not touch that path.
+
+- Never create, change, move or delete anything in that folder, and do not change file
+  modes. An edit there does not reach the vault. It is moved away, the old version is
+  put back, and the operator gets to see it. If you did it by mistake, make the change
+  again with a `PUT`.
+- To change a note, `GET` it through the API first. You need the ETag, and the folder can
+  be some minutes behind in noticing a wrong edit by somebody else.
+- Files listed in `mirror.collisions` are not in the folder. Read them through the API.
 
 ## Allowed Operations
 
 - `GET /api` returns the live API instructions.
+- `GET /api/status` returns the state of the synchronization as JSON.
 - `GET /api/notes/<path>` reads a file, or lists direct children when `<path>`
   is a folder.
 - `GET /api/notes` lists the vault root.
@@ -123,7 +162,9 @@ to be recoverable:
 - `413`: the file is larger than the sync server accepts. Nothing was sent.
 - `503` on a `GET`: the API has no intact copy of the file yet. Wait for the
   seconds in `Retry-After` and retry. Do not write the file before a `GET`
-  succeeds. If the error says that the download failed, tell the operator.
+  succeeds. If the error says that the download failed, tell the operator. "initial
+  sync in progress" means that the API does not know the vault yet. Nothing follows from
+  that about what exists; `GET /api/status` shows the progress.
 - `503` on a `PUT` or `DELETE`: nothing was changed, because the API is not
   connected to the sync server or still catching up. Wait for the seconds in
   `Retry-After` and send the same request again.
