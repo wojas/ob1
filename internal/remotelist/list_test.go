@@ -154,21 +154,22 @@ func TestApplySnapshotMessageDeletesAllDuplicatePathUIDs(t *testing.T) {
 func TestVerifyBody(t *testing.T) {
 	hash := vaultcrypto.PlaintextHash([]byte("body"))
 	tests := []struct {
-		name  string
-		entry Entry
-		body  string
-		ok    bool
+		name string
+		hash string
+		size int64
+		body string
+		ok   bool
 	}{
-		{"match", Entry{Hash: hash, Size: 4}, "body", true},
-		{"other body", Entry{Hash: hash, Size: 4}, "other", false},
-		{"empty body for a hash", Entry{Hash: hash, Size: 4}, "", false},
-		{"empty file", Entry{Hash: vaultcrypto.PlaintextHash(nil)}, "", true},
-		{"no hash", Entry{Size: 4}, "body", true},
-		{"no hash, body missing", Entry{Size: 4}, "", false},
-		{"no hash, unexpected body", Entry{}, "body", false},
+		{"match", hash, 4, "body", true},
+		{"other body", hash, 4, "other", false},
+		{"empty body for a hash", hash, 4, "", false},
+		{"empty file", vaultcrypto.PlaintextHash(nil), 0, "", true},
+		{"no hash", "", 4, "body", true},
+		{"no hash, body missing", "", 4, "", false},
+		{"no hash, unexpected body", "", 0, "body", false},
 	}
 	for _, tc := range tests {
-		if err := VerifyBody(tc.entry, []byte(tc.body)); (err == nil) != tc.ok {
+		if err := VerifyBody(tc.hash, tc.size, []byte(tc.body)); (err == nil) != tc.ok {
 			t.Errorf("%s: err=%v", tc.name, err)
 		}
 	}

@@ -200,20 +200,20 @@ func (m *mirror) stat(vaultPath string, side bool) (os.FileInfo, error) {
 }
 
 // verify checks that the copy is a regular file with the given hash. The result
-// is its modification time for localCopy.
-func (m *mirror) verify(vaultPath string, side bool, hash string) (modified int64, err error) {
+// has its size and modification time for localCopy.
+func (m *mirror) verify(vaultPath string, side bool, hash string) (os.FileInfo, error) {
 	info, err := m.stat(vaultPath, side)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	got, err := m.hash(vaultPath, side, info)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if got != hash {
-		return 0, fmt.Errorf("file has hash %s, index says %q", got, hash)
+		return nil, fmt.Errorf("file has hash %s, index says %q", got, hash)
 	}
-	return info.ModTime().UnixNano(), nil
+	return info, nil
 }
 
 func (m *mirror) hash(vaultPath string, side bool, info os.FileInfo) (string, error) {

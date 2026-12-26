@@ -19,6 +19,8 @@ import (
 	"github.com/wojas/ob1/internal/vaultstore"
 )
 
+// Entry is a file or folder as the server lists it. Size counts encrypted bytes, like
+// the server does, also in the cache file; use PlainSize to compare with a file.
 type Entry struct {
 	Path   string                     `json:"path"`
 	UID    int64                      `json:"uid"`
@@ -30,6 +32,11 @@ type Entry struct {
 	Device string                     `json:"device"`
 	Folder bool                       `json:"folder"`
 	Extra  map[string]json.RawMessage `json:"-"`
+}
+
+// PlainSize returns the size of the file itself.
+func (e Entry) PlainSize() int64 {
+	return vaultcrypto.PlainSize(e.Size)
 }
 
 type File struct {
@@ -161,7 +168,7 @@ func ReadFilesStreaming(ctx context.Context, logger *slog.Logger, token string, 
 		if err != nil {
 			return CacheState{}, fmt.Errorf("download %q: %w", targetPath, err)
 		}
-		if err := VerifyBody(entry, body); err != nil {
+		if err := VerifyBody(entry.Hash, entry.PlainSize(), body); err != nil {
 			return CacheState{}, fmt.Errorf("download %q: %w", targetPath, err)
 		}
 
@@ -783,7 +790,7 @@ func putSingleFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, sta
 
 	entriesByPath[upload.Path] = Entry{
 		Path:   upload.Path,
-		Size:   int64(len(upload.Body)),
+		Size:   *req.Size,
 		Pieces: *req.Pieces,
 		Hash:   hashHex,
 		CTime:  ctime,

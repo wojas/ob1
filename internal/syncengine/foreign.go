@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"slices"
 	"time"
@@ -148,7 +149,7 @@ func (e *Engine) takeOver(path string) bool {
 	if !possible || e.mirror.check() != nil {
 		return false
 	}
-	modified, err := e.mirror.verify(ent.path, false, remote.hash)
+	info, err := e.mirror.verify(ent.path, false, remote.hash)
 	if err != nil || e.mirror.visible && e.mirror.setPerm(ent.path, visibleFilePerm) != nil {
 		return false
 	}
@@ -157,7 +158,7 @@ func (e *Engine) takeOver(path string) bool {
 	if ent.remote.hash != remote.hash {
 		return false
 	}
-	e.state.setCopy(ent, localCopy{hash: remote.hash, size: remote.size, mtime: ent.remote.mtime, modified: modified})
+	e.state.setCopy(ent, localCopy{hash: remote.hash, size: info.Size(), mtime: ent.remote.mtime, modified: info.ModTime().UnixNano()})
 	ent.clearProblem()
 	e.dirty = true
 	e.reportLocked(Change{Path: ent.path, Source: ent.source})
@@ -321,7 +322,7 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 			if !same {
 				got, err := e.mirror.hash(name, false, info)
 				if same = err == nil && got == has.hash; same {
-					e.touched(key, info.ModTime().UnixNano())
+					e.touched(key, info)
 				}
 			}
 			if same {
@@ -374,11 +375,11 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 	return counts, errors.Join(problems...)
 }
 
-// touched records a new modification time of a copy with unchanged contents.
-func (e *Engine) touched(key string, modified int64) {
+// touched records what a copy with unchanged contents looks like now.
+func (e *Engine) touched(key string, info os.FileInfo) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if ent := e.state.entries[e.state.slots[key]]; ent != nil {
-		ent.copy.modified = modified
+		ent.copy.size, ent.copy.modified = info.Size(), info.ModTime().UnixNano()
 	}
 }

@@ -458,17 +458,18 @@ func explicitError(body []byte) string {
 	return ""
 }
 
-// VerifyBody checks a downloaded plaintext body against its listing entry.
-func VerifyBody(entry Entry, body []byte) error {
-	if entry.Hash == "" {
+// VerifyBody checks a downloaded plaintext body against the listed hash, which can
+// be empty, and the size of the file without encryption.
+func VerifyBody(listedHash string, plainSize int64, body []byte) error {
+	if listedHash == "" {
 		// Nothing to compare with, but an empty body must be meant to be empty.
-		if (len(body) == 0) != (entry.Size == 0) {
-			return fmt.Errorf("received %d bytes for a file listed with size %d and no hash", len(body), entry.Size)
+		if (len(body) == 0) != (plainSize == 0) {
+			return fmt.Errorf("received %d bytes for a file listed with size %d and no hash", len(body), plainSize)
 		}
 		return nil
 	}
-	if hash := vaultcrypto.PlaintextHash(body); hash != entry.Hash {
-		return fmt.Errorf("body has hash %s, listing says %s", hash, entry.Hash)
+	if hash := vaultcrypto.PlaintextHash(body); hash != listedHash {
+		return fmt.Errorf("body has hash %s, listing says %s", hash, listedHash)
 	}
 	return nil
 }

@@ -328,7 +328,7 @@ func (e *Engine) download(ctx context.Context, s *session, path string) {
 		body, err = s.codec.DecryptBody(encrypted)
 	}
 	if err == nil {
-		err = remotelist.VerifyBody(remotelist.Entry{Hash: version.hash, Size: version.size}, body)
+		err = remotelist.VerifyBody(version.hash, version.size, body)
 	}
 	if err != nil {
 		e.downloadFailed(ent, version, fmt.Errorf("download: %w", err), ctx.Err() != nil)

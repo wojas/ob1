@@ -122,9 +122,17 @@ documentation and observed traffic.
   time, also for folders, renames and deletes. A replay had one event per path, the
   newest, with tombstones, in `uid` order; a listing with `initial` had no tombstones.
 - Found on the way: `size` in an event and in the history is the size of the encrypted
-  body, 28 bytes more than the file. The event of a rename has no `relatedpath`. The test
-  server still sends the plain size and the `relatedpath`. The API therefore shows a size
-  that is 28 bytes too large for a file that it has not downloaded itself.
+  body, 28 bytes more than the file, and 0 for an empty file. The event of a rename has no
+  `relatedpath`.
+- Sizes in the client: the API converts the size when it reads an event, and only has sizes
+  of files after that. The snapshot cache of the CLI (`.ob1/cache.json`) keeps the size of
+  the server. Before this was known, `pull` and `get` compared it with the size of the local
+  file. The two never matched, so they read and hashed every file, with or without
+  `--verify`: slow, but nothing was missed. Now a file with the listed size and time is
+  skipped unless `--verify` is given, as intended. `list` showed 28 bytes too many. `status`
+  does not use sizes. `put` does not save the snapshot that it gets back, in which the size
+  was that of the file, so `experimental mv` always sent the encrypted size from a listing.
+  That snapshot now has the encrypted size too.
 
 5. Order of the echo, the acknowledgement and changes of other devices
 - Context: the API applies events in the order in which they arrive, and an echo

@@ -1505,3 +1505,55 @@ func brief(contents map[string]string) string {
 	slices.Sort(out)
 	return strings.Join(out, ", ")
 }
+
+// The server counts encrypted bytes. The index of an earlier version can have such a
+// size for the mirror too.
+func TestSizesAreThoseOfTheFiles(t *testing.T) {
+	server := newServer(t, map[string]string{"a.md": "alpha", "empty.md": ""})
+	server.SetHook(func(ev testserver.Event) testserver.Fault {
+		if ev.Op == "pull" {
+			return testserver.Fault{Reply: `{"err":"boom"}`}
+		}
+		return testserver.Fault{}
+	})
+	h := startHarness(t, server, nil)
+	h.eventually("the listing is known", func() bool { return len(h.engine.Entries()) == 2 })
+	sizes := func(hashed bool) {
+		t.Helper()
+		for _, entry := range h.engine.Entries() {
+			if want := map[string]int64{"a.md": 5, "empty.md": 0}[entry.Path]; entry.Size != want || (entry.Hash != "") != hashed {
+				t.Fatalf("%+v, want size %d", entry, want)
+			}
+		}
+	}
+	sizes(false)
+	server.SetHook(nil)
+	h.sync()
+	h.eventually("all is downloaded", func() bool { return h.engine.Status().Unavailable.Count == 0 })
+	sizes(true)
+
+	h.stop()
+	name := filepath.Join(h.cfg.Dir, indexFileName)
+	body, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index indexFile
+	if err := json.Unmarshal(body, &index); err != nil {
+		t.Fatal(err)
+	}
+	for i := range index.Entries {
+		index.Entries[i].Size += 28
+		index.Entries[i].Mirror.Size += 28
+	}
+	if body, err = json.Marshal(index); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	h.sync()
+	sizes(true)
+	h.requireEqual()
+}

@@ -270,7 +270,7 @@ func (e *Engine) currentBody(ctx context.Context, path string) (target string, b
 		body, err = s.codec.DecryptBody(encrypted)
 	}
 	if err == nil {
-		err = remotelist.VerifyBody(remotelist.Entry{Hash: remote.hash, Size: remote.size}, body)
+		err = remotelist.VerifyBody(remote.hash, remote.size, body)
 	}
 	if err != nil {
 		return "", nil, false, &NotMirroredError{Path: target, Problem: err.Error(), RetryAt: time.Now().Add(e.cfg.FileRetryMin)}

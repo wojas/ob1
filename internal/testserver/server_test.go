@@ -62,7 +62,7 @@ func TestHistoryHasTheRevisionsOfThePath(t *testing.T) {
 	must(t, s.SetFileBody("a.md", []byte("three")))
 	must(t, s.RenameFile("a.md", "c.md"))
 	c := dial(t, s, 0, true)
-	for path, want := range map[string][]string{"a.md": {"null null", "5 null", "3 null"}, "c.md": {"5 a.md"}, "none.md": {}} {
+	for path, want := range map[string][]string{"a.md": {"null null", "33 null", "31 null"}, "c.md": {"33 a.md"}, "none.md": {}} {
 		c.sendJSON(map[string]any{"op": "history", "path": c.encode(path), "last": 1000})
 		var reply struct {
 			Items []map[string]any

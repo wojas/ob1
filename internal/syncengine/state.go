@@ -19,7 +19,7 @@ type version struct {
 	// version before.
 	unconfirmed bool
 	hash        string // of the plaintext; empty if not known, or not a file
-	size        int64
+	size        int64  // of the file itself, not of the encrypted body
 	ctime       int64
 	mtime       int64
 	folder      bool
@@ -34,7 +34,7 @@ func versionOf(push remotelist.Push) version {
 	return version{
 		uid:     uid,
 		hash:    push.Hash,
-		size:    push.Size,
+		size:    push.PlainSize(),
 		ctime:   push.CTime,
 		mtime:   push.MTime,
 		folder:  push.Folder,

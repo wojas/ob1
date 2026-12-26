@@ -666,7 +666,7 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 					_ = c.sendJSON(map[string]any{"res": "err", "msg": "decode path: " + err.Error()})
 					return
 				}
-				fault, handle := s.runHook(c, Event{Conn: c.number, Op: "push", Path: decodedPath, Deleted: req.Deleted})
+				fault, handle := s.runHook(c, Event{Conn: c.number, Op: "push", Path: decodedPath, Deleted: req.Deleted, Size: req.Size})
 				if !handle {
 					continue
 				}
@@ -1000,7 +1000,7 @@ func (s *Server) encodePush(current *entry) (pushEnvelope, error) {
 	}
 
 	payload.Hash = hash
-	payload.Size = int64(len(current.Body))
+	payload.Size = vaultcrypto.EncryptedSize(int64(len(current.Body)))
 
 	return payload, nil
 }

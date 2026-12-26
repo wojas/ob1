@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/wojas/ob1/internal/testserver"
@@ -882,4 +883,64 @@ func (r cliResult) requireFailure(t *testing.T) {
 	}
 
 	t.Fatalf("command unexpectedly succeeded\nstdout:\n%s\nstderr:\n%s", r.stdout, r.stderr)
+}
+
+// The server lists the sizes of encrypted bodies.
+func TestSizes(t *testing.T) {
+	server, cli := newAPITest(t, map[string]string{"a.md": "alpha", "empty.md": ""})
+	size := func(path string) string {
+		for _, args := range [][]string{{"list"}, {"list", "--cached"}} {
+			result := cli.run(args...)
+			result.requireSuccess(t)
+			for _, line := range strings.Split(result.stdout, "\n") {
+				if fields := strings.Fields(line); len(fields) > 2 && fields[0] == path {
+					return fields[2]
+				}
+			}
+		}
+		return ""
+	}
+	if size("a.md") != "5" || size("empty.md") != "0" {
+		t.Fatalf("sizes %s and %s", size("a.md"), size("empty.md"))
+	}
+
+	// Without --verify, a file with the listed size and time is taken to be the same.
+	cli.run("pull").requireSuccess(t)
+	info, err := os.Stat("a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.write("a.md", "ALPHA")
+	if err := os.Chtimes("a.md", info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	cli.run("pull").requireSuccess(t)
+	if cli.read("a.md") != "ALPHA" {
+		t.Fatal("the size of a.md did not match")
+	}
+	cli.run("--verify", "pull").requireSuccess(t)
+	if cli.read("a.md") != "alpha" {
+		t.Fatal("--verify did not find the change")
+	}
+
+	// A rename has the size of the encrypted body, like an upload.
+	var mu sync.Mutex
+	sent := make(map[string]int64)
+	server.SetHook(func(ev testserver.Event) testserver.Fault {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Op == "push" && !ev.Deleted {
+			sent[ev.Path] = ev.Size
+		}
+		return testserver.Fault{}
+	})
+	cli.write("new.md", "new text")
+	cli.run("put", "new.md").requireSuccess(t)
+	cli.run("experimental", "mv", "new.md", "moved.md").requireSuccess(t)
+	cli.run("experimental", "mv", "empty.md", "moved-empty.md").requireSuccess(t)
+	mu.Lock()
+	defer mu.Unlock()
+	if sent["new.md"] != 8+28 || sent["moved.md"] != 8+28 || sent["moved-empty.md"] != 0 {
+		t.Fatalf("sizes sent: %v", sent)
+	}
 }

@@ -51,7 +51,8 @@ type indexCopy struct {
 	Size  int64  `json:"size"`
 	MTime int64  `json:"mtime"`
 	Side  bool   `json:"side,omitempty"`
-	// The modification time is not here, because loadIndex reads every file.
+	// The modification time is not here, because loadIndex reads every file. The size is
+	// not used: earlier versions wrote that of the encrypted body for some files.
 }
 
 // loadIndex restores the state of the previous run. Every copy is checked
@@ -82,7 +83,7 @@ func (e *Engine) loadIndex(index indexFile) error {
 		if !saved.Mirror.Side && e.state.slots[ent.key] != "" {
 			continue // two entries claim one file
 		}
-		modified, err := e.mirror.verify(saved.Path, saved.Mirror.Side, saved.Mirror.Hash)
+		info, err := e.mirror.verify(saved.Path, saved.Mirror.Side, saved.Mirror.Hash)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			missing++
@@ -92,7 +93,7 @@ func (e *Engine) loadIndex(index indexFile) error {
 			e.logger.Warn("mirrored file does not match the index", "path", saved.Path, "error", err)
 			e.action("load_index_invalid_file", "path", saved.Path, "error", err.Error())
 		default:
-			e.state.setCopy(ent, localCopy{hash: saved.Mirror.Hash, size: saved.Mirror.Size, mtime: saved.Mirror.MTime, side: saved.Mirror.Side, modified: modified})
+			e.state.setCopy(ent, localCopy{hash: saved.Mirror.Hash, size: info.Size(), mtime: saved.Mirror.MTime, side: saved.Mirror.Side, modified: info.ModTime().UnixNano()})
 		}
 	}
 	e.state.cursor = index.Version

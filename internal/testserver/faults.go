@@ -65,6 +65,8 @@ type Event struct {
 	Path string
 	// Deleted is set for a push that deletes Path.
 	Deleted bool
+	// Size is what a push gives as the size of the encrypted body.
+	Size int64
 	// Chunk counts the pieces of one upload, starting at 1.
 	Chunk int
 }

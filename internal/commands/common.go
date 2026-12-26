@@ -229,7 +229,7 @@ func writeRemoteEntryTable(out io.Writer, entries []remotelist.Entry) error {
 		entryType := "folder"
 		if !entry.Folder {
 			entryType = "file"
-			size = fmt.Sprintf("%d", entry.Size)
+			size = fmt.Sprintf("%d", entry.PlainSize())
 		}
 
 		if _, err := fmt.Fprintf(
@@ -382,7 +382,7 @@ func localFileMatchesRemote(path string, entry remotelist.Entry, applyMetadata b
 	}
 
 	remoteMTime := entry.MTime
-	remoteSize := entry.Size
+	remoteSize := entry.PlainSize()
 	if remoteMTime > 0 && !info.ModTime().Equal(time.UnixMilli(remoteMTime)) {
 		remoteMTime = -1
 	}
