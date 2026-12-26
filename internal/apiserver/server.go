@@ -1334,6 +1334,9 @@ func validateVaultPath(raw string, allowRoot bool) (string, error) {
 			return "", errHTTP(http.StatusBadRequest, "invalid path", "Remove empty, '.', and '..' path segments and retry with a normal vault-relative path.")
 		}
 	}
+	if vaultstore.IsStatePath(value) {
+		return "", errHTTP(http.StatusBadRequest, "paths with a .ob1 segment are not allowed", "The .ob1 directory is private ob1 state and is never part of the vault. Other dot folders such as .obsidian are allowed.")
+	}
 	return strings.Join(parts, "/"), nil
 }
 
@@ -1627,4 +1630,5 @@ Path constraints:
 
 - Use slash-separated vault-relative paths.
 - Do not use absolute paths, ` + "`.`" + `, ` + "`..`" + `, backslashes, empty path segments, or NUL bytes.
+- A path with a ` + "`.ob1`" + ` segment, in any letter case, is always refused. Other dot folders such as ` + "`.obsidian/`" + ` can be read and written; changes there affect the Obsidian apps, so make them only when asked.
 `

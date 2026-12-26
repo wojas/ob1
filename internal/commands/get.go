@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -18,7 +19,17 @@ func NewGetCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "get <file1> [file2] [fileN]",
 		Short: "Fetch remote files into the current directory",
-		Args:  cobra.MinimumNArgs(1),
+		Long: strings.TrimSpace(`
+Fetch one or more remote files into the current directory.
+
+A download that fails, is incomplete, or does not match the hash in the vault
+listing makes the command fail before any downloaded file is written.
+
+Paths must stay inside the current directory. Absolute paths, paths that leave
+it, and paths with a ".ob1" segment in any letter case are skipped with a
+warning. Other dot paths such as .obsidian/snippets/a.css are allowed.
+`),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			logger := rt.NewLogger(*debug)
 

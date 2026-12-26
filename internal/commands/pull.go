@@ -27,6 +27,16 @@ func NewPullCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pull",
 		Short: "Fetch all remote files into the current directory",
+		Long: strings.TrimSpace(`
+Fetch all remote files into the current directory.
+
+A download that fails, is incomplete, or does not match the hash in the vault
+listing makes the command fail before any downloaded file is written.
+
+Remote paths that would leave the current directory, and remote paths with a
+".ob1" segment in any letter case, are skipped with a warning. Other dot paths
+such as .obsidian/ are fetched.
+`),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)

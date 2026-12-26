@@ -72,3 +72,65 @@ func (h *cliHarness) exists(path string) bool {
 	_, err := os.Lstat(path)
 	return !errors.Is(err, os.ErrNotExist)
 }
+
+func TestStatePathsAreNeverSynchronized(t *testing.T) {
+	statePaths := []string{".ob1/x", ".OB1/x", "a/.ob1/x"}
+	const plugin = ".obsidian/plugins/p/main.js"
+	remote := map[string][]byte{plugin: []byte("remote"), "note.md": []byte("remote")}
+	for _, path := range statePaths {
+		remote[path] = []byte("planted")
+	}
+	server, err := testserver.New(testserver.Options{InitialFiles: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	cli := newCLIHarness(t, server.APIBaseURL())
+	loginAndSetup(t, cli, server)
+
+	// Nothing remote ends up in the state directory.
+	for _, args := range [][]string{{"pull"}, {"pull", "--merge"}, append([]string{"get"}, statePaths...)} {
+		cli.run(args...).requireSuccess(t)
+		for _, path := range statePaths {
+			if cli.exists(path) {
+				t.Fatalf("%v wrote %s", args, path)
+			}
+		}
+	}
+
+	// Nothing in it is uploaded, moved or removed.
+	if err := os.MkdirAll("a/.ob1", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range statePaths {
+		cli.write(path, "secret")
+		cli.run("put", path)
+		cli.run("put", "a/../"+path)
+		cli.run("rm", path)
+		cli.run("experimental", "mv", path, "stolen.md").requireFailure(t)
+		cli.run("experimental", "mv", "note.md", path).requireFailure(t)
+		if body, _ := server.FileBody(path); string(body) != "planted" {
+			t.Fatalf("remote %s is now %q", path, body)
+		}
+		if got := cli.read(path); got != "secret" {
+			t.Fatalf("local %s is now %q", path, got)
+		}
+	}
+	if _, exists := server.FileBody("stolen.md"); exists {
+		t.Fatal("state file was moved into the vault")
+	}
+
+	// Other dot paths still work.
+	if got := cli.read(plugin); got != "remote" {
+		t.Fatalf("plugin was pulled as %q", got)
+	}
+	cli.write(plugin, "fixed")
+	cli.run("put", plugin).requireSuccess(t)
+	if body, _ := server.FileBody(plugin); string(body) != "fixed" {
+		t.Fatalf("remote plugin is %q", body)
+	}
+	cli.run("rm", plugin).requireSuccess(t)
+	if _, exists := server.FileBody(plugin); exists {
+		t.Fatal("plugin was not removed")
+	}
+}

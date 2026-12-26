@@ -35,7 +35,8 @@ The destination must be a file path (include a filename). Passing a directory
 path such as "archive/" is rejected. To move into another directory, provide
 the full destination path, for example "archive/note.md".
 
-Folder moves are not supported.
+Folder moves are not supported. Absolute paths, paths that leave the current
+directory, and paths with a ".ob1" segment in any letter case are rejected.
 		`),
 		Example: strings.TrimSpace(`
   ob1 experimental mv note.md archive/note.md

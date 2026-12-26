@@ -24,6 +24,7 @@ import (
 	"github.com/wojas/ob1/internal/remotelist"
 	"github.com/wojas/ob1/internal/userstore"
 	"github.com/wojas/ob1/internal/vaultcrypto"
+	"github.com/wojas/ob1/internal/vaultstore"
 )
 
 type Runtime struct {
@@ -292,6 +293,8 @@ func formatUnixMillis(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
 }
 
+// safeLocalTarget cleans a vault path for use on the local filesystem. It
+// refuses paths that leave the current directory or touch .ob1 state.
 func safeLocalTarget(remotePath string) (string, bool) {
 	trimmed := strings.TrimSpace(remotePath)
 	if trimmed == "" {
@@ -315,6 +318,10 @@ func safeLocalTarget(remotePath string) (string, bool) {
 	}
 
 	if vol := filepath.VolumeName(cleaned); vol != "" {
+		return "", false
+	}
+
+	if vaultstore.IsStatePath(cleaned) {
 		return "", false
 	}
 

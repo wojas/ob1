@@ -168,6 +168,46 @@ func TestPutPreconditionsOnExistence(t *testing.T) {
 	}
 }
 
+func TestStatePathsAreRefused(t *testing.T) {
+	const plugin = ".obsidian/plugins/p/main.js"
+	h := newAPIHarness(t, map[string][]byte{
+		".ob1/vault.json": []byte("planted"), ".OB1/x": []byte("planted"), "a/.ob1/x": []byte("planted"),
+		plugin: []byte("v1"),
+	})
+
+	if list := h.request(http.MethodGet, "/api/list", nil, testAPIToken); strings.Contains(strings.ToLower(list.body), ".ob1") {
+		t.Fatalf("listing shows state paths: %s", list.body)
+	}
+	for _, path := range []string{".ob1", ".ob1/vault.json", ".OB1/x", "a/.ob1/x", "a/%2Eob1/new"} {
+		if h.mirrorHas(strings.ReplaceAll(path, "%2E", ".")) {
+			t.Fatalf("%s was mirrored", path)
+		}
+		if resp := h.get(path); resp.status != http.StatusBadRequest || !strings.Contains(resp.body, "private ob1 state") {
+			t.Fatalf("GET %s: status=%d body=%s", path, resp.status, resp.body)
+		}
+		if resp := h.put(path, "x", nil); resp.status != http.StatusBadRequest {
+			t.Fatalf("PUT %s: status=%d", path, resp.status)
+		}
+		resp := h.requestWithHeaders(http.MethodDelete, "/api/notes/"+path, nil, map[string]string{
+			"Authorization": "Bearer " + testAPIToken, "If-Match": "x",
+		})
+		if resp.status != http.StatusBadRequest {
+			t.Fatalf("DELETE %s: status=%d", path, resp.status)
+		}
+	}
+	if body, _ := h.remote.FileBody(".ob1/vault.json"); string(body) != "planted" {
+		t.Fatalf("remote state path changed to %q", body)
+	}
+
+	etag := h.get(plugin).header.Get("ETag")
+	if resp := h.put(plugin, "v2", map[string]string{"If-Match": etag}); resp.status != http.StatusOK {
+		t.Fatalf("PUT %s: status=%d body=%s", plugin, resp.status, resp.body)
+	}
+	if got := h.get(plugin); got.body != "v2" {
+		t.Fatalf("GET %s: %q", plugin, got.body)
+	}
+}
+
 // badPulls are replies that must never end up as a file: all known error
 // shapes, an empty file, and a size that does not match the pieces.
 var badPulls = append([]string{
@@ -282,6 +322,11 @@ func (h *apiHarness) start() error {
 
 func (h *apiHarness) mirrorPath(path string) string {
 	return filepath.Join(h.root, ".ob1", "api-cache", "files", filepath.FromSlash(path))
+}
+
+func (h *apiHarness) mirrorHas(path string) bool {
+	_, err := os.Lstat(h.mirrorPath(path))
+	return err == nil
 }
 
 func (h *apiHarness) tamper(path string, body string) {

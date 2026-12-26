@@ -47,6 +47,10 @@ Do not send:
 - empty path segments such as `notes//todo.md`
 - backslashes
 - NUL bytes
+- a `.ob1` segment anywhere, in any letter case
+
+Other dot folders such as `.obsidian/` can be read and written. Changes there
+affect the Obsidian apps, so make them only when asked.
 
 If a path is rejected, call `GET /api/list` to discover the current vault paths
 and retry with a normalized vault-relative path.

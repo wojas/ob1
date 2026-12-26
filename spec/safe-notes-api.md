@@ -84,7 +84,13 @@ Reject paths that:
 - contain empty interior segments
 - contain backslashes
 - contain NUL bytes
+- contain a `.ob1` segment anywhere, in any letter case (`.OB1/x`, `a/.ob1/x`)
 - escape `.ob1/api-cache/files/` after URL decoding
+
+Remote entries with such a path are left out of the mirror and the listing.
+
+Other dot paths, such as `.obsidian/plugins/x/main.js`, can be read and written:
+agents need them to inspect and fix plugins and styles.
 
 Folders may be listed, but this API does not support folder writes, folder
 deletes, or renames.

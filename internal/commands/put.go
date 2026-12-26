@@ -22,12 +22,19 @@ Upload one or more local files into the remote vault.
 
 Missing remote parent directories are created automatically. Directory inputs
 are rejected: pass file paths only.
+
+Paths must stay inside the current directory. Absolute paths, paths that leave
+it, and paths with a ".ob1" segment in any letter case are skipped with a
+warning. Other dot paths such as .obsidian/snippets/a.css are allowed.
+
+Every uploaded piece must be acknowledged by the server. If it is not, the
+command fails; the file may or may not be stored, so check with "ob1 status".
 `),
 		Example: strings.TrimSpace(`
   ob1 put note.md
   ob1 put notes/todo.md assets/image.png
 `),
-		Args:  cobra.MinimumNArgs(1),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := rt.requireWritable("put"); err != nil {
 				return err

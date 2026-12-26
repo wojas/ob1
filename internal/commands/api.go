@@ -43,6 +43,9 @@ tokens or file bodies.
 
 Path constraints: paths are vault-relative slash paths. Absolute paths, "." and
 ".." segments, backslashes, empty interior segments, and NUL bytes are rejected.
+Paths with a ".ob1" segment, in any letter case, are always rejected, also when
+the remote vault contains them. Other dot paths such as .obsidian/plugins/ can
+be read and written.
 
 Ripgrep is exposed only as /api/ripgrep?q=... against the synchronized Markdown
 mirror. Only safe query parameters are accepted; arbitrary command-line flags

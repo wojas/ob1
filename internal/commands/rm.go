@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -20,7 +21,17 @@ func NewRemoveCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "rm <file1> [file2] [...]",
 		Short: "Remove remote files from the vault",
-		Args:  cobra.MinimumNArgs(1),
+		Long: strings.TrimSpace(`
+Remove one or more files from the remote vault and delete the local copies.
+
+Local files are moved to .ob1/backup/ unless --no-backup is set. Folders are not
+supported.
+
+Paths must stay inside the current directory. Absolute paths, paths that leave
+it, and paths with a ".ob1" segment in any letter case are skipped with a
+warning. Other dot paths such as .obsidian/snippets/a.css are allowed.
+`),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)

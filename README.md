@@ -66,6 +66,15 @@ Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that
 
 All commands support `--debug` for request and protocol logging, `--no-cache` to bypass the local snapshot cache, and `--dry-run` to show what would change without making local changes. `status` also supports `-v` for human-readable explanations.
 
+Paths with a `.ob1` segment, in any letter case, are never uploaded, written locally,
+moved or removed, even if the remote vault contains them: that directory holds
+credentials and state. Other dot paths such as `.obsidian/` are synchronized like
+any other file.
+
+A failed, incomplete or corrupt download makes `cat`, `get` and `pull` fail
+before anything is written, and `put` fails if the server does not acknowledge
+every piece of an upload.
+
 `api` does not support `--dry-run` because startup may create `.ob1/api-auth.json`
 and `.ob1/api-cache/`.
 
@@ -106,8 +115,9 @@ use, JSON `etag` fields and `X-Ob1-ETag` contain the bare hash, and `If-Match`
 accepts either the quoted ETag or the bare hash.
 
 Paths are vault-relative slash paths. Absolute paths, `.` or `..` segments,
-backslashes, empty interior segments, and NUL bytes are rejected. The API does
-not expose rename/move, folder creation, or folder deletion.
+backslashes, empty interior segments, and NUL bytes are rejected, and so is any
+path with a `.ob1` segment in any letter case. Other dot paths such as
+`.obsidian/plugins/` can be read and written. The API does not expose rename/move, folder creation, or folder deletion.
 
 ## Experimental Commands
 
