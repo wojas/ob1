@@ -74,7 +74,9 @@ go build -o ob1-probe ./cmd/ob1-probe
 ## The folder probe
 
 `ob1-probe folder` answers question 14 of 2026-12-26: what happens to a note when the folder
-that has it is deleted. It has not been run against the real server yet.
+that has it is deleted. It ran once against the test vault on 2026-12-26: the server
+replied `{"res":"ok"}`, sent a deletion event for the folder only, and a new listing had the
+note and not the folder. The run took 2 connections, 7 messages and 16 seconds.
 
 ```sh
 ./ob1-probe folder <vault-dir> --transcript folder.jsonl --report folder.md

@@ -599,9 +599,8 @@ Deletes a vault file, or an empty folder.
   request has no `If-Match`; with one, it returns `409`.
 - If another device adds a file to the folder in the same moment, within about one round trip,
   the API cannot notice that before the deletion. It sends a `push` with `folder` and
-  `deleted` for the folder alone. On the test server the file stays, and the official client
-  keeps a folder that has something in it. What the real server does is being probed, see
-  `open-questions.md`, 14.
+  `deleted` for the folder alone. The server then deletes only the entry of the folder: the
+  file stays, as a probe of the real server showed, see `open-questions.md`, 14.
 - Entries that the API left out because of their path, see "Path Rules", or that it cannot
   decode, are not counted.
 - Successful deletes return `204 No Content`. Only if the deletion replaced a version that the

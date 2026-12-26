@@ -286,7 +286,9 @@ documentation and observed traffic.
 - Current client behavior: it relies on the second. It checks once more directly before it
   sends the push, but the protocol has no condition for the server to check. The official
   headless client keeps a local folder that has something in it when it receives the deletion.
-- `internal/testserver` does the second: the file stays. The behavior of the real server is
-  being probed with `ob1-probe folder`, see `spec/real-server-probe.md`.
+- `internal/testserver` does the second: the file stays.
+- Answer (`ob1-probe folder`, 2026-12-26): the real server does the second too. It replies
+  `{"res":"ok"}` and sends a deletion event for the folder alone. A new listing then has the
+  note and not the folder. So a note written in that moment is not lost.
 - Why this matters: with the third, a note that is written within about one round trip of the
   deletion would be gone from the server, except for its version history.
