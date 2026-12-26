@@ -235,6 +235,9 @@ the vault.
 - If something else moves the branch, or it is checked out, the journal stops until that is
   undone. It never merges or overwrites. This and all other trouble with git shows in
   `journal` in `GET /api/status`, and does not affect syncing or requests.
+- If the repository or the branch is missing, or only partly there after a restore, the journal
+  waits until it is complete. To begin a new history instead, delete `.ob1/git-journal.json` and
+  what is left of the repository.
 - The repository cannot be in the mirror folder, in `.ob1/api-cache/`, or around them or the
   vault directory. In the vault directory, it has to be in `.ob1/`.
 - The commits have the notes in plain text, and also the settings in `.obsidian/`, where
@@ -265,6 +268,7 @@ ob1 rm old/path.md
 | `.ob1/api-cache/logs/` | Private API action logs for operator debugging |
 | `.ob1/api-cache/rejected/` | Files that something else put in the API mirror; never deleted by ob1 |
 | `.ob1/journal.git` | A good place for the repository of `ob1 api --git-repo`, but not the default |
+| `.ob1/git-journal.json` | The last commit on the branch of each git journal, to notice that it is missing |
 | `.ob1/base/` | Merge bases used by `get --merge` and `pull --merge` |
 | `.ob1/backup/` | Backups created by `pull` before overwriting or deleting local files |
 

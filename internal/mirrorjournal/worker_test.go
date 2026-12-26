@@ -2,6 +2,7 @@ package mirrorjournal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -522,6 +523,171 @@ func TestRepositoryThatIsNotThere(t *testing.T) {
 	}
 	h.eventually("the journal is up to date", func() bool { return !h.worker.Status().ReconcilePending })
 	h.expect(map[string]string{"a.md": "a", "mine.md": "m"}, "reconcile: 2 files\n\nupdate a.md\nupdate mine.md\n")
+}
+
+// listing returns the names of all files and folders, with the contents of the files.
+func listing(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := make(map[string]string)
+	err := filepath.WalkDir(dir, func(name string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) && name == dir {
+			return nil
+		}
+		if err != nil || entry.IsDir() {
+			out[name] = ""
+			return err
+		}
+		body, err := os.ReadFile(name)
+		out[name] = string(body)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A restore of the repository can take a while, and the API starts before it is done.
+func TestHalfRestoredRepository(t *testing.T) {
+	branch := filepath.Join("refs", "heads", filepath.FromSlash(testBranch))
+	for _, tc := range []struct {
+		name    string
+		missing []string // in the repository
+		gc      bool     // after the first commit
+		stopped bool     // else there is only an error
+	}{
+		{"nothing", []string{"."}, false, true},
+		{"no refs", []string{"refs"}, false, true},
+		{"only objects", []string{"refs", "HEAD", "config"}, false, true},
+		{"no config", []string{"config"}, false, true},
+		{"no HEAD", []string{"HEAD"}, false, true},
+		{"no branch", []string{branch}, false, true},
+		{"an older branch", []string{branch}, true, true},
+		{"no objects", []string{"objects/*/*"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, map[string]string{"a.md": "a", "dir/b.md": "b"}, nil)
+			h.settled()
+			if tc.gc {
+				if _, err := exec.LookPath("git"); err != nil {
+					t.Skip("git not installed")
+				}
+				if out, err := exec.Command("git", "--git-dir", h.opts.Repo, "pack-refs", "--all").CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+			}
+			h.set("a.md", "a2")
+			h.settled()
+			h.stop()
+			backup := h.opts.Repo + ".backup"
+			if err := os.CopyFS(backup, os.DirFS(h.opts.Repo)); err != nil {
+				t.Fatal(err)
+			}
+			for _, pattern := range tc.missing {
+				names, _ := filepath.Glob(filepath.Join(h.opts.Repo, pattern))
+				for _, name := range names {
+					if err := os.RemoveAll(name); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := listing(t, h.opts.Repo)
+
+			h.start() // fails the test if the API would not start
+			h.synced()
+			h.call(http.MethodPut, "/api/notes/new.md", "n", "")
+			h.eventually("a few attempts", func() bool {
+				h.worker.mu.Lock()
+				defer h.worker.mu.Unlock()
+				return h.worker.failures > 3
+			})
+			status := h.worker.Status()
+			if status.LastError == "" || (status.Stopped != "") != tc.stopped || tc.stopped && !strings.Contains(status.Stopped, "a part of the repository is missing") {
+				t.Fatalf("%+v", status)
+			}
+			if reply := h.call(http.MethodGet, "/api/status", "", ""); !strings.Contains(reply, `"state": "live"`) || !strings.Contains(reply, `"last_error": "`) {
+				t.Fatal(reply)
+			}
+			if after := listing(t, h.opts.Repo); !maps.Equal(after, before) {
+				t.Fatalf("the repository has changed: %d and %d entries", len(before), len(after))
+			}
+
+			// The rest arrives.
+			if err := os.RemoveAll(h.opts.Repo); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(backup, h.opts.Repo); err != nil {
+				t.Fatal(err)
+			}
+			h.settled()
+			h.expect(map[string]string{"a.md": "a2", "dir/b.md": "b", "new.md": "n"},
+				"reconcile: 2 files\n\nupdate a.md\nupdate dir/b.md\n", "sync: update a.md\n", "reconcile: update new.md\n")
+			if status := h.worker.Status(); status.Stopped != "" || status.LastError != "" {
+				t.Fatalf("%+v", status)
+			}
+		})
+	}
+}
+
+// Whoever really wants to begin again has to say so.
+func TestNewHistory(t *testing.T) {
+	h := newHarness(t, map[string]string{"a.md": "a"}, nil)
+	h.settled()
+	h.stop()
+	if err := os.RemoveAll(h.opts.Repo); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	record := filepath.Join(h.vault, ".ob1", "git-journal.json")
+	h.eventually("the journal says why it does nothing", func() bool { return strings.Contains(h.worker.Status().Stopped, record) })
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	h.settled()
+	h.expect(map[string]string{"a.md": "a"}, "reconcile: update a.md\n")
+
+	// Another repository is new.
+	h.stop()
+	h.opts.Repo += "2"
+	h.start()
+	h.settled()
+}
+
+// The remote is in the config of the repository, which can come back later.
+func TestRemoteThatIsNotRestored(t *testing.T) {
+	remote := bareRemote(t)
+	h := newHarness(t, map[string]string{"a.md": "a"}, nil)
+	h.settled()
+	h.stop()
+	config := filepath.Join(h.opts.Repo, "config")
+	before, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.opts.PushRemote = "nas"
+	h.start()
+	h.eventually("the error is in the status", func() bool {
+		return strings.Contains(h.worker.Status().LastError, `"nas" is not in the repository config`)
+	})
+	if err := os.WriteFile(config, append(before, fmt.Sprintf("[remote \"nas\"]\n\turl = %s\n", remote)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("the journal is open", func() bool { return h.worker.Status().Push != nil && h.worker.Status().LastError == "" })
+
+	// A wrong setting is still refused, whatever the repository looks like.
+	if err := os.RemoveAll(filepath.Join(h.opts.Repo, "refs")); err != nil {
+		t.Fatal(err)
+	}
+	opts := h.opts
+	opts.PushRemote = "foo://host/x"
+	worker, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+	if err := worker.Open(); !errors.Is(err, gitjournal.ErrInvalidOptions) {
+		t.Fatalf("an unsupported remote: %v", err)
+	}
 }
 
 func TestBranchMovedByOthers(t *testing.T) {

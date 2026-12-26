@@ -524,7 +524,7 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
     `reconcile_pending` is true, all files are still to be compared with the branch, and
     `pending` does not count what that will find.
   - `stopped` says why nothing is committed until somebody acts: the branch was moved or
-    is checked out. `last_error` has the error itself, or that of another failure, and
+    is checked out, or a part of the repository is missing. `last_error` has the error itself, or that of another failure, and
     `retry_at` the time of the next attempt.
   - `push` is left out without `--git-push`. `remote` has no credentials. `state` is `done`,
     `pending`, `failing` (tried again later) or `rejected` (the remote branch has other
@@ -559,12 +559,20 @@ when and what to commit.
   committed.
 - A failure is tried again after 5 seconds, doubling to 5 minutes. That includes a branch
   that was moved or is checked out: ob1 looks, but writes nothing until it is as before.
+- The state of the repository never keeps the API from starting. `.ob1/git-journal.json` has the
+  last commit for each repository and branch. If there is one, a missing repository is not
+  created, a missing branch is not begun again, and a branch that only has an older entry in
+  `packed-refs` is not continued: all of that can be a restore that is not finished. The same
+  goes for a repository without `HEAD`, `config`, `objects` or `refs`, or with packed objects and
+  no branch at all. Nothing is written until it is complete, or until that file is deleted. A
+  branch that was moved to another commit while the API was stopped is still adopted.
 - At the end, what is pending is committed within 3 seconds, including a write that ends
   while the engine closes, and pushed within 5.
 - Refused at startup: a repository in `.ob1/api-cache` or the `--mirror` folder, or around
   one of them or the vault directory, and one in the vault directory that is not in `.ob1`.
   The git directory and all worktrees of the repository count too. Also a folder that has
-  something else in it, an invalid branch name, and an unknown remote.
+  something else in it, an invalid branch name, and an unknown remote. The latter is only
+  reported if the branch had a commit before, because the config can be missing for now.
 - An ssh push uses the key of `--git-ssh-key`, or else an ssh-agent. A key file that is
   encrypted, that others can access, or that has no private key is refused at startup, and
   so is a key for a remote that is not ssh. It is read once. The key and its path are not in

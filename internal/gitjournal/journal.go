@@ -27,6 +27,12 @@ var (
 	ErrBranchCheckedOut = errors.New("journal branch is checked out in a worktree")
 	// ErrInvalidOptions means that Open can never work with these Options.
 	ErrInvalidOptions = errors.New("invalid journal settings")
+	// ErrRemoteConfig comes with ErrInvalidOptions if the reason is what the config of the
+	// repository says, or does not say, about the push remote.
+	ErrRemoteConfig = errors.New("push remote in the repository config")
+	// ErrIncomplete means that a part of the repository is missing, such as the branch at
+	// Options.Last. It can be about to be restored, so nothing is written.
+	ErrIncomplete = errors.New("the repository is not complete")
 	// ErrInvalidPath means that a Change has a path that cannot be recorded.
 	ErrInvalidPath = errors.New("invalid path")
 	// ErrPushRejected means that the branch on the remote has commits that are
@@ -56,6 +62,9 @@ type Options struct {
 	Path string
 	// Branch is the short branch name, such as "ob1/myhost".
 	Branch string
+	// Last is the commit at which the caller last saw the branch, or empty if it never
+	// had one. With it, Open neither creates the repository nor begins the branch again.
+	Last string
 
 	// AuthorName and AuthorEmail are used for the author and the committer.
 	// They default to "ob1" and "ob1@localhost".
@@ -141,7 +150,7 @@ type Journal struct {
 }
 
 // Open opens or creates the repository. It fails with ErrBranchCheckedOut if
-// the branch is checked out. A branch that is not on the remote yet is pushed
+// the branch is checked out, and with ErrIncomplete if a part is missing. A branch that is not on the remote yet is pushed
 // even if nothing is recorded.
 func Open(opts Options) (*Journal, error) {
 	if opts.Path == "" {
@@ -162,7 +171,13 @@ func Open(opts Options) (*Journal, error) {
 		return nil, fmt.Errorf("%w: author %q <%s>", ErrInvalidOptions, j.name, j.email)
 	}
 
-	st, cfg, err := openStore(opts.Path, ref)
+	if strings.Contains(opts.PushRemote, ":") { // not the name of a remote
+		if _, _, err := parseRemote(opts.PushRemote, opts.PushKey); err != nil {
+			return nil, err
+		}
+	}
+
+	st, cfg, err := openStore(opts.Path, ref, opts.Last != "")
 	if err != nil {
 		return nil, err
 	}
@@ -171,6 +186,9 @@ func Open(opts Options) (*Journal, error) {
 		return nil, err
 	}
 	if j.tip, err = st.tip(); err != nil {
+		return nil, err
+	}
+	if err := st.checkComplete(j.tip, opts.Last); err != nil {
 		return nil, err
 	}
 	if j.tip.IsZero() {

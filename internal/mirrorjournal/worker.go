@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -111,6 +112,7 @@ type PushStatus struct {
 // Open, Start, Stop before the engine closes, and Close after that.
 type Worker struct {
 	opts   Options
+	seen   seenBranch
 	key    ssh.Signer // of Options.SSHKey, or nil
 	logger *slog.Logger
 	source Source
@@ -164,6 +166,11 @@ func New(opts Options) (*Worker, error) {
 	if err := checkPlace(opts.Repo, opts.VaultDir, opts.MirrorDir); err != nil {
 		return nil, fmt.Errorf("git repository %s: %w", opts.Repo, err)
 	}
+	// As it was given, because a link to a disk that is not mounted cannot be resolved.
+	name, err := filepath.Abs(opts.Repo)
+	if err != nil {
+		return nil, fmt.Errorf("git repository %s: %w", opts.Repo, err)
+	}
 	repo, err := resolve(opts.Repo)
 	if err != nil {
 		return nil, fmt.Errorf("git repository %s: %w", opts.Repo, err)
@@ -177,6 +184,7 @@ func New(opts Options) (*Worker, error) {
 	}
 	w := &Worker{
 		opts:      opts,
+		seen:      seenBranch{file: filepath.Join(opts.VaultDir, ".ob1", seenFileName), repo: name, branch: opts.Branch},
 		key:       key,
 		logger:    opts.Logger,
 		closing:   make(chan struct{}),
@@ -210,12 +218,13 @@ func branchPart(host string) string {
 	return host
 }
 
-// Open opens the repository, and creates it if there is none. It only fails if
+// Open opens the repository, and creates it if there never was one. It only fails if
 // the options can never work. Anything else is a problem that can go away, so the
-// worker reports it in the status and tries again.
+// worker reports it in the status and tries again. That includes a repository of which a
+// part is missing.
 func (w *Worker) Open() error {
 	err := w.open()
-	if errors.Is(err, gitjournal.ErrInvalidOptions) {
+	if errors.Is(err, gitjournal.ErrInvalidOptions) && !w.restoring(err) {
 		return fmt.Errorf("git repository %s: %w", w.opts.Repo, err)
 	}
 	if err != nil {
@@ -224,15 +233,26 @@ func (w *Worker) Open() error {
 	return nil
 }
 
+// restoring reports whether err can come from a repository that worked before, and has not
+// got its config back yet.
+func (w *Worker) restoring(err error) bool {
+	last, _ := w.seen.last()
+	return last != "" && errors.Is(err, gitjournal.ErrRemoteConfig)
+}
+
 func (w *Worker) open() error {
 	// Again, because folders can have come into being.
 	if err := checkPlace(w.opts.Repo, w.opts.VaultDir, w.opts.MirrorDir); err != nil {
 		return err
 	}
+	last, err := w.seen.last()
+	if err != nil {
+		return err
+	}
 	// Only the owner may read the notes in a new repository. A missing parent is an
 	// error, because it can mean that a disk is not mounted.
 	created := false
-	if _, err := os.Stat(w.opts.Repo); errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(w.opts.Repo); errors.Is(err, fs.ErrNotExist) && last == "" {
 		if err := os.Mkdir(w.opts.Repo, 0o700); err != nil {
 			return err
 		}
@@ -241,6 +261,7 @@ func (w *Worker) open() error {
 	journal, err := gitjournal.Open(gitjournal.Options{
 		Path:         w.opts.Repo,
 		Branch:       w.opts.Branch,
+		Last:         last,
 		AuthorName:   w.opts.AuthorName,
 		AuthorEmail:  w.opts.AuthorEmail,
 		PushRemote:   w.opts.PushRemote,
@@ -254,11 +275,23 @@ func (w *Worker) open() error {
 		}
 		return err
 	}
-	w.logger.Info("git journal opened", "repo", w.opts.Repo, "branch", w.opts.Branch, "commit", journal.Status().Commit)
+	commit := journal.Status().Commit
+	w.logger.Info("git journal opened", "repo", w.opts.Repo, "branch", w.opts.Branch, "commit", commit)
+	w.remember(commit)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.journal = journal
 	return nil
+}
+
+// remember notes the tip of the branch for the next start.
+func (w *Worker) remember(commit string) {
+	if commit == "" {
+		return
+	}
+	if err := w.seen.save(commit); err != nil {
+		w.logger.Warn("cannot record where the branch of the git journal is; if it is missing at the next start, ob1 would begin a new one", "error", err)
+	}
 }
 
 // Start starts to record. The first thing is a comparison with all files, once
@@ -473,6 +506,7 @@ func (w *Worker) finished(what string, result gitjournal.Result, err error) {
 	w.active, w.comparing = 0, false
 	w.failures, w.retryAt, w.lastErr, w.stopped = 0, time.Time{}, "", ""
 	w.mu.Unlock()
+	w.remember(result.Commit)
 	if result.Commit != "" {
 		w.logger.Info("git journal commit", "commit", result.Commit, "files", result.Changed)
 	}
@@ -490,6 +524,8 @@ func (w *Worker) failed(what string, err error) {
 		w.mu.Unlock()
 		w.logger.Info("no time to finish the git journal; the next start does that")
 		return
+	case errors.Is(err, gitjournal.ErrIncomplete):
+		stopped = "a part of the repository is missing, such as the branch " + w.opts.Branch + ", so nothing is written to it. If it is being restored, or its disk is not mounted, ob1 goes on by itself when all of it is back. To begin a new history instead, delete " + w.seen.file + ", and what is left of the repository"
 	case errors.Is(err, gitjournal.ErrBranchMoved):
 		stopped = "something else moved the branch " + w.opts.Branch + ", which belongs to ob1; put it back where it was, or restart ob1 to continue from where it is now"
 	case errors.Is(err, gitjournal.ErrBranchCheckedOut):

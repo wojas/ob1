@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,11 +43,14 @@ type store struct {
 }
 
 // openStore opens the repository at path, or creates a bare one if path does
-// not exist or is an empty directory.
-func openStore(path string, ref plumbing.ReferenceName) (*store, *config.Config, error) {
+// not exist or is an empty directory, unless there has been one.
+func openStore(path string, ref plumbing.ReferenceName, existed bool) (*store, *config.Config, error) {
 	entries, err := os.ReadDir(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, nil, err
+	}
+	if len(entries) == 0 && existed {
+		return nil, nil, fmt.Errorf("%w: there is nothing at %s", ErrIncomplete, path)
 	}
 	if len(entries) == 0 {
 		_, err := git.PlainInitWithOptions(path, &git.PlainInitOptions{
@@ -59,10 +63,22 @@ func openStore(path string, ref plumbing.ReferenceName) (*store, *config.Config,
 	}
 	dir, err := gitDir(path)
 	if errors.Is(err, git.ErrRepositoryNotExists) {
-		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
+		kind := ErrInvalidOptions
+		if existed || slices.ContainsFunc(entries, isPartOfRepository) {
+			kind = ErrIncomplete
+		}
+		return nil, nil, fmt.Errorf("%w: %w", kind, err)
 	}
 	if err != nil {
 		return nil, nil, err
+	}
+	for _, name := range []string{"HEAD", "config"} {
+		// go-git would take the defaults for a missing config.
+		if _, err := os.Stat(filepath.Join(dir, name)); errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, fmt.Errorf("%w: %s has no %s", ErrIncomplete, path, name)
+		} else if err != nil {
+			return nil, nil, err
+		}
 	}
 	s := &store{dir: dir, ref: ref}
 	s.reopen()
@@ -77,6 +93,16 @@ func openStore(path string, ref plumbing.ReferenceName) (*store, *config.Config,
 	}
 	s.bare = cfg.Core.IsBare
 	return s, cfg, nil
+}
+
+// isPartOfRepository reports whether an entry of a folder can come from a repository of
+// which the rest is missing.
+func isPartOfRepository(entry fs.DirEntry) bool {
+	switch entry.Name() {
+	case ".git", "HEAD", "config", "description", "hooks", "info", "logs", "objects", "packed-refs", "refs":
+		return true
+	}
+	return false
 }
 
 // gitDir finds the git directory for path, which is a bare repository, a git
@@ -247,6 +273,42 @@ func (s *store) tip() (plumbing.Hash, error) {
 	return r.Hash(), nil
 }
 
+// checkComplete fails with ErrIncomplete if the branch cannot have its history yet. last
+// is Options.Last.
+func (s *store) checkComplete(tip plumbing.Hash, last string) error {
+	switch {
+	case !tip.IsZero() && (last == "" || tip.String() == last):
+		return nil
+	case !tip.IsZero():
+		// Whoever moves a branch writes a file for it, and so does this package. If there is
+		// only the line of an earlier "git gc" in packed-refs, that file is missing.
+		if _, err := os.Stat(filepath.Join(s.dir, filepath.FromSlash(s.ref.String()))); !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return fmt.Errorf("%w: branch %s was at %s, but there is only an older entry in packed-refs", ErrIncomplete, s.ref.Short(), last)
+	case last != "":
+		return fmt.Errorf("%w: branch %s was at %s, but it does not exist", ErrIncomplete, s.ref.Short(), last)
+	}
+	// This package never packs, and git only packs what a branch or tag has.
+	packs, err := filepath.Glob(filepath.Join(escapeGlob(s.dir), "objects", "pack", "*.pack"))
+	if err != nil || len(packs) == 0 {
+		return err
+	}
+	iter, err := s.objects.IterReferences()
+	if err != nil {
+		return err
+	}
+	found := false
+	err = iter.ForEach(func(r *plumbing.Reference) error {
+		found = found || r.Type() == plumbing.HashReference
+		return nil
+	})
+	if err == nil && !found {
+		err = fmt.Errorf("%w: it has packed objects, but no branch", ErrIncomplete)
+	}
+	return err
+}
+
 // checkNamespace rejects a new branch that git could not store next to the
 // existing ones, such as a/b when there is a branch a.
 func (s *store) checkNamespace() error {
@@ -338,7 +400,11 @@ func movedError(ref plumbing.ReferenceName, want, got plumbing.Hash) error {
 		}
 		return h.String()
 	}
-	return fmt.Errorf("%w: %s is %s, expected %s", ErrBranchMoved, ref.Short(), show(got), show(want))
+	err := fmt.Errorf("%w: %s is %s, expected %s", ErrBranchMoved, ref.Short(), show(got), show(want))
+	if got.IsZero() {
+		err = fmt.Errorf("%w: %w", ErrIncomplete, err)
+	}
+	return err
 }
 
 func createLock(lock string) (*os.File, error) {

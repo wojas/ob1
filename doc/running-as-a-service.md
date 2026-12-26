@@ -399,6 +399,7 @@ Look at `journal` in `GET /api/status`:
 |---|---|---|
 | `stopped`: moved | Something else moved the branch. | Put it back, or restart the service to go on from where it is now. |
 | `stopped`: checked out | The branch is checked out in a worktree. | Check out something else there, such as `git checkout --detach`. |
+| `stopped`: a part is missing | The repository or the branch was there before, and is missing now or only partly there, such as during a restore or without its disk. ob1 writes nothing to it. | Put all of it back; ob1 goes on by itself. To begin a new history instead, delete `.ob1/git-journal.json` and what is left of the repository. |
 | `last_error` | The repository cannot be read or written. | ob1 tries again after 5 seconds, doubling to 5 minutes, and then commits all that it missed. |
 | `push.state`: `failing` | The last push failed. | Read `push.last_error`. ob1 tries again after the push interval, doubling to 1 hour. |
 

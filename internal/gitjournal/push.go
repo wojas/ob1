@@ -19,6 +19,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/client"
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -51,32 +52,43 @@ type pusher struct {
 	cancel  context.CancelFunc
 }
 
+// parseRemote checks a URL or path to push to.
+func parseRemote(target string, key ssh.Signer) (ep *transport.Endpoint, auth transport.AuthMethod, err error) {
+	ep, err = transport.NewEndpoint(target)
+	if err == nil {
+		_, err = client.NewClient(ep)
+	}
+	if err != nil {
+		// Leave out the error, which may have the URL with a password.
+		return nil, nil, fmt.Errorf("%w: push remote %q: unsupported or invalid URL", ErrInvalidOptions, redactURL(target))
+	}
+	if key != nil {
+		auth, err = keyAuth(ep, key)
+	}
+	return ep, auth, err
+}
+
 func newPusher(j *Journal, cfg *config.Config, opts Options) (*pusher, error) {
 	target := opts.PushRemote
+	named := false
 	if r, ok := cfg.Remotes[target]; ok {
+		named = true
 		if len(r.URLs) == 0 {
-			return nil, fmt.Errorf("%w: push remote %q has no URL", ErrInvalidOptions, target)
+			return nil, fmt.Errorf("%w: %w: %q has no URL", ErrInvalidOptions, ErrRemoteConfig, target)
 		}
 		target = r.URLs[len(r.URLs)-1] // a pushurl comes last
 		if ep, err := transport.NewEndpoint(target); err == nil && ep.Protocol == "file" && !strings.Contains(target, "://") {
 			target = resolve(opts.Path, target)
 		}
 	} else if !strings.ContainsAny(target, `/\:`) {
-		return nil, fmt.Errorf("%w: push remote %q is not in the repository config, and is not a URL or path", ErrInvalidOptions, target)
+		return nil, fmt.Errorf("%w: %w: %q is not in the repository config, and is not a URL or path", ErrInvalidOptions, ErrRemoteConfig, target)
 	}
-	ep, err := transport.NewEndpoint(target)
-	if err == nil {
-		_, err = client.NewClient(ep)
+	ep, auth, err := parseRemote(target, opts.PushKey)
+	if err != nil && named {
+		err = fmt.Errorf("%w: %w", ErrRemoteConfig, err)
 	}
 	if err != nil {
-		// Leave out the error, which may have the URL with a password.
-		return nil, fmt.Errorf("%w: push remote %q: unsupported or invalid URL", ErrInvalidOptions, redactURL(target))
-	}
-	var auth transport.AuthMethod
-	if opts.PushKey != nil {
-		if auth, err = keyAuth(ep, opts.PushKey); err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	p := &pusher{
 		j:        j,

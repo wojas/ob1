@@ -226,6 +226,10 @@ people; nothing is ever read back from it into the vault.
   - Trouble with the repository never stops the API or a request. It is logged, is in
     GET /api/status, and is tried again after 5 seconds, doubling to 5 minutes. Only
     settings that can never work are refused at startup.
+  - If the repository or the branch was there before and is missing, or only partly
+    there, it may be on its way back from a backup. ob1 then writes nothing to it and
+    goes on when it is complete. .ob1/git-journal.json has the last commit for this. To
+    begin a new history, delete that file and what is left of the repository.
   - The commits have the notes in plain text, and also what is in .obsidian/, where
     plugins can keep passwords. Think of that before pushing them.
 

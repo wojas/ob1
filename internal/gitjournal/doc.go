@@ -12,7 +12,8 @@
 // forward from the tip this Journal last saw, and is never merged or rewritten.
 // If anything else moves it, ErrBranchMoved is returned until the branch is back
 // at that tip or the repository is opened again. Open adopts the tip it finds,
-// so a move made while no Journal was open is not noticed.
+// so a move made while no Journal was open is not noticed. But with Options.Last, it
+// does not begin the branch again if that is missing, for example during a restore.
 //
 // A failed Record loses nothing but the commit: the next Reconcile picks up the
 // content of the directory. Objects are synced to disk before the branch is

@@ -322,6 +322,33 @@ func TestOpenErrors(t *testing.T) {
 	}
 }
 
+// Without Options.Last, only what is there tells that something is missing.
+func TestIncompleteRepository(t *testing.T) {
+	needGit(t)
+	path := filepath.Join(t.TempDir(), "repo")
+	j := openTest(t, Options{Path: path})
+	must(j.Record(ctx, []Change{up("a", "1")}, ""))(t)
+	if err := j.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, path, "gc", "-q")
+	for _, name := range []string{"packed-refs", "HEAD", "refs"} {
+		if err := os.RemoveAll(filepath.Join(path, name)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(Options{Path: path, Branch: testBranch}); !errors.Is(err, ErrIncomplete) || errors.Is(err, ErrInvalidOptions) {
+			t.Errorf("without %s: %v", name, err)
+		}
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	if _, err := Open(Options{Path: missing, Branch: testBranch, Last: strings.Repeat("1", 40)}); !errors.Is(err, ErrIncomplete) {
+		t.Errorf("no repository: %v", err)
+	}
+	if _, err := os.Stat(missing); err == nil {
+		t.Error("a repository was created")
+	}
+}
+
 func TestInvalidPaths(t *testing.T) {
 	path := t.TempDir()
 	j := openTest(t, Options{Path: path})
