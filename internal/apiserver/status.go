@@ -16,6 +16,7 @@ type StatusReport struct {
 	UptimeSeconds int64            `json:"uptime_seconds"`
 	Sync          SyncReport       `json:"sync"`
 	Mirror        MirrorReport     `json:"mirror"`
+	Search        SearchReport     `json:"search"`
 	// Journal is for what keeps a history of the mirror, see SetJournalStatus.
 	Journal any `json:"journal,omitempty"`
 }
@@ -33,6 +34,12 @@ type SyncReport struct {
 	Connections       ConnectionReport `json:"connections"`
 	// Undecodable is left out if every entry from the server could be read.
 	Undecodable *UndecodableReport `json:"undecodable,omitempty"`
+}
+
+// SearchReport says whether GET /api/ripgrep works.
+type SearchReport struct {
+	Available bool   `json:"available"`
+	Error     string `json:"error,omitempty"`
 }
 
 // UndecodableReport is about entries from the server that do not tell which file
@@ -129,6 +136,11 @@ func (m *Manager) Report() StatusReport {
 			LastScan:  status.LastScan.UTC(),
 			ScanError: status.ScanError,
 		},
+	}
+	if _, err := findRipgrep(); err != nil {
+		report.Search.Error = err.Error()
+	} else {
+		report.Search.Available = true
 	}
 	if undecodable := status.Undecodable; undecodable.Count != 0 {
 		report.Sync.Undecodable = &UndecodableReport{Count: undecodable.Count, UIDs: undecodable.UIDs, Error: undecodable.Error}

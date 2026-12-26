@@ -213,7 +213,7 @@ Colliding names:
   as usual, but ripgrep does not search them. The same goes for the files below a
   path that is a file itself.
 - After a rename that only changes the letter case of a folder, that folder can
-  keep its old name in the mirror, which then shows in ripgrep results.
+  keep its old name in the mirror folder. The API always shows the right one.
 
 The engine can report each change of the mirror to an observer
 (`Manager.SetObserver`). Nothing uses it yet.
@@ -325,7 +325,8 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
     },
     "last_scan": "2026-12-27T09:55:00Z",
     "scan_error": "left out if there is none"
-  }
+  },
+  "search": {"available": true}
 }
 ```
 
@@ -335,6 +336,7 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
 - `undecodable` is left out if there is none. Such entries do not change the state. `uids`
   has at most 20.
 - `readable` is true with `--mirror`. Agents must not touch `path` otherwise.
+- `search.available` is false if the API cannot find ripgrep, and `error` then says why.
 - `foreign_changes.count` is a total that survives restarts. `recent` has the last 20,
   newest last. `kind` is `changed`, `added` or `removed`; the last has no `kept_as`.
 - A later `journal` section is reserved for the git journal (`StatusReport.Journal`,
@@ -416,7 +418,6 @@ The following applies to all requests that change something:
   the truth after the reconnect.
 - `413 Content Too Large`: the encrypted file is larger than the
   `perFileMax` of the server, or 199 MiB if it did not send one. Nothing was sent.
-  Also for an append or rename.
 - `500 Internal Server Error`: the server refused the change.
 
 Example:
@@ -527,22 +528,58 @@ If the rename stops after the first change, the error has the state of both path
 
 ### `GET /api/ripgrep?q=...`
 
-Runs ripgrep against the synchronized mirror,
-constrained to Markdown files.
+Runs ripgrep on the mirror.
 
-- Only `.md` files are searched.
-- `q` is required.
-- Arbitrary command-line arguments are never accepted.
-- The implementation must invoke `rg` with `exec.CommandContext`, not a shell.
-- The implementation must pass `--` before query data.
+| Parameter | Meaning |
+|---|---|
+| `q` | Required. The pattern, a Rust regular expression. |
+| `path` | Vault path of a folder or file to search in. `404` if it does not exist. |
+| `glob` | Only files that match, or with a leading `!`, no files that match. Can be repeated, at most 20 times; the last one that matches wins. A glob with a slash in it starts at the vault root. |
+| `files_only=true` | Return the paths of the files with a match, not the lines. `context` and `max_count` then have no effect. |
+| `all=true` | Search all text files, not only Markdown. Files with a NUL byte are skipped. |
+| `hidden=true` | Also search files and folders whose name starts with a dot. Not needed for a folder that is part of `path`. |
+| `ignore_case=true`, `fixed=true`, `word=true` | Ignore letter case, take `q` literally, match whole words. |
+| `multiline=true` | A match may span lines. |
+| `context=N` | 0 to 5 lines around each match. |
+| `max_count=N` | At most 1 to 1000 matching lines per file. |
 
-Allowed query parameters:
+Other parameters, a repeated one except `glob`, and wrong values return `400`.
 
-- `ignore_case=true`
-- `fixed=true`
-- `word=true`
-- `context=N` with a small bounded maximum
-- `max_count=N` with a bounded maximum
+- Command-line flags are never accepted, because some of them run programs. `rg` is
+  invoked with `exec.CommandContext`, not a shell, with one argument per value: `--glob=`
+  with a glob, and the pattern and the path after `--`. It ignores its own configuration.
+- Only Markdown files are searched, which is `.md` in any letter case, also if a `glob`
+  matches others.
+- Ignore files such as `.gitignore`, in the vault or around the mirror, have no effect.
+- Results have the exact vault path of a file. Files that are in the mirror folder but not
+  in the vault never appear, and symbolic links are not followed.
+- An invalid pattern or glob returns `400` with the message of ripgrep.
+- `503` if `rg` is not in the `PATH` of the API. It is looked for at startup, which gives
+  a warning, for each search, and for `search.available` in the status.
+
+```json
+{
+  "matches": [
+    {"path": "a.md", "line": 1, "text": "before", "context": true},
+    {"path": "a.md", "line": 2, "column": 5, "text": "the needle"},
+    {"path": "b.md", "line": 7, "end_line": 9, "column": 1, "text": "three\nlines\nof text"}
+  ],
+  "truncated": false,
+  "warnings": ["1 files were not searched, because ...: A.md"]
+}
+```
+
+- Matches are sorted by path. `line` and `column` start at 1. `column` counts bytes and is
+  that of the first match in the line. `end_line` is there if `text` has several lines.
+- Lines around a match have `context: true` and no `column`.
+- `text` ends after 4096 bytes, and then has `cut: true`. If the line is not valid UTF-8,
+  `text_base64` has the bytes, and `text` has U+FFFD in place of the wrong ones.
+- With `files_only=true` there is `"files": ["a.md", "b.md"]` instead of `matches`.
+- `truncated: true` says that there is more: the reply has at most 1000 matches with 4 MiB
+  of text, or 10000 files, and a search is stopped after 30 seconds.
+- `warnings` is left out if there are none. It names files that were not searched, because
+  their name collides, they are not downloaded, or they cannot be read. One such file does
+  not make the search fail.
 
 ## Listing Shape
 

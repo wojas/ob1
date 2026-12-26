@@ -29,6 +29,7 @@ type Manager struct {
 	started time.Time
 
 	journalStatus func() any
+	searchTimeout time.Duration
 
 	logLimits LogLimits
 	logMu     sync.Mutex
@@ -59,7 +60,8 @@ func NewManager(root string, logger *slog.Logger, userToken string, vaultState v
 		logsDir: filepath.Join(cacheDir, logsDirName),
 		logger:  logger,
 
-		logLimits: opts.Log,
+		logLimits:     opts.Log,
+		searchTimeout: searchTimeout,
 	}
 	m.config = syncengine.Config{
 		Dir:        cacheDir,
@@ -121,6 +123,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		return errors.Join(err, m.Close())
 	}
 	m.logAction("manager_start", "cache_dir", m.config.Dir)
+	if _, err := findRipgrep(); err != nil {
+		m.logger.Warn("searching is not possible until ripgrep is in the PATH", "error", err)
+	}
 
 	m.engine = syncengine.New(m.config)
 	if err := m.engine.Start(context.WithoutCancel(ctx)); err != nil {

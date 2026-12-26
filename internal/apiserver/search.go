@@ -1,24 +1,71 @@
 package apiserver
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"math"
 	"net/http"
-	"net/url"
+	"os"
 	"os/exec"
-	"path/filepath"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
+const (
+	searchTimeout = 30 * time.Second
+	maxMatches    = 1000    // in all files together
+	maxMatchFiles = 10_000  // with files_only
+	maxMatchBytes = 4 << 20 // of text in a reply
+	maxLineBytes  = 4096    // of text of one match
+	maxGlobs      = 20
+	maxWarnings   = 20
+)
+
+// RipgrepMatch is a matching line, several lines with multiline, or a line around
+// one.
 type RipgrepMatch struct {
-	Path   string `json:"path"`
-	Line   int    `json:"line"`
-	Column int    `json:"column"`
-	Text   string `json:"text"`
+	Path    string `json:"path"`
+	Line    int    `json:"line"`
+	EndLine int    `json:"end_line,omitempty"` // if there is more than one line
+	Column  int    `json:"column,omitempty"`   // of the first match, in bytes, from 1
+	Text    string `json:"text"`
+	Context bool   `json:"context,omitempty"` // not a match itself
+	Cut     bool   `json:"cut,omitempty"`     // the text goes on
+	// Base64 has the bytes if they are not UTF-8. Text then has a replacement
+	// character for each wrong one.
+	Base64 []byte `json:"text_base64,omitempty"`
+}
+
+// SearchResult is the reply to GET /api/ripgrep. It has either Matches or Files.
+type SearchResult struct {
+	Matches []RipgrepMatch `json:"matches,omitzero"`
+	Files   []string       `json:"files,omitzero"`
+	// Truncated says that there is more, which was not returned.
+	Truncated bool     `json:"truncated"`
+	Warnings  []string `json:"warnings,omitempty"`
+}
+
+// search is a request to ripgrep. Nothing in it is ever taken for a flag.
+type search struct {
+	pattern   string
+	path      string // file or folder to search in; empty for everything
+	globs     []string
+	filesOnly bool
+	all       bool // not only Markdown
+	hidden    bool
+
+	ignoreCase, fixed, word, multiline bool
+
+	context  int
+	maxCount int // per file; 0 for no limit
 }
 
 func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
@@ -26,118 +73,396 @@ func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
 		return
 	}
-
-	query := r.URL.Query()
-	q := query.Get("q")
-	if q == "" {
-		writeError(w, http.StatusBadRequest, "q is required", "Pass the search text in q. Do not pass ripgrep flags there; use the documented query parameters instead.")
-		return
-	}
-
-	// Ignore files around the mirror are none of its business.
-	args := []string{"--json", "--no-ignore-parent", "--glob", "*.md"}
-	if boolParam(query, "ignore_case") {
-		args = append(args, "--ignore-case")
-	}
-	if boolParam(query, "fixed") {
-		args = append(args, "--fixed-strings")
-	}
-	if boolParam(query, "word") {
-		args = append(args, "--word-regexp")
-	}
-	if value := strings.TrimSpace(query.Get("context")); value != "" {
-		n, ok := boundedInt(value, 0, 5)
-		if !ok {
-			writeError(w, http.StatusBadRequest, "context must be between 0 and 5", "Retry with context set to an integer from 0 through 5.")
-			return
-		}
-		args = append(args, "--context", strconv.Itoa(n))
-	}
-	if value := strings.TrimSpace(query.Get("max_count")); value != "" {
-		n, ok := boundedInt(value, 1, 1000)
-		if !ok {
-			writeError(w, http.StatusBadRequest, "max_count must be between 1 and 1000", "Retry with max_count set to an integer from 1 through 1000.")
-			return
-		}
-		args = append(args, "--max-count", strconv.Itoa(n))
-	}
-	args = append(args, "--", q, ".")
-
-	if err := s.manager.Searchable(); err != nil {
+	query, err := parseSearch(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}
-	cmd := exec.CommandContext(r.Context(), "rg", args...)
-	cmd.Dir = s.manager.CacheFilesDir()
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	result, err := s.manager.search(r.Context(), query)
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			writeJSON(w, http.StatusOK, map[string]any{"matches": []RipgrepMatch{}})
-			return
-		}
-		message := strings.TrimSpace(stderr.String())
-		if message == "" {
-			message = err.Error()
-		}
-		writeError(w, http.StatusInternalServerError, message, "The synchronized Markdown search failed. Retry after the API has had time to resync; if it repeats, inspect the server logs.")
+		writeHTTPError(w, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, result)
+}
 
-	matches, err := parseRipgrepJSON(out)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "parse ripgrep output", "Retry the search. If it repeats, fall back to GET /api/list plus GET /api/notes for the relevant Markdown files.")
-		return
+func parseSearch(r *http.Request) (search, error) {
+	params := newParams(r, "q", "path", "glob", "files_only", "all", "hidden", "ignore_case", "fixed", "word", "multiline", "context", "max_count")
+	query := search{
+		pattern:    params.one("q"),
+		globs:      params.values["glob"],
+		filesOnly:  params.bool("files_only"),
+		all:        params.bool("all"),
+		hidden:     params.bool("hidden"),
+		ignoreCase: params.bool("ignore_case"),
+		fixed:      params.bool("fixed"),
+		word:       params.bool("word"),
+		multiline:  params.bool("multiline"),
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"matches": matches})
+	if query.pattern == "" {
+		params.fail("q is required", "Pass the search text in q. Do not pass ripgrep flags there; use the documented query parameters instead.")
+	}
+	if strings.ContainsRune(query.pattern, 0) {
+		params.fail("q has a NUL byte", "Search for text.")
+	}
+	if value := params.one("path"); value != "" {
+		var err error
+		if query.path, err = validateVaultPath(value, false); err != nil && params.err == nil {
+			params.err = err
+		}
+	}
+	if len(query.globs) > maxGlobs {
+		params.fail(fmt.Sprintf("more than %d globs", maxGlobs), "Use fewer globs, or path to search in one folder.")
+	}
+	for _, glob := range query.globs {
+		if strings.TrimLeft(glob, "!") == "" || len(glob) > 500 || strings.ContainsFunc(glob, func(c rune) bool { return c < 0x20 || c == 0x7f }) {
+			params.fail("invalid glob", "Send a glob such as projects/** or *.canvas, or !archive/** to leave files out. Repeat the parameter for more than one.")
+		}
+	}
+	if value := strings.TrimSpace(params.one("context")); value != "" {
+		var ok bool
+		if query.context, ok = boundedInt(value, 0, 5); !ok {
+			params.fail("context must be between 0 and 5", "Retry with context set to an integer from 0 through 5.")
+		}
+	}
+	if value := strings.TrimSpace(params.one("max_count")); value != "" {
+		var ok bool
+		if query.maxCount, ok = boundedInt(value, 1, 1000); !ok {
+			params.fail("max_count must be between 1 and 1000", "Retry with max_count set to an integer from 1 through 1000.")
+		}
+	}
+	return query, params.err
 }
 
-func boolParam(values url.Values, key string) bool {
-	value := strings.ToLower(strings.TrimSpace(values.Get(key)))
-	return value == "1" || value == "true" || value == "yes"
+// args returns the arguments of rg. The values of the client are the pattern and
+// the path, which come after "--", and globs, which are part of an argument that
+// starts with "--glob=".
+func (q *search) args() []string {
+	args := []string{
+		"--json", "--no-config", "--sort=path",
+		// Nothing in the vault or around the mirror may hide notes.
+		"--no-ignore",
+	}
+	for _, option := range []struct {
+		set  bool
+		flag string
+	}{
+		{q.hidden, "--hidden"},
+		{q.ignoreCase, "--ignore-case"},
+		{q.fixed, "--fixed-strings"},
+		{q.word, "--word-regexp"},
+		{q.multiline, "--multiline"},
+		// A note is text, also if it has a NUL byte. Of other files, rg skips the
+		// binary ones.
+		{!q.all, "--text"},
+	} {
+		if option.set {
+			args = append(args, option.flag)
+		}
+	}
+	switch {
+	case q.filesOnly:
+		args = append(args, "--max-count=1")
+	case q.maxCount > 0:
+		args = append(args, "--max-count="+strconv.Itoa(q.maxCount))
+	}
+	if q.context > 0 && !q.filesOnly {
+		args = append(args, "--context="+strconv.Itoa(q.context))
+	}
+	// rg searches what matches any of the globs, so *.md cannot be combined with
+	// those of the client. That is why wants looks at each file, too.
+	if !q.all && !slices.ContainsFunc(q.globs, func(glob string) bool { return !strings.HasPrefix(glob, "!") }) {
+		args = append(args, "--glob=*.[mM][dD]")
+	}
+	for _, glob := range q.globs {
+		args = append(args, "--glob="+glob)
+	}
+	// The last glob that matches wins. rg takes --iglob after every --glob, so that
+	// would not do.
+	args = append(args, "--glob=!.[oO][bB]1", "--glob=!.ob1-tmp-*", "--glob=!.ob1-probe-*", "--glob=!.ob1-aside-*")
+	// The "./" keeps rg from reading "-" as standard input.
+	return append(args, "--", q.pattern, "./"+q.path)
 }
 
-func parseRipgrepJSON(body []byte) ([]RipgrepMatch, error) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	matches := []RipgrepMatch{}
-	for {
-		var event struct {
-			Type string `json:"type"`
-			Data struct {
-				Path struct {
-					Text string `json:"text"`
-				} `json:"path"`
-				Lines struct {
-					Text string `json:"text"`
-				} `json:"lines"`
-				LineNumber int `json:"line_number"`
-				Submatches []struct {
-					Start int `json:"start"`
-				} `json:"submatches"`
-			} `json:"data"`
+// wants reports whether a file of the vault is to be searched, apart from globs.
+func (q *search) wants(vaultPath string) bool {
+	if !q.all && !strings.EqualFold(path.Ext(vaultPath), ".md") {
+		return false
+	}
+	rest := vaultPath
+	if q.path != "" {
+		if vaultPath == q.path {
+			return true
 		}
-		err := dec.Decode(&event)
-		if errors.Is(err, io.EOF) {
-			break
+		var inside bool
+		if rest, inside = strings.CutPrefix(vaultPath, q.path+"/"); !inside {
+			return false
 		}
-		if err != nil {
+	}
+	// A hidden folder that path names is meant to be searched.
+	return q.hidden || !strings.HasPrefix(rest, ".") && !strings.Contains(rest, "/.")
+}
+
+func (m *Manager) search(ctx context.Context, query search) (*SearchResult, error) {
+	if err := m.Searchable(); err != nil {
+		return nil, err
+	}
+	rg, err := findRipgrep()
+	if err != nil {
+		return nil, errHTTP(http.StatusServiceUnavailable, "search is not available: "+err.Error(), "Tell the operator to install ripgrep, so that rg is in the PATH of the API. Until then, use GET /api/list?regexp=... to find notes by path, and GET to read them.")
+	}
+	result := &SearchResult{}
+	if query.filesOnly {
+		result.Files = []string{}
+	} else {
+		result.Matches = []RipgrepMatch{}
+	}
+
+	mirrored := true
+	if query.path != "" {
+		if query.path, mirrored, err = m.engine.Find(query.path); errors.Is(err, os.ErrNotExist) {
+			return nil, errHTTP(http.StatusNotFound, "path does not exist", "Call GET /api/list to find the folder or file to search in, or leave path out to search everything.")
+		} else if err != nil {
 			return nil, err
 		}
-		if event.Type != "match" {
+	}
+	m.warnUnsearched(&query, result)
+	if !mirrored {
+		return result, nil
+	}
+	return result, m.runRipgrep(ctx, rg, &query, result)
+}
+
+// findRipgrep never returns a program in the current directory.
+func findRipgrep() (string, error) {
+	return exec.LookPath("rg")
+}
+
+// warnUnsearched names the files that ripgrep cannot find.
+func (m *Manager) warnUnsearched(query *search, result *SearchResult) {
+	collisions, missing := m.engine.Unsearched()
+	for _, group := range []struct {
+		paths []string
+		why   string
+	}{
+		{collisions, "not searched, because the filesystem of the API cannot keep their names next to similar ones; read them with GET"},
+		{missing, "not searched, because they are not downloaded; see mirror.pending and mirror.unavailable in GET /api/status"},
+	} {
+		var paths []string
+		for _, vaultPath := range group.paths {
+			if query.wants(vaultPath) {
+				paths = append(paths, vaultPath)
+			}
+		}
+		if len(paths) == 0 {
 			continue
 		}
-		column := 1
-		if len(event.Data.Submatches) != 0 {
-			column = int(math.Max(1, float64(event.Data.Submatches[0].Start+1)))
+		slices.Sort(paths)
+		names := strings.Join(paths[:min(len(paths), 5)], ", ")
+		if len(paths) > 5 {
+			names += ", ..."
 		}
-		matches = append(matches, RipgrepMatch{
-			Path:   filepath.ToSlash(event.Data.Path.Text),
-			Line:   event.Data.LineNumber,
-			Column: column,
-			Text:   strings.TrimRight(event.Data.Lines.Text, "\n"),
-		})
+		result.Warnings = append(result.Warnings, fmt.Sprintf("%d files were %s: %s", len(paths), group.why, names))
 	}
-	return matches, nil
+}
+
+func (m *Manager) runRipgrep(ctx context.Context, rg string, query *search, result *SearchResult) error {
+	ctx, cancel := context.WithTimeout(ctx, m.searchTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, rg, query.args()...)
+	cmd.Dir = m.engine.FilesDir()
+	cmd.WaitDelay = 5 * time.Second
+	var stderr limitedBuffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	finished, readErr := false, err
+	if err == nil {
+		finished, readErr = m.readMatches(stdout, query, result)
+	}
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if !finished && !errors.Is(readErr, io.EOF) {
+		cancel() // there is more, but nobody wants it
+	}
+	var waitErr error
+	if err == nil {
+		waitErr = cmd.Wait()
+	}
+
+	switch {
+	case timedOut && !finished:
+		result.Truncated = true
+		result.Warnings = append(result.Warnings, fmt.Sprintf("the search was stopped after %s; search in one folder with path, or for something simpler", m.searchTimeout))
+		return nil
+	case result.Truncated:
+		return nil
+	}
+	messages := stderr.lines()
+	var exit *exec.ExitError
+	errors.As(waitErr, &exit)
+	if finished {
+		// 1 means that nothing matched, 2 that some files could not be read.
+		if waitErr == nil || exit != nil && exit.ExitCode() == 1 {
+			return nil
+		}
+		if len(messages) > maxWarnings {
+			messages = append(messages[:maxWarnings], "...")
+		}
+		result.Warnings = append(result.Warnings, messages...)
+		return nil
+	}
+	message := strings.Join(messages, "\n")
+	if exit != nil && exit.ExitCode() == 2 && (strings.Contains(message, "regex") || strings.Contains(message, "glob")) {
+		hint := "Fix the pattern in q, or send fixed=true to search for it literally. The syntax is that of Rust regular expressions, without look-around and backreferences."
+		switch {
+		case strings.Contains(message, "glob"):
+			hint = "Fix the glob. Examples are projects/**, *.canvas and !archive/**."
+		case strings.Contains(message, `\n`) && !query.multiline:
+			hint = "Send multiline=true to search for text that spans lines."
+		}
+		return errHTTP(http.StatusBadRequest, message, hint)
+	}
+	return errHTTP(http.StatusInternalServerError, strings.TrimSpace(fmt.Sprintf("ripgrep failed: %v\n%s", errors.Join(readErr, waitErr), message)), "Retry the search. If it fails again, tell the operator, and use GET /api/list and GET /api/notes/<path> to look for the text.")
+}
+
+// rgText is text in the output of rg, which can be any bytes.
+type rgText struct {
+	Text  *string `json:"text"`
+	Bytes []byte  `json:"bytes"`
+}
+
+func (t rgText) bytes() []byte {
+	if t.Text != nil {
+		return []byte(*t.Text)
+	}
+	return t.Bytes
+}
+
+type rgEvent struct {
+	Type string `json:"type"`
+	Data struct {
+		Path       rgText `json:"path"`
+		Lines      rgText `json:"lines"`
+		LineNumber int    `json:"line_number"`
+		Submatches []struct {
+			Start int `json:"start"`
+		} `json:"submatches"`
+		BinaryOffset *int64 `json:"binary_offset"`
+	} `json:"data"`
+}
+
+// readMatches adds what rg finds to result. It reports true if it has read
+// everything, and stops as soon as the result is full. Whatever is in the mirror
+// but not in the vault is left out: temporary files, and those of others.
+func (m *Manager) readMatches(output io.Reader, query *search, result *SearchResult) (finished bool, err error) {
+	reader := bufio.NewReaderSize(output, 64<<10)
+	var current string // the file that rg is at; empty if it is not wanted
+	var found []RipgrepMatch
+	matches, size := 0, 0
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			return false, err // the summary did not come
+		}
+		var event rgEvent
+		if err := json.Unmarshal(line, &event); err != nil {
+			return false, err
+		}
+		switch event.Type {
+		case "summary":
+			return true, nil
+		case "begin":
+			current, found = "", nil
+			name := strings.TrimPrefix(string(event.Data.Path.bytes()), "./")
+			if vaultPath, ok := m.engine.MirrorPath(name); ok && query.wants(vaultPath) {
+				current = vaultPath
+			}
+		case "match", "context":
+			if current == "" {
+				continue
+			}
+			match := newMatch(current, &event)
+			if !match.Context {
+				if matches == maxMatches && !query.filesOnly {
+					result.Matches = append(result.Matches, found...)
+					result.Truncated = true
+					return false, nil
+				}
+				matches++
+			}
+			size += len(match.Text) + len(match.Base64)
+			if size > maxMatchBytes && !query.filesOnly {
+				result.Matches = append(result.Matches, found...)
+				result.Truncated = true
+				return false, nil
+			}
+			found = append(found, match)
+		case "end":
+			if current == "" || len(found) == 0 || event.Data.BinaryOffset != nil {
+				continue
+			}
+			if !query.filesOnly {
+				result.Matches = append(result.Matches, found...)
+				continue
+			}
+			if len(result.Files) == maxMatchFiles {
+				result.Truncated = true
+				return false, nil
+			}
+			result.Files = append(result.Files, current)
+		}
+	}
+}
+
+func newMatch(vaultPath string, event *rgEvent) RipgrepMatch {
+	body := bytes.TrimSuffix(event.Data.Lines.bytes(), []byte("\n"))
+	match := RipgrepMatch{Path: vaultPath, Line: event.Data.LineNumber, Context: event.Type == "context"}
+	if breaks := bytes.Count(body, []byte("\n")); breaks != 0 {
+		match.EndLine = match.Line + breaks
+	}
+	if !match.Context {
+		match.Column = 1
+		if len(event.Data.Submatches) != 0 {
+			match.Column = event.Data.Submatches[0].Start + 1
+		}
+	}
+	valid := utf8.Valid(body)
+	if len(body) > maxLineBytes {
+		match.Cut = true
+		body = body[:maxLineBytes]
+		for valid && !utf8.Valid(body) {
+			body = body[:len(body)-1] // not in the middle of a character
+		}
+	}
+	if !valid {
+		match.Base64 = bytes.Clone(body)
+	}
+	match.Text = strings.ToValidUTF8(string(body), "\ufffd")
+	return match
+}
+
+// limitedBuffer keeps the beginning of the error messages.
+type limitedBuffer struct {
+	buf bytes.Buffer
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := 64<<10 - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) lines() []string {
+	var out []string
+	for line := range strings.Lines(b.buf.String()) {
+		line = strings.TrimPrefix(strings.TrimRight(line, "\r\n"), "rg: ")
+		line = strings.TrimPrefix(line, "./")
+		if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "No files were searched") {
+			out = append(out, line)
+		}
+	}
+	return out
 }

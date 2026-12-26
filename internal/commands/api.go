@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -168,9 +167,6 @@ are not. It needs rg in the PATH of the API.
 			auth, err := apiserver.LoadOrCreateAuth(".")
 			if err != nil {
 				return errors.Join(err, manager.Close())
-			}
-			if _, err := exec.LookPath("rg"); err != nil {
-				logger.Warn("ripgrep is not installed or not in PATH; /api/ripgrep will fail", "error", err)
 			}
 
 			if err := manager.Start(cmd.Context()); err != nil {
