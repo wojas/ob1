@@ -135,7 +135,8 @@ search -d multiline=true -d files_only=true --data-urlencode 'q=\A---\n([^-\n].*
 | `hidden=true` | Also dot folders such as `.obsidian/`. |
 | `ignore_case`, `fixed`, `word`, `multiline` | `=true`: ignore letter case, literal text, whole words, matches across lines. |
 | `context=0..5` | Lines around each match, marked with `context: true`. |
-| `max_count=1..1000` | Limit per file. |
+| `limit=1..1000` | Matches in all files together, 100 by default. |
+| `max_count=1..1000` | Matching lines from each file. `truncated` does not tell if this left some out. |
 
 Always look at `truncated` and `warnings`: with `truncated: true` there is more than you
 see, so narrow the search, and `warnings` names files that were not searched. A `503` says

@@ -280,7 +280,32 @@ func TestSearchLimits(t *testing.T) {
 		"b.md": []byte(strings.Repeat("needle\n", 5)),
 		"c.md": []byte("needle " + strings.Repeat("\u00e9", maxLineBytes)),
 	})
-	result := h.search("q", "needle")
+	for _, n := range []string{"", "7"} {
+		params, want := []string{"q", "needle", "context", "1"}, defaultLimit
+		if n != "" {
+			params, want = append(params, "limit", n), 7
+		}
+		found, result := 0, h.search(params...)
+		for _, match := range result.Matches {
+			if !match.Context {
+				found++
+			}
+		}
+		if found != want || !result.Truncated || !strings.Contains(result.Hint, "Narrow") || !strings.Contains(result.Hint, "limit=N") {
+			t.Fatalf("limit %q: %d matches, truncated=%v, hint %q", n, found, result.Truncated, result.Hint)
+		}
+	}
+	// Exactly as many as there are is not truncated.
+	if result := h.search("q", "needle", "path", "b.md", "limit", "5"); len(result.Matches) != 5 || result.Truncated || result.Hint != "" {
+		t.Fatalf("%+v", result)
+	}
+	if result := h.search("q", "needle", "files_only", "true", "limit", "2"); len(result.Files) != 2 || !result.Truncated || result.Hint == "" {
+		t.Fatalf("%+v", result)
+	}
+	for _, n := range []string{"0", "1001", "x"} {
+		h.rawSearch("q", "needle", "limit", n).require(t, http.StatusBadRequest, "1 through 1000")
+	}
+	result := h.search("q", "needle", "limit", "1000")
 	if len(result.Matches) != maxMatches || !result.Truncated || result.Matches[maxMatches-1].Path != "b.md" {
 		t.Fatalf("%d matches, truncated=%v", len(result.Matches), result.Truncated)
 	}

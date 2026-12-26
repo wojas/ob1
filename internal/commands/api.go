@@ -170,8 +170,10 @@ never command-line flags:
   all=true         all text files instead of only .md
   hidden=true      also files and folders that start with a dot, like .obsidian
   ignore_case, fixed, word, multiline (=true), context=0..5, max_count=1..1000
-Ignore files in the vault have no effect. A search returns at most 1000 matches or
-10000 files, and stops after 30 seconds; the reply then has "truncated": true.
+  limit=1..1000    matches in all files together (default 100), or with files_only
+                   files (default 10000); max_count is for each file
+Ignore files in the vault have no effect. If there is more than limit, or the search
+takes longer than 30 seconds, the reply has what was found, and "truncated": true.
 `),
 		Example: strings.TrimSpace(`
   ob1 api --listen 127.0.0.1:27123

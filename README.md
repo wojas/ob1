@@ -184,7 +184,7 @@ Useful endpoints:
 | `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. |
 | `POST /api/rename` | Rename or move a file: `{"from": "a.md", "to": "b.md"}`. Requires `If-Match` with the ETag of the source. |
 | `DELETE /api/notes/<path>` | Delete a file. Requires `If-Match`. |
-| `GET /api/ripgrep?q=<regexp>` | Search with ripgrep. Options: `path`, `glob`, `files_only`, `all`, `hidden`, `ignore_case`, `fixed`, `word`, `multiline`, `context`, `max_count`. |
+| `GET /api/ripgrep?q=<regexp>` | Search with ripgrep. Options: `path`, `glob`, `files_only`, `all`, `hidden`, `ignore_case`, `fixed`, `word`, `multiline`, `context`, `max_count` per file, `limit` in total (default 100 matches). |
 
 The HTTP `ETag` header is quoted as required by the HTTP spec. For easier agent
 use, JSON `etag` fields and `X-Ob1-ETag` contain the bare hash, and `If-Match`

@@ -661,7 +661,8 @@ Runs ripgrep on the mirror.
 | `ignore_case=true`, `fixed=true`, `word=true` | Ignore letter case, take `q` literally, match whole words. |
 | `multiline=true` | A match may span lines. |
 | `context=N` | 0 to 5 lines around each match. |
-| `max_count=N` | At most 1 to 1000 matching lines per file. |
+| `max_count=N` | At most 1 to 1000 matching lines from each file. The rest of the file is left out, and `truncated` does not tell. Default: no limit per file. |
+| `limit=N` | At most 1 to 1000 matches in all files together, 100 by default. Lines of `context` do not count. With `files_only=true`, the number of files, 10000 by default. |
 
 Other parameters, a repeated one except `glob`, and wrong values return `400`.
 
@@ -695,8 +696,9 @@ Other parameters, a repeated one except `glob`, and wrong values return `400`.
 - `text` ends after 4096 bytes, and then has `cut: true`. If the line is not valid UTF-8,
   `text_base64` has the bytes, and `text` has U+FFFD in place of the wrong ones.
 - With `files_only=true` there is `"files": ["a.md", "b.md"]` instead of `matches`.
-- `truncated: true` says that there is more: the reply has at most 1000 matches with 4 MiB
-  of text, or 10000 files, and a search is stopped after 30 seconds.
+- `truncated: true` says that there is more: the reply has at most `limit` matches or
+  files, and 4 MiB of text, and a search is stopped after 30 seconds. `hint` then says how
+  to narrow the search.
 - `warnings` is left out if there are none. It names files that were not searched, because
   their name collides, they are not downloaded, they cannot be read, or something removed
   them from the mirror. One such file does not make the search fail.

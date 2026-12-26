@@ -22,6 +22,7 @@ import (
 const (
 	searchTimeout = 30 * time.Second
 	maxMatches    = 1000    // in all files together
+	defaultLimit  = 100     // of matches, without the parameter limit
 	maxMatchFiles = 10_000  // with files_only
 	maxMatchBytes = 4 << 20 // of text in a reply
 	maxLineBytes  = 4096    // of text of one match
@@ -50,6 +51,7 @@ type SearchResult struct {
 	Files   []string       `json:"files,omitzero"`
 	// Truncated says that there is more, which was not returned.
 	Truncated bool     `json:"truncated"`
+	Hint      string   `json:"hint,omitempty"` // what to do if truncated
 	Warnings  []string `json:"warnings,omitempty"`
 }
 
@@ -66,6 +68,7 @@ type search struct {
 
 	context  int
 	maxCount int // per file; 0 for no limit
+	limit    int // of matches in all files together, or of files with filesOnly
 }
 
 func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
@@ -87,7 +90,7 @@ func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseSearch(r *http.Request) (search, error) {
-	params := newParams(r, "q", "path", "glob", "files_only", "all", "hidden", "ignore_case", "fixed", "word", "multiline", "context", "max_count")
+	params := newParams(r, "q", "path", "glob", "files_only", "all", "hidden", "ignore_case", "fixed", "word", "multiline", "context", "max_count", "limit")
 	query := search{
 		pattern:    params.one("q"),
 		globs:      params.values["glob"],
@@ -129,6 +132,16 @@ func parseSearch(r *http.Request) (search, error) {
 		var ok bool
 		if query.maxCount, ok = boundedInt(value, 1, 1000); !ok {
 			params.fail("max_count must be between 1 and 1000", "Retry with max_count set to an integer from 1 through 1000.")
+		}
+	}
+	query.limit = defaultLimit
+	if query.filesOnly {
+		query.limit = maxMatchFiles
+	}
+	if value := strings.TrimSpace(params.one("limit")); value != "" {
+		var ok bool
+		if query.limit, ok = boundedInt(value, 1, maxMatches); !ok {
+			params.fail("limit must be between 1 and 1000", "Retry with limit set to an integer from 1 through 1000. For more, search in one folder after the other with path.")
 		}
 	}
 	return query, params.err
@@ -242,7 +255,14 @@ func (m *Manager) search(ctx context.Context, query search) (*SearchResult, erro
 	if !mirrored {
 		return result, nil
 	}
-	return result, m.runRipgrep(ctx, rg, &query, result)
+	err = m.runRipgrep(ctx, rg, &query, result)
+	if result.Truncated {
+		result.Hint = "There is more than this. Narrow the search with path, glob, word=true or a more specific q, or send files_only=true to see which files match."
+		if !query.filesOnly && query.limit < maxMatches {
+			result.Hint += " limit=N returns up to 1000 matches."
+		}
+	}
+	return result, err
 }
 
 // findRipgrep never returns a program in the current directory.
@@ -399,7 +419,7 @@ func (m *Manager) readMatches(output io.Reader, query *search, result *SearchRes
 			}
 			match := newMatch(current, &event)
 			if !match.Context {
-				if matches == maxMatches && !query.filesOnly {
+				if matches == query.limit && !query.filesOnly {
 					result.Matches = append(result.Matches, found...)
 					result.Truncated = true
 					return false, nil
@@ -421,7 +441,7 @@ func (m *Manager) readMatches(output io.Reader, query *search, result *SearchRes
 				result.Matches = append(result.Matches, found...)
 				continue
 			}
-			if len(result.Files) == maxMatchFiles {
+			if len(result.Files) == query.limit {
 				result.Truncated = true
 				return false, nil
 			}
