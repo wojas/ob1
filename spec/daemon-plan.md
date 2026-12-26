@@ -104,26 +104,40 @@ as a service.
 4. **Verify every body by hash.** A downloaded file is stored only if it
    matches the hash in the listing; an upload counts only after a known good
    acknowledgement and, where the server echoes, after the echo.
-5. **Hidden paths are blocked by default**, in the API and in the CLI. `.ob1`
-   in any letter case is blocked always. A flag can allow reading other dot
-   paths later if there is a need.
+5. **`.ob1` in any letter case is blocked always**, as any path segment, in the
+   API and in the CLI. Other dot paths such as `.obsidian/` stay readable and
+   writable, because agents need to inspect and fix plugins and styles (owner,
+   2026-12-26). Search skips dot folders unless `hidden=true` is given.
 6. **Search stays ripgrep with a fixed set of options**, never raw flags
    (`--pre` runs programs). Added: multiline, glob, path prefix, files only,
    working context lines, optional non-Markdown text files.
 7. **Append is added** as a server-side operation that needs no `If-Match`.
-8. **Rename is added only after the real server shows what `relatedpath` does.**
-   If it is not a real move that keeps history, the endpoint is not offered,
-   because copy-and-delete loses history.
+8. **Rename is always offered** (owner, 2026-12-26: without it agents improvise
+   one). It sends a `relatedpath` push followed by a delete of the source, as
+   the CLI `mv` does, checks the source ETag and refuses an existing target.
+   Whether the server keeps the history that way is a phase 6 question and is
+   stated as unknown in the agent guide until then.
 9. **`--dry-run` keeps refusing `ob1 api`.** There is no per-request dry run.
-10. **The mirror keeps real file names.** Names that collide on the local
+10. **The mirror keeps real file names**, and `--mirror DIR` puts it in a
+    visible folder that agents may read directly (owner, 2026-12-26). Files
+    there are read-only; a file changed behind the daemon's back is detected by
+    its hash and replaced, never uploaded. Names that collide on the local
     filesystem are detected, served through the API from a side store, and
     reported in the status endpoint.
-11. **Not in this plan:** a front matter index, an MCP layer, an event stream
+11. **Changes are journaled to a local git repository** (owner, 2026-12-26):
+    ob1 commits every mirror change itself with a Go git implementation, to a
+    branch of its own that no other instance writes to, never merging, with an
+    optional asynchronous push. See phase 5b.
+12. **The remote server is treated gently.** One connection, bounded backoff,
+    and a hard budget on new connections per time window; when the budget is
+    used up the daemon waits and says so in its status.
+13. **One pull request** for phases 1 to 5b (owner, 2026-12-26).
+14. **Not in this plan:** a front matter index, an MCP layer, an event stream
     for agents. Nothing here prevents adding them on top later.
 
 ## Phases
 
-Each phase is one or two reviewable pull requests with tests, README, help text
+Each phase is a series of commits in one pull request, with tests, README, help text
 and `spec/open-questions.md` kept current, as `AGENTS.md` requires.
 
 ### Phase 1: test server that can show the bugs
@@ -200,6 +214,17 @@ writes plus injected faults ends with the mirror equal to the server.
 Phase 5 does not depend on phase 3 and can run in parallel with it, except
 rename.
 
+### Phase 5b: git journal
+
+- `internal/gitjournal`, built on go-git, writing commits directly as objects;
+  it needs no second checkout of the vault.
+- `--git-repo PATH`, `--git-branch NAME` (default `ob1/<hostname>`) and
+  `--git-push REMOTE` on `ob1 api`.
+- One commit per applied batch of changes; at startup one commit that makes the
+  branch equal to the mirror. The branch only moves forward from its own tip;
+  if something else moved it, journaling stops and status reports it.
+- A journal failure never blocks syncing or API writes.
+
 ### Phase 6: the real server
 
 Needs a separate test vault. Nothing in phases 1 to 5 touches a real vault.
@@ -223,7 +248,7 @@ test vault should happen before phase 3 is finished, not after.
 
 ### Phase 7: rollout
 
-1. Read-only against the real vault on one machine for a week; compare the
+1. Read-only against the real vault on the Mac mini for a week; compare the
    mirror with a fresh `ob1 pull` at the end.
 2. Writes enabled for one agent, limited to one folder by an allowlist flag.
 3. Replace the bot's pull, edit, put workflow with an API-based skill.
@@ -241,9 +266,9 @@ test vault should happen before phase 3 is finished, not after.
 
 ## Open decisions for the owner
 
-1. A separate test vault for phase 6.
-2. On which machine the daemon runs first.
-3. Whether agents may read the mirror directory directly, or only through the
-   API.
-4. What happens to the git history the bot keeps of the notes today.
-5. Whether `safe-api` may be pushed and the phases opened as pull requests.
+Answered on 2026-12-26 and worked into the text above: a test vault will be
+created, the Mac mini runs the daemon first, agents may read the mirror
+directly, ob1 journals to git itself, and the work goes into one pull request.
+
+Still open: what the phase 6 probe run may do against the real server, and how
+it is limited so the account is not put at risk.
