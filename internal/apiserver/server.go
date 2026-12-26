@@ -258,7 +258,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		params := newParams(r, "empty")
-		allowEmpty := params.bool("empty")
+		need := needOf(params)
 		if params.err != nil {
 			writeHTTPError(w, params.err)
 			return
@@ -268,7 +268,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, err)
 			return
 		}
-		result, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*", allowEmpty)
+		result, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*", need)
 		if err != nil {
 			writeHTTPError(w, err)
 			return

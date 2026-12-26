@@ -32,7 +32,7 @@ const (
 
 // EditOptions says how Edit works.
 type EditOptions struct {
-	AllowEmpty bool // the result may be empty
+	Need Need // what the result must have
 	// Key makes a repeated call with the same key and arguments safe, as for
 	// syncengine.AppendOptions.
 	Key     string
@@ -73,7 +73,7 @@ func (s *Server) handleEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	params := newParams(r, "empty")
-	opts := EditOptions{AllowEmpty: params.bool("empty"), IfMatch: r.Header.Get("If-Match")}
+	opts := EditOptions{Need: needOf(params), IfMatch: r.Header.Get("If-Match")}
 	if params.err != nil {
 		writeHTTPError(w, params.err)
 		return
@@ -166,7 +166,7 @@ func occurrences(body []byte, old []byte) int {
 }
 
 // replaceOnce returns body with the only occurrence of old replaced by new.
-func replaceOnce(body []byte, old string, new string, allowEmpty bool) ([]byte, error) {
+func replaceOnce(body []byte, old string, new string, need Need) ([]byte, error) {
 	if !utf8.Valid(body) {
 		return nil, errHTTP(http.StatusConflict, "file is not UTF-8 text", "Nothing was changed. Only text files can be edited. To replace the file, use PUT with If-Match.").
 			tools("", "Nothing was changed. Only text files can be edited.")
@@ -188,9 +188,8 @@ func replaceOnce(body []byte, old string, new string, allowEmpty bool) ([]byte, 
 		return nil, errOccurrences("the text in old is in the note "+times+" times", "Nothing was changed. Include more of the text around the place that you mean in both old and new, so that old is in the note only once.", "", count)
 	}
 	out := bytes.Replace(body, []byte(old), []byte(new), 1)
-	if len(out) == 0 && !allowEmpty {
-		return nil, errHTTP(http.StatusBadRequest, "the note would be empty", "Nothing was changed. Only if you mean to empty the note, repeat the request with ?empty=true. To delete it, use DELETE.").
-			tools("", "Nothing was changed. To delete the note, use delete_note. These tools do not empty a note.")
+	if !need.met(out) {
+		return nil, errNoText("")
 	}
 	return out, nil
 }
@@ -257,7 +256,7 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		return EditResult{}, ctx.Err()
 	}
 
-	request := vaultcrypto.PlaintextHash(fmt.Appendf(nil, "%q %q %q %v", vaultPath, old, new, opts.AllowEmpty))
+	request := vaultcrypto.PlaintextHash(fmt.Appendf(nil, "%q %q %q %v", vaultPath, old, new, opts.Need == NeedNothing))
 	keys := m.engine.Keys()
 	var earlier *syncengine.KeyRecord
 	if opts.Key != "" {
@@ -283,7 +282,7 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		var body []byte
 		verdict := resolveEdit(earlier, file, before)
 		if verdict == nil {
-			body, verdict = replaceOnce(file.Body, old, new, opts.AllowEmpty)
+			body, verdict = replaceOnce(file.Body, old, new, opts.Need)
 		}
 
 		record := syncengine.KeyRecord{Operation: "edit", Request: request, Path: vaultPath, Base: file.Hash, Before: before, Result: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}
@@ -375,7 +374,7 @@ func (m *Manager) mergeEdit(ctx context.Context, result EditResult, body []byte,
 		}
 		var merged []byte
 		if err == nil {
-			merged, err = replaceOnce(theirs, old, new, opts.AllowEmpty)
+			merged, err = replaceOnce(theirs, old, new, opts.Need)
 		}
 		var stored syncengine.PutResult
 		if err == nil {

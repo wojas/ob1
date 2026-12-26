@@ -320,7 +320,7 @@ func (a *answer) addOverwrote(over *syncengine.Overwritten, hint string) {
 }
 
 func (m *Manager) toolAppend(ctx context.Context, in appendInput) (answer, error) {
-	result, err := m.Append(ctx, in.Path, []byte(in.Text), syncengine.AppendOptions{MustExist: in.MustExist, Key: in.Key}, "")
+	result, err := m.Append(ctx, in.Path, []byte(in.Text), syncengine.AppendOptions{MustExist: in.MustExist, Key: in.Key}, "", NeedText)
 	if err != nil {
 		return answer{}, err
 	}
@@ -334,7 +334,7 @@ func (m *Manager) toolAppend(ctx context.Context, in appendInput) (answer, error
 }
 
 func (m *Manager) toolEdit(ctx context.Context, in editInput) (answer, error) {
-	result, err := m.Edit(ctx, in.Path, in.Old, in.New, EditOptions{Key: in.Key})
+	result, err := m.Edit(ctx, in.Path, in.Old, in.New, EditOptions{Key: in.Key, Need: NeedText})
 	if err != nil {
 		return answer{}, err
 	}
@@ -342,7 +342,7 @@ func (m *Manager) toolEdit(ctx context.Context, in editInput) (answer, error) {
 }
 
 func (m *Manager) toolCreate(ctx context.Context, in createInput) (answer, error) {
-	result, err := m.ConditionalPut(ctx, in.Path, []byte(in.Text), "", true, false)
+	result, err := m.ConditionalPut(ctx, in.Path, []byte(in.Text), "", true, NeedText)
 	if err != nil {
 		return answer{}, err
 	}
@@ -357,7 +357,7 @@ func (m *Manager) toolReplace(ctx context.Context, in replaceInput) (answer, err
 		}
 		return answer{}, errVersionRequired()
 	}
-	result, err := m.ConditionalPut(ctx, in.Path, []byte(in.Text), in.Version, false, false)
+	result, err := m.ConditionalPut(ctx, in.Path, []byte(in.Text), in.Version, false, NeedText)
 	if err != nil {
 		return answer{}, err
 	}

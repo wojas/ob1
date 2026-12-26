@@ -193,8 +193,8 @@ Useful endpoints:
 | `GET /api/status` | State of the synchronization and the mirror, as JSON. |
 | `GET /api/notes/<path>` | Return a file body with `ETag` and `X-Ob1-ETag`, or list a folder. |
 | `GET /api/list?regexp=<re>` | List the whole vault, optionally filtered by Go regexp (`ignore_case=true` ignores letter case) and to one folder (`path=<folder>`). |
-| `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`; `If-None-Match: *` creates only. An empty body needs `?empty=true` to replace a file that is not empty. |
-| `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. |
+| `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`; `If-None-Match: *` creates only. An empty body needs `?empty=true`, also for a new file. |
+| `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. To create an empty file, `?empty=true` is needed. |
 | `POST /api/edit/<path>` | Replace a piece of text: `{"old": "a", "new": "b"}`. Refused unless `old` is in the current text exactly once. No `If-Match` needed. |
 | `POST /api/rename` | Rename or move a file: `{"from": "a.md", "to": "b.md"}`. Requires `If-Match` with the ETag of the source. |
 | `DELETE /api/notes/<path>` | Delete a file, which requires `If-Match`, or an empty folder. |

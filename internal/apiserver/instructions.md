@@ -114,7 +114,7 @@ After `412`, the note has changed. `GET` it to `theirs.md` with its new ETag, me
 the new ETag. If that `GET` returns `404`, the note was deleted or renamed: look for it, and do
 not create it again. For a delete or rename, check that you still want it.
 
-- An empty body is refused for a file that is not empty; `?empty=true` empties it.
+- A write that leaves an empty file, also a new one, needs `?empty=true`.
 - `overwrote` in the reply to any change: another device changed the note at the same moment,
   and your change replaced that version. Tell the user: it is in the version history of the
   note in Obsidian. A `DELETE` returns JSON only then.

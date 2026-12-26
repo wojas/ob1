@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,40 @@ const (
 	maxBodySize = 64 << 20
 	maxKeySize  = 200
 )
+
+// Need says what a file must have after a change of its text. A file without any is nearly
+// always a mistake, such as a failed command before curl.
+type Need int
+
+const (
+	NeedBytes Need = iota // at least one byte
+	NeedText              // more than whitespace
+	NeedNothing
+)
+
+func (n Need) met(body []byte) bool {
+	switch n {
+	case NeedText:
+		return len(bytes.TrimSpace(body)) != 0
+	case NeedNothing:
+		return true
+	}
+	return len(body) != 0
+}
+
+// needOf reads the parameter that allows empty files.
+func needOf(p *params) Need {
+	if p.bool("empty") {
+		return NeedNothing
+	}
+	return NeedBytes
+}
+
+// errNoText refuses a change that Need forbids. advice is for REST.
+func errNoText(advice string) error {
+	return errHTTP(http.StatusBadRequest, "the note would have no text", "Nothing was changed. "+advice+"Only if you mean to leave an empty file, repeat the request with ?empty=true. To delete a file, use DELETE.").
+		tools("", "Nothing was changed. It would be empty, or only have whitespace. An empty note is a mistake, so these tools never leave one. Give the text that the note should have. If the user wants the note to be gone, use delete_note.")
+}
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
@@ -94,7 +129,7 @@ func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, err)
 		return
 	}
-	params := newParams(r, "newline", "must_exist")
+	params := newParams(r, "newline", "must_exist", "empty")
 	opts := syncengine.AppendOptions{MustExist: params.bool("must_exist")}
 	switch params.one("newline") {
 	case "", "auto":
@@ -103,6 +138,7 @@ func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	default:
 		params.fail("newline must be auto or none", "Leave newline out to get a line break between the existing text and yours, or send newline=none.")
 	}
+	need := needOf(params)
 	if params.err != nil {
 		writeHTTPError(w, params.err)
 		return
@@ -113,7 +149,7 @@ func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, err)
 		return
 	}
-	result, err := s.manager.Append(r.Context(), vaultPath, text, opts, r.Header.Get("If-Match"))
+	result, err := s.manager.Append(r.Context(), vaultPath, text, opts, r.Header.Get("If-Match"), need)
 	if err != nil {
 		writeHTTPError(w, err)
 		return
@@ -176,14 +212,18 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	writeStored(w, result.PutResult, payload)
 }
 
-// Append adds text to a file, see syncengine.Engine.Append. ifMatch is optional.
-func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opts syncengine.AppendOptions, ifMatch string) (syncengine.AppendResult, error) {
+var errNothingToAppend = errHTTP(http.StatusBadRequest, "nothing to append", "Nothing was changed. Send the text to append as the raw request body. Only to create an empty file, repeat the request with ?empty=true.").
+	tools("", "Nothing was changed. text is empty. Give the text to append.")
+
+// Append adds text to a file, see syncengine.Engine.Append. ifMatch is optional. need says
+// what the file must have after that. Only with NeedNothing can text be empty, and only to
+// create a file.
+func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opts syncengine.AppendOptions, ifMatch string, need Need) (syncengine.AppendResult, error) {
 	vaultPath, err := m.changePath(vaultPath)
 	switch {
 	case err != nil:
-	case len(text) == 0:
-		err = errHTTP(http.StatusBadRequest, "nothing to append", "Send the text to append as the raw request body.").
-			tools("", "text is empty. Give the text to append.")
+	case len(text) == 0 && need != NeedNothing:
+		err = errNothingToAppend
 	case !utf8.Valid(text):
 		err = errHTTP(http.StatusBadRequest, "the text is not valid UTF-8", "Send the text in UTF-8, without any other encoding.")
 	default:
@@ -191,6 +231,15 @@ func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opt
 	}
 	if err != nil {
 		return syncengine.AppendResult{}, err
+	}
+	opts.Accept = func(body []byte, exists bool) error {
+		switch {
+		case len(text) == 0 && exists:
+			return errNothingToAppend
+		case !need.met(body):
+			return errNoText("")
+		}
+		return nil
 	}
 	m.logAction("append_start", "path", vaultPath, "bytes", len(text), "has_key", opts.Key != "")
 	result, err := m.engine.Append(ctx, vaultPath, text, opts, func(current *syncengine.Version) error {

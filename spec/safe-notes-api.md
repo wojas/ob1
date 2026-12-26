@@ -570,8 +570,8 @@ Writes raw request bytes as a vault file.
   human copy/paste mistakes.
 - Missing `If-Match` for an existing file returns `428 Precondition Required`.
 - Non-matching `If-Match` returns `412 Precondition Failed`.
-- An empty body for a file that is not empty returns `400`, unless `?empty=true` is given: a
-  failed shell pipeline sends one. New files may be empty. Other parameters return `400`.
+- An empty body returns `400`, unless `?empty=true` is given: a failed shell pipeline sends one.
+  That goes for new files and files that are empty already, too. Other parameters return `400`.
 - A path that exists as a folder returns `409 Conflict`.
 - Successful writes return the new `ETag` and a small JSON response with the `path`
   that was written.
@@ -644,7 +644,8 @@ Deletes a vault file, or an empty folder.
 
 ### `POST /api/append/{path}`
 
-Adds the request body, which must be UTF-8 text and not empty, at the end of a file.
+Adds the request body, which must be UTF-8 text and not empty, at the end of a file. An empty
+body returns `400`. Only with `?empty=true`, it creates an empty file if there is none.
 
 - The text goes after the version that the server has at that moment. If the mirror does
   not have that version yet, it is downloaded first.
@@ -938,7 +939,7 @@ and cannot overwrite each other.
 `/mcp` offers the same operations as tools of the Model Context Protocol. `doc/mcp.md` lists
 them. It is a second front of the same functions, not of the REST API:
 
-- Path rules, preconditions, the rules for empty texts, edits, keys and search parameters, and
+- Path rules, preconditions, edits, keys and search parameters, and
   the errors with their hints belong to the functions that both fronts call. A test compares
   both for each operation. The handlers only read requests and write replies.
 - An error has the same words in both, except where these name parts of an HTTP request. For
@@ -963,6 +964,10 @@ them. It is a second front of the same functions, not of the REST API:
   completes it. After a restart, the hint says to delete the source if both have the same version.
 - Text with half of a surrogate pair, or that is not UTF-8, is refused, because decoding would
   replace it.
+- No tool leaves a note without text: a change is refused if the result would be empty or have
+  nothing but whitespace. REST only looks at files of zero bytes, and has `?empty=true`. An edit
+  or append is also not made again on top of a version of another device if that would be the
+  result; then the reply has `overwrote`. A rename does not look at the text.
 - No tool, error or instruction says where files are on the disk, and none mentions the mirror
   folder: agents with these tools have no reason to go there. Paths of the API in the texts of
   errors are replaced. The REST API still has them, for operators and scripts.

@@ -186,7 +186,7 @@ func TestMCPTools(t *testing.T) {
 			// This must not create a note.
 			c.refused("replace_note", args{"path": "other.md", "text": "x", "version": ""}, "version is required")
 			c.refused("replace_note", args{"path": "other.md", "text": "x", "version": etagOf("x")}, "does not exist")
-			c.refused("replace_note", args{"path": "new/seeds.md", "text": "", "version": etagOf("Buy beans.\n")}, "text is empty")
+			c.refused("replace_note", args{"path": "new/seeds.md", "text": "", "version": etagOf("Buy beans.\n")}, "no text")
 			c.ok("replace_note", args{"path": "new/seeds.md", "text": "Buy peas.\n", "version": etagOf("Buy beans.\n")}, etagOf("Buy peas.\n"))
 
 			c.refused("rename_note", args{"from": "inbox/idea.md", "to": "new/seeds.md", "version": etagOf("idea\n")}, "target exists")
@@ -652,6 +652,49 @@ func TestReadNoteInParts(t *testing.T) {
 	}
 	c.ok("read_note", args{"path": "empty.md"}, "The note is empty.", etagOf(""))
 	c.ok("read_note", args{"path": "crlf.md"}, `end with \r\n`, "a\r\nb\r\n")
+}
+
+func TestNoToolLeavesANoteWithoutText(t *testing.T) {
+	files := map[string][]byte{"a.md": []byte("alpha\n"), "blank.md": []byte(" \n"), "empty.md": {}, "more.md": []byte("alpha\nmore")}
+	h := newAPIHarness(t, files)
+	c := h.mcp()
+	a := etagOf("alpha\n")
+	for _, text := range []string{"", "\n", " \t\r\n\u00a0"} {
+		c.refused("create_note", args{"path": "new.md", "text": text}, "Error: the note would have no text\nNothing was changed.", "An empty note is a mistake", "delete_note")
+		c.refused("replace_note", args{"path": "a.md", "text": text, "version": a}, "the note would have no text")
+		c.refused("replace_note", args{"path": "empty.md", "text": text, "version": etagOf("")}, "the note would have no text")
+		c.refused("edit_note", args{"path": "a.md", "old": "alpha\n", "new": text}, "the note would have no text")
+		if text == "" {
+			c.refused("append_to_note", args{"path": "a.md", "text": text}, "nothing to append", "text is empty")
+			c.refused("append_to_note", args{"path": "new.md", "text": text}, "nothing to append", "text is empty")
+			continue
+		}
+		c.refused("append_to_note", args{"path": "new.md", "text": text}, "the note would have no text")
+		c.refused("append_to_note", args{"path": "blank.md", "text": text}, "the note would have no text")
+	}
+	c.refused("append_to_note", args{"path": "new.md", "text": "\n", "must_exist": true}, "does not exist")
+	h.requireContents(map[string]string{"a.md": "alpha\n", "blank.md": " \n", "empty.md": "", "more.md": "alpha\nmore"})
+
+	// A change that would be made again in the version of another device.
+	for _, tc := range []struct {
+		path, theirs, tool string
+		in                 args
+	}{
+		{"more.md", "alpha\n", "edit_note", args{"path": "more.md", "old": "alpha", "new": ""}},
+		{"a.md", " ", "append_to_note", args{"path": "a.md", "text": "\n"}},
+	} {
+		h.atTheEnd(tc.path, func(n int) {
+			if n == 1 {
+				requireNoError(t, h.remote.SetFileBody(tc.path, []byte(tc.theirs)))
+			}
+		})
+		if text := c.ok(tc.tool, tc.in, "overwrote: "); strings.Contains(text, "merged") {
+			t.Fatal(text)
+		}
+	}
+	h.remote.SetHook(nil)
+	c.ok("append_to_note", args{"path": "empty.md", "text": "x"})
+	h.requireContents(map[string]string{"a.md": "alpha\n\n", "blank.md": " \n", "empty.md": "x", "more.md": "\nmore"})
 }
 
 func TestReadNoteThatIsNotText(t *testing.T) {

@@ -17,11 +17,8 @@ import (
 
 	"github.com/wojas/ob1/internal/filelock"
 	"github.com/wojas/ob1/internal/syncengine"
-	"github.com/wojas/ob1/internal/vaultcrypto"
 	"github.com/wojas/ob1/internal/vaultstore"
 )
-
-var emptyHash = vaultcrypto.PlaintextHash(nil)
 
 // Manager gives the HTTP handlers access to the mirrored vault. It adds the
 // ETag rules of the API and the action log to a sync engine.
@@ -325,11 +322,14 @@ func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([
 
 // ConditionalPut creates or updates a file. A non-empty ifMatch requires the
 // file to exist in that version; createOnly requires that it does not exist.
-// An empty body replaces a file that is not empty only with allowEmpty.
-func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []byte, ifMatch string, createOnly bool, allowEmpty bool) (syncengine.PutResult, error) {
+// need says what body must have.
+func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []byte, ifMatch string, createOnly bool, need Need) (syncengine.PutResult, error) {
 	vaultPath, err := m.changePath(vaultPath)
 	if err != nil {
 		return syncengine.PutResult{}, err
+	}
+	if !need.met(body) {
+		return syncengine.PutResult{}, errNoText("Most likely the command that should have made the text failed: send the complete text as the request body. ")
 	}
 	hasIfMatch := strings.TrimSpace(ifMatch) != ""
 	m.logAction("put_start", "path", vaultPath, "bytes", len(body), "has_if_match", hasIfMatch)
@@ -347,9 +347,6 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 			return errVersionRequired()
 		case !ifMatchContains(ifMatch, quoteETag(current.Hash)):
 			return errStale(current, "Refetch the file, merge your intended change with the latest body, then retry with the new ETag.", "Nothing was changed. Use read_note again, make your change to the text that is there now, and give its new version. edit_note does not need a version.")
-		case len(body) == 0 && !allowEmpty && current.Hash != emptyHash:
-			return errHTTP(http.StatusBadRequest, "the request body is empty, but the file is not", "Nothing was changed. Most likely the command that should have made the new text failed: send the complete text as the request body. Only if you mean to empty the file, repeat the request with ?empty=true. To delete the file, use DELETE.").
-				tools("text is empty, but the note is not", "Nothing was changed. Give the complete new text. To delete the note, use delete_note. These tools do not empty a note.")
 		}
 		return nil
 	})

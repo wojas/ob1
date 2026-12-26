@@ -66,11 +66,13 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               case, path=FOLDER lists only what is inside a folder.
                               Without parameters, the whole vault. Others are refused.
   GET    /api/ripgrep?q=      search in the text of notes
-  PUT    /api/notes/<path>    create or replace a file. An empty body is refused for a
-                              file that is not empty, unless ?empty=true is given.
+  PUT    /api/notes/<path>    create or replace a file. An empty body is refused, also
+                              for a new file, unless ?empty=true is given.
   POST   /api/append/<path>   add text at the end of a file, or create it; no ETag
                               needed. Text files only. ?newline=none adds no line
                               break before the text, ?must_exist=true creates nothing.
+                              An empty body is refused; ?empty=true creates an empty
+                              file with it, if there is none.
                               A repeated Idempotency-Key does not add the text again,
                               for 24 hours, also after a restart (the last 256 keys).
   POST   /api/edit/<path>     {"old": "text", "new": "other text"}: replace old by new,
@@ -108,6 +110,9 @@ no stdio transport. The token is the same, and so are all rules below. Tools:
   create_note                 never replaces a note
   replace_note, rename_note   need the version that read_note returned
   delete_note                 the same, or without a version for an empty folder
+No tool leaves a note empty or with nothing but whitespace, and there is no way to allow it.
+read_note shows PNG, JPEG, GIF and WebP images of up to 2 MiB; of other files that are not
+text, only type, size and version. Results do not say where the files are on the disk.
 Paths are given as in the vault, without encoding. With --read-only, the tools that
 change something do not exist. A request with an Origin header that is not from a
 loopback address gets 403, and so does one that arrives at a loopback address with
