@@ -42,6 +42,10 @@ type script struct {
 	firstListing map[string]int64
 	firstCursor  int64
 
+	// historyRefused is set after a history request that the server did not answer
+	// with a history. The probe does not ask again.
+	historyRefused bool
+
 	note      version // the note of steps 3 and 4, newest version
 	empty     version
 	cutOff    string // the path of the upload that is broken off
@@ -66,7 +70,7 @@ func init() { // a variable that refers to its own users needs this
 		{"Connect A with initial:true", "A1", (*prober).step1},
 		{"Connect B with initial:true", "B1", (*prober).step2},
 		{"A uploads a 1 KB note", "", (*prober).step3},
-		{"A uploads a new version, B pulls the old uid, history of the note", "", (*prober).step4},
+		{"A uploads a new version, B pulls the old uid, history of the note", "one more A or B for each of the two requests that the server answers by closing the connection", (*prober).step4},
 		{"A uploads an empty note, B pulls it", "", (*prober).step5},
 		{"A uploads 5 MiB; while B pulls it, A uploads a 1 KB note", "", (*prober).step6},
 		{"B pulls a uid that does not exist", "B2, only if the server closes B1 after the error", (*prober).step7},
@@ -80,7 +84,10 @@ func init() { // a variable that refers to its own users needs this
 	}
 }
 
-// maxConnections is what the steps use if B has to connect again in step 7.
+// maxConnections is what the steps use if B has to connect again in step 7. If the
+// server also closes the connection after the history request and after the pull of
+// the old uid of step 4, they use all 8 that the limit allows, and step 14 has to
+// do without a new listing.
 const maxConnections = 7
 
 func plan(idle time.Duration) string {
@@ -103,8 +110,10 @@ Hard limits: %d connections, %d messages sent, %d MiB of file bodies uploaded,
 
 The probe works only on a vault called exactly %q, and changes only paths that
 start with %q. It ends at the first error reply, closed connection or missing
-reply that the step is not about. It never retries, and does not clean up after that:
-use "ob1-probe cleanup".
+reply that the step is not about. A refusal of the pull of an old uid, of a history
+request (it then sends no more of those) or of the pull of step 7 is a finding and
+does not end it. It never retries, and does not clean up after that: use
+"ob1-probe cleanup".
 `, maxConnections-1, maxConnections, idle, l.Connections, l.Messages, l.UploadBytes/mib, l.Duration, VaultName, PathPrefix)
 	return out.String()
 }
@@ -227,7 +236,7 @@ func (p *prober) removeFromA(name string, path string, folder bool, v version) {
 
 func (p *prober) recordPull(q string, name string, d downloaded, want []byte) {
 	p.fact(q, name+": reply", d.reply)
-	if d.reply.isError() || d.reply.message["deleted"] == true {
+	if d.reply.refused() || d.reply.message["deleted"] == true {
 		return
 	}
 	p.fact(qPull, name+": bytes received", d.received)
@@ -239,9 +248,45 @@ func (p *prober) recordPull(q string, name string, d downloaded, want []byte) {
 	p.fact(q, name+": the body is the expected one", bytes.Equal(d.body, want))
 }
 
-func (p *prober) recordHistory(q string, name string, c *conn, path string) {
-	reply := c.history(path)
+// attempt sends a request that the server may refuse: that is a finding and does
+// not end the run. request returns the reply. After a refusal a ping shows whether
+// the connection still works. attempt returns the connection to go on with, which
+// is a new one if the server closed this one. role is the letter of the connection,
+// and name starts the facts.
+func (p *prober) attempt(c *conn, role string, q string, name string, request func() *frame) (*conn, *frame) {
+	c.set(func(c *conn) { c.mayRefuse, c.mayClose = true, true })
+	reply := request()
+	if reply.refused() {
+		outcome, err := c.ping()
+		p.fact(q, name+"a ping after it on the same connection", outcome)
+		if err != nil {
+			p.stop(err)
+		}
+	}
+	c.set(func(c *conn) { c.mayRefuse, c.mayClose = false, false })
+	if _, closed := c.isClosed(); !closed {
+		return c, reply
+	}
+	next := p.connect(role, c.cursor, false)
+	p.fact(q, name+"connected again as "+next.label+", events replayed", next.replay)
+	return next, reply
+}
+
+// recordHistory asks A for the history of a path. The format of the request is a
+// guess, so a refusal does not end the run, and the probe then does not ask again.
+func (p *prober) recordHistory(q string, name string, path string) {
+	s := &p.script
+	if s.historyRefused {
+		p.fact(q, name, "not asked, the server refused the first history request")
+		return
+	}
+	var reply *frame
+	s.a, reply = p.attempt(s.a, "A", q, name+": ", func() *frame { return s.a.history(path) })
 	p.fact(q, name+": reply", reply)
+	if reply.refused() {
+		s.historyRefused = true
+		return
+	}
 	if items, ok := reply.message["items"].([]any); ok {
 		p.fact(qHistory, name+": number of items", len(items))
 	}
@@ -296,12 +341,17 @@ func (p *prober) step4() {
 	} else {
 		p.fact(qCursor, "the new version has a new uid", newUID != oldUID)
 	}
-	p.recordHistory(qRenameAPI, "history of the note", s.a, s.note.path)
+	p.recordHistory(qRenameAPI, "history of the note", s.note.path)
 	if oldUID == 0 {
 		p.fact(qReplay, "pull of the old uid", "skipped, the uid is not known")
 		return
 	}
-	p.recordPull(qReplay, "pull of the old uid", s.b.pull(oldUID), old)
+	var d downloaded
+	s.b, _ = p.attempt(s.b, "B", qReplay, "pull of the old uid: ", func() *frame {
+		d = s.b.pull(oldUID)
+		return d.reply
+	})
+	p.recordPull(qReplay, "pull of the old uid", d, old)
 }
 
 func (p *prober) step5() {
@@ -373,22 +423,14 @@ func (p *prober) step7() {
 	p.mu.Lock()
 	uid := p.highest + 1_000_000_000
 	p.mu.Unlock()
-	b := s.b
-	b.set(func(c *conn) { c.mayRefuse, c.mayClose = true, true })
-	d := b.pull(uid)
 	p.fact(qPull, "uid asked for", uid)
-	p.fact(qPull, "reply", d.reply)
-	p.fact(qPull, "it is an error reply", d.reply.isError())
-	outcome, err := b.ping()
-	p.fact(qPull, "a ping after it on the same connection", outcome)
-	if err != nil {
-		p.stop(err)
-	}
-	b.set(func(c *conn) { c.mayRefuse, c.mayClose = false, false })
-	if _, closed := b.isClosed(); closed {
-		s.b = p.connect("B", b.cursor, false)
-		p.fact(qPull, "connected again as "+s.b.label+", events replayed", s.b.replay)
-	}
+	var d downloaded
+	s.b, _ = p.attempt(s.b, "B", qPull, "", func() *frame {
+		d = s.b.pull(uid)
+		p.fact(qPull, "reply", d.reply)
+		p.fact(qPull, "it is an error reply", d.reply.isError())
+		return d.reply
+	})
 }
 
 func (p *prober) step8() {
@@ -478,8 +520,8 @@ func (p *prober) step10() {
 	p.fact(qRename, "the server deletes the old path by itself, seen by A", s.a.event(w.fromAt, s.source.path, true))
 	p.fact(qRename, "the server deletes the old path by itself, seen by B", s.b.event(w.atBy, s.source.path, true))
 	p.fact(qRename, "paths in the folder according to the events", p.existing(s.folder+"/"))
-	p.recordHistory(qRenameAPI, "history of the old path", s.a, s.source.path)
-	p.recordHistory(qRenameAPI, "history of the new path", s.a, s.target.path)
+	p.recordHistory(qRenameAPI, "history of the old path", s.source.path)
+	p.recordHistory(qRenameAPI, "history of the new path", s.target.path)
 }
 
 func (p *prober) pingA() {
@@ -513,8 +555,8 @@ func (p *prober) step11() {
 		p.removeFromA("delete of the old path", s.source.path, false, s.source)
 	}
 	p.fact(qRename, "paths in the folder according to the events", p.existing(s.folder+"/"))
-	p.recordHistory(qRenameAPI, "history of the new path", s.a, s.target.path)
-	p.recordHistory(qRenameAPI, "history of the old path", s.a, s.source.path)
+	p.recordHistory(qRenameAPI, "history of the new path", s.target.path)
+	p.recordHistory(qRenameAPI, "history of the old path", s.source.path)
 }
 
 func (p *prober) step12() {

@@ -61,6 +61,8 @@ go build -o ob1-probe ./cmd/ob1-probe
 - It opens at most 7 connections. The limits in the code are 8 connections, 150
   messages, 12 MiB of file bodies and 25 minutes.
 - It stops at the first error reply, except in step 7 and during the silence of step 13.
+  A refused pull of the old uid in step 4 and a refused `history` request are recorded
+  too, and the run goes on; after a refused `history` it sends no more of those.
   It then exits with status 1, lists what probably still exists, and sends nothing more.
   Read the report before running `cleanup`, which deletes everything in the vault that
   starts with `ob1-probe-`.

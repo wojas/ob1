@@ -55,6 +55,9 @@ type frame struct {
 	push    *remotelist.Push // of a push event
 	// unreadable is set if the path of the event cannot be decrypted.
 	unreadable bool
+	// none marks the place of a reply that did not come, because the server closed
+	// the connection where it was allowed to.
+	none bool
 }
 
 func (f *frame) isReply() bool {
@@ -398,9 +401,23 @@ func (c *conn) since(mark int) []*frame {
 	return append([]*frame{}, c.frames[mark:]...)
 }
 
+// reply waits for the reply to a request. Where the server may close the
+// connection, and does so without a reply, it returns a frame that says so.
 func (c *conn) reply(mark int, what string) *frame {
+	if f := c.maybe(mark, c.p.pace.Reply, (*frame).isReply); f != nil {
+		return f
+	}
+	c.p.mu.Lock()
+	reason, allowed, at := c.closed, c.mayClose, len(c.frames)
+	c.p.mu.Unlock()
+	if reason != "" && allowed {
+		return &frame{index: at, none: true, shown: "no reply, the connection was closed " + reason}
+	}
 	return c.await(mark, "a reply to "+what, (*frame).isReply)
 }
+
+// refused reports whether the server did not do what a request asked for.
+func (f *frame) refused() bool { return f.none || f.isError() }
 
 // await waits for a frame that has to come. If it does not, the run ends.
 func (c *conn) await(mark int, what string, match func(*frame) bool) *frame {
@@ -566,7 +583,7 @@ func (c *conn) pull(uid int64) downloaded {
 // finishPull waits for all pieces that the reply to a pull announces.
 func (c *conn) finishPull(mark int, reply *frame) downloaded {
 	result := downloaded{reply: reply}
-	if reply.isError() || reply.message["deleted"] == true {
+	if reply.refused() || reply.message["deleted"] == true {
 		return result
 	}
 	var encrypted []byte

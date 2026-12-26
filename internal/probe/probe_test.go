@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,6 +120,64 @@ func TestRunAllSteps(t *testing.T) {
 
 // Servers that differ from the test server in what the probe wants to find out.
 func TestRunRecordsOtherBehavior(t *testing.T) {
+	t.Run("history refused", func(t *testing.T) {
+		server := newServer(t, testserver.Options{})
+		var asked atomic.Int32
+		server.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+			if ev.Op == "history" {
+				asked.Add(1)
+				fault.Reply = `{"err":"Bad request (last)"}`
+			}
+			return fault
+		})
+		opts, _ := newOptions(server)
+		report, err := run(t.Context(), opts)
+		must(t, err)
+		if got := asked.Load(); got != 1 {
+			t.Errorf("%d history requests, want 1", got)
+		}
+		if got := fact(t, report, 4, "history of the note: a ping after it on the same connection"); got != "pong" {
+			t.Errorf("ping after the refusal: %v", got)
+		}
+		if got, _ := fact(t, report, 11, "history of the new path").(string); !strings.HasPrefix(got, "not asked") {
+			t.Errorf("second history request: %v", got)
+		}
+		if report.Totals.Connections != maxConnections {
+			t.Errorf("%d connections", report.Totals.Connections)
+		}
+	})
+
+	t.Run("connection closed after history and after the pull of an old uid", func(t *testing.T) {
+		server := newServer(t, testserver.Options{})
+		server.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+			switch {
+			case ev.Op == "history":
+				fault.Drop = true
+			case ev.Op == "pull" && strings.HasSuffix(ev.Path, "-note.md"):
+				fault.Reply = `{"err":"gone"}`
+			}
+			return fault
+		})
+		opts, _ := newOptions(server)
+		report, err := run(t.Context(), opts)
+		must(t, err)
+		if got, _ := fact(t, report, 4, "history of the note: reply").(string); !strings.HasPrefix(got, "no reply, the connection was closed") {
+			t.Errorf("history reply: %v", got)
+		}
+		if got := fact(t, report, 4, "history of the note: connected again as A2, events replayed"); got == nil {
+			t.Error("A did not connect again")
+		}
+		body, err := encodeJSON(fact(t, report, 4, "pull of the old uid: reply"))
+		if must(t, err); string(body) != `{"err":"gone"}` {
+			t.Errorf("pull reply %s", body)
+		}
+		// The test server closes B after the error of step 7, so this run needs
+		// every connection of the limit but the last.
+		if report.Totals.Connections != maxConnections+1 {
+			t.Errorf("%d connections", report.Totals.Connections)
+		}
+	})
+
 	t.Run("no echo, open after an error, rename with a body", func(t *testing.T) {
 		server := newServer(t, testserver.Options{})
 		server.SetEcho(false)
