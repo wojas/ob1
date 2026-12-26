@@ -250,7 +250,7 @@ Other dot paths, such as `.obsidian/plugins/x/main.js`, can be read and written:
 agents need them to inspect and fix plugins and styles.
 
 Folders may be listed, but this API does not support folder writes, folder
-deletes, or renames.
+deletes, or folder renames.
 
 ## Endpoints
 
@@ -405,7 +405,7 @@ Writes raw request bytes as a vault file.
 - If the server has stored the file but the local copy could not be written, the
   response also has `"mirror": "pending"`. The API repairs the copy by itself.
 
-The following applies to `PUT` and `DELETE`:
+The following applies to all requests that change something:
 
 - `503 Service Unavailable` with `Retry-After`: not connected, not up to date yet,
   or another write takes too long. The file was not changed. Missing parent
@@ -414,8 +414,9 @@ The following applies to `PUT` and `DELETE`:
 - `502 Bad Gateway` (connection lost, or an unknown reply) and `504 Gateway Timeout`
   (no reply): the write was sent and may or may not be stored. The mirror shows
   the truth after the reconnect.
-- `413 Content Too Large`, `PUT` only: the encrypted file is larger than the
+- `413 Content Too Large`: the encrypted file is larger than the
   `perFileMax` of the server, or 199 MiB if it did not send one. Nothing was sent.
+  Also for an append or rename.
 - `500 Internal Server Error`: the server refused the change.
 
 Example:
@@ -440,6 +441,89 @@ Deletes a vault file.
 - Missing files return `404`.
 - Folder deletes are rejected.
 - Successful deletes return `204 No Content`.
+
+### `POST /api/append/{path}`
+
+Adds the request body, which must be UTF-8 text and not empty, at the end of a file.
+
+- The text goes after the version that the server has at that moment. If the mirror does
+  not have that version yet, it is downloaded first.
+- A newline comes between the existing text and the new, unless the file is empty or
+  ends with one. `newline=none` leaves it out. Nothing is added after the new text.
+- A file that does not exist is created, with its parent folders. `must_exist=true`
+  returns `404` instead.
+- `If-Match` is optional. If it is there, it works as for `PUT`.
+- `409 Conflict`: the path is a folder, the file is not UTF-8 text, only a similar path
+  exists, or a problem with the key, see below.
+- If another device changes the file at the same time, the append starts again from the
+  new version, at most 5 times. After that it returns `503` with `Retry-After`, and
+  nothing was written.
+- The reply has the `ETag` of the new version and
+
+  ```json
+  {"ok": true, "path": "log.md", "etag": "abc123...", "size": 123, "created": false}
+  ```
+
+With the header `Idempotency-Key`, at most 200 printable ASCII characters, the same
+request can be sent again after `502`, `504` or a lost reply, and the text appears once:
+
+- If the text was stored, the reply is that of the first request, with
+  `"repeated": true`. The `ETag` is the one after the append, and can be old by now.
+- If the outcome was unknown, the API compares the file with what it was before and what
+  it would be. If another device has changed it since then, and the text is in it but was
+  not there before, that counts as stored. If the text is not in it, the reply is `409`,
+  because the text could have been stored and changed.
+- The same key with another path or text returns `409`.
+- The last 256 keys are kept in memory only. After a restart, a repeated request appends
+  the text again.
+
+### `POST /api/rename`
+
+Renames or moves a file.
+
+```http
+POST /api/rename
+If-Match: "abc123..."
+
+{"from": "inbox/idea.md", "to": "projects/idea.md"}
+```
+
+- `If-Match` is required and has the ETag of the source. It is missing: `428`. It does not
+  match: `412`.
+- Both paths are complete vault paths with the rules above. A path that starts or ends
+  with a slash returns `400`.
+- `409 Conflict`: the source is a folder, the target exists with other contents, a path
+  differs only in letter case or Unicode form from another existing file, or both are the
+  same path. A rename that changes only the letter case of the source is possible, on
+  every filesystem.
+- Missing parent folders of the target are created. Empty folders are not removed.
+- Links to the note in other notes are not changed.
+- The reply has the `ETag` of the file and
+
+  ```json
+  {"ok": true, "from": "inbox/idea.md", "to": "projects/idea.md", "etag": "abc123...", "size": 123}
+  ```
+
+The sync protocol has no atomic rename. The API sends a `push` for the target, with the
+hash of the body and with the source as `relatedpath`, uploads the body if the server asks
+for it, and then deletes the source. This is what the official client sends. Before the
+deletion it waits for a pong again, and checks that both files are still the same.
+**Whether the server continues the version history of the source under the new path is
+not known.** The worst case is that the history stays with the deleted source.
+
+If the rename stops after the first change, the error has the state of both paths:
+
+```json
+{"error": "the rename is not complete (...)", "hint": "...", "paths": {"inbox/idea.md": "exists", "projects/idea.md": "unknown"}}
+```
+
+- The values are `exists`, `missing` and `unknown`. One of the two always has the text.
+- `502`, `504`: the connection broke. `500`: the server refused the second change. The same
+  request completes the rename: a target with the contents of the source is taken for the
+  first half of an earlier rename, so only the source is deleted. If the source is gone
+  already and the target matches `If-Match`, nothing is left to do. Both replies have
+  `"resumed": true`.
+- `409`: another device changed one of the files in between. Both are kept.
 
 ### `GET /api/ripgrep?q=...`
 
@@ -508,6 +592,9 @@ A write goes over the connection that also delivers the changes of other devices
    sent, it closes the connection to cancel the upload and repeats the check.
 5. It reports success only after the acknowledgement of every piece.
 
+An append adds the text to the newest version, uses the same steps with that version in
+place of `If-Match`, and starts again if it is not the newest any more.
+
 If the client goes away while the write waits for its turn, for the connection or for the
 pong, nothing is sent, except for parent folders that were created already. From the
 first message of the upload on, the write runs to its end.
@@ -520,7 +607,7 @@ and cannot overwrite each other.
 
 ## Out Of Scope
 
-- Rename/move endpoints.
+- Renaming folders, and updating links after a rename.
 - Folder creation as a standalone API.
 - Folder deletion.
 - Agent-facing websocket or SSE update stream.

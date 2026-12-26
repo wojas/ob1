@@ -1,0 +1,311 @@
+package apiserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/wojas/ob1/internal/syncengine"
+)
+
+const (
+	maxBodySize = 64 << 20
+	maxKeySize  = 200
+)
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+	if err != nil {
+		return nil, errHTTP(http.StatusBadRequest, "read request body", "Send the raw file bytes as the request body; the maximum accepted size is 64 MiB.")
+	}
+	return body, nil
+}
+
+// writeStored reports a file that the server has stored. payload gets the fields
+// that all kinds of writes have.
+func writeStored(w http.ResponseWriter, result syncengine.PutResult, payload map[string]any) {
+	payload["ok"] = true
+	payload["etag"] = result.Hash
+	payload["size"] = result.Size
+	if result.MirrorPending {
+		payload["mirror"] = "pending"
+		payload["hint"] = "The file is stored in the vault. Do not send it again. GET and search show the previous version until the local copy is repaired, which happens automatically."
+	}
+	w.Header().Set("ETag", quoteETag(result.Hash))
+	w.Header().Set("X-Ob1-Path", escapePath(result.Path))
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
+		return
+	}
+	vaultPath, err := apiPath(r, "/api/append", false)
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	params := newParams(r, "newline", "must_exist")
+	opts := syncengine.AppendOptions{MustExist: params.bool("must_exist"), Key: r.Header.Get("Idempotency-Key")}
+	switch params.one("newline") {
+	case "", "auto":
+	case "none":
+		opts.NoNewline = true
+	default:
+		params.fail("newline must be auto or none", "Leave newline out to get a line break between the existing text and yours, or send newline=none.")
+	}
+	if params.err != nil {
+		writeHTTPError(w, params.err)
+		return
+	}
+	if len(opts.Key) > maxKeySize || strings.ContainsFunc(opts.Key, func(c rune) bool { return c < 0x20 || c > 0x7e }) {
+		writeError(w, http.StatusBadRequest, "invalid Idempotency-Key", "Send at most 200 printable ASCII characters, for example a UUID.")
+		return
+	}
+	text, err := readBody(w, r)
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if len(text) == 0 {
+		writeError(w, http.StatusBadRequest, "nothing to append", "Send the text to append as the raw request body.")
+		return
+	}
+	if !utf8.Valid(text) {
+		writeError(w, http.StatusBadRequest, "the text is not valid UTF-8", "Send the text in UTF-8, without any other encoding.")
+		return
+	}
+	result, err := s.manager.Append(r.Context(), vaultPath, text, opts, r.Header.Get("If-Match"))
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	payload := map[string]any{"path": result.Path, "created": result.Created}
+	if result.Repeated {
+		payload["repeated"] = true
+	}
+	writeStored(w, result.PutResult, payload)
+}
+
+func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "")
+		return
+	}
+	if params := newParams(r); params.err != nil {
+		writeHTTPError(w, params.err)
+		return
+	}
+	const usage = `Send JSON such as {"from": "old/path.md", "to": "new/path.md"} and the ETag of the source in If-Match.`
+	var request struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error(), usage)
+		return
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body: more than one JSON value", usage)
+		return
+	}
+	for name, value := range map[string]string{"from": request.From, "to": request.To} {
+		if value == "" {
+			writeError(w, http.StatusBadRequest, name+" is required", usage)
+			return
+		}
+		// Not cut off as in a URL: "archive/" most likely means the folder.
+		if strings.HasPrefix(value, "/") || strings.HasSuffix(value, "/") {
+			writeError(w, http.StatusBadRequest, name+" starts or ends with a slash", "Give the complete path of the file in the vault, including the file name, for example archive/note.md.")
+			return
+		}
+		if _, err := validateVaultPath(value, false); err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+	}
+	result, err := s.manager.Rename(r.Context(), request.From, request.To, r.Header.Get("If-Match"))
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	payload := map[string]any{"from": result.From, "to": result.Path}
+	if result.Resumed {
+		payload["resumed"] = true
+	}
+	writeStored(w, result.PutResult, payload)
+}
+
+// Append adds text to a file, see syncengine.Engine.Append. ifMatch is optional.
+func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opts syncengine.AppendOptions, ifMatch string) (syncengine.AppendResult, error) {
+	m.logAction("append_start", "path", vaultPath, "bytes", len(text), "has_key", opts.Key != "")
+	result, err := m.engine.Append(ctx, vaultPath, text, opts, func(current *syncengine.Version) error {
+		switch {
+		case strings.TrimSpace(ifMatch) == "":
+			return nil
+		case current == nil:
+			return errHTTP(http.StatusPreconditionFailed, "If-Match was sent but the file does not exist", "The note was deleted or renamed since you read it. Call GET /api/list to look for its new path. An append does not need If-Match; without it, the file is created unless you send must_exist=true.")
+		case !ifMatchContains(ifMatch, quoteETag(current.Hash)):
+			return errStale(current, "Refetch the file and decide whether your text still fits, then retry with the new ETag. An append does not need If-Match if the rest of the file does not matter.")
+		}
+		return nil
+	})
+	var unknown *syncengine.UnknownOutcomeError
+	switch {
+	case errors.Is(err, syncengine.ErrIsFolder):
+		err = errHTTP(http.StatusConflict, "path is a folder", "Choose a file path, for example "+vaultPath+"/note.md.")
+	case errors.Is(err, syncengine.ErrNotText):
+		err = errHTTP(http.StatusConflict, "file is not UTF-8 text", "Nothing was changed. Text can only be appended to a text file. To replace the file, use PUT with If-Match.")
+	case errors.Is(err, syncengine.ErrKeyReused):
+		err = errHTTP(http.StatusConflict, "the Idempotency-Key was used for another request", "Nothing was changed. Use a new key for each text, and the same key only to repeat exactly the same request.")
+	case errors.Is(err, syncengine.ErrUnresolved):
+		err = errHTTP(http.StatusConflict, err.Error(), "Nothing was changed now. GET the file and look for your text. If it is not there, append it again with a new Idempotency-Key.")
+	case errors.As(err, &unknown):
+		hint := "Wait about ten seconds for the API to reconnect, then GET the file and look for your text. Append it again only if it is not there. With an Idempotency-Key, you could just repeat the request."
+		if opts.Key != "" {
+			hint = "Wait about ten seconds for the API to reconnect, then send the same request with the same Idempotency-Key again. The text will not be appended twice."
+		}
+		status := http.StatusBadGateway
+		if unknown.Timeout {
+			status = http.StatusGatewayTimeout
+		}
+		err = errHTTP(status, unknown.Error(), hint)
+	}
+	if err != nil {
+		m.logger.Warn("api append failed", "path", vaultPath, "error", err)
+		m.logAction("append_error", "path", vaultPath, "error", err.Error())
+		return result, err
+	}
+	m.logger.Info("api append completed", "path", result.Path, "etag", result.Hash, "created", result.Created, "repeated", result.Repeated)
+	m.logAction("append_complete", "path", result.Path, "etag", result.Hash, "bytes", len(text), "created", result.Created, "repeated", result.Repeated, "mirror_pending", result.MirrorPending)
+	return result, nil
+}
+
+// Rename moves a file, see syncengine.Engine.Rename. ifMatch is for the source.
+func (m *Manager) Rename(ctx context.Context, from string, to string, ifMatch string) (syncengine.RenameResult, error) {
+	if strings.TrimSpace(ifMatch) == "" {
+		return syncengine.RenameResult{}, errHTTP(http.StatusPreconditionRequired, "If-Match is required for a rename", "GET the source first, then retry with its ETag in If-Match.")
+	}
+	m.logAction("rename_start", "from", from, "to", to)
+	result, err := m.engine.Rename(ctx, from, to, func(current *syncengine.Version) error {
+		if !ifMatchContains(ifMatch, quoteETag(current.Hash)) {
+			return errStale(current, "Refetch the source and only retry the rename if you still want it for the current version.")
+		}
+		return nil
+	})
+	var partial *syncengine.RenameError
+	switch {
+	case errors.As(err, &partial):
+	case errors.Is(err, syncengine.ErrIsFolder):
+		err = errHTTP(http.StatusConflict, "folder renames are not supported", "Nothing was changed. Rename the files in the folder one by one; GET /api/notes/"+escapePath(from)+" lists them. The empty folder remains.")
+	case errors.Is(err, syncengine.ErrTargetExists):
+		err = errHTTP(http.StatusConflict, "the target exists with other contents", "Nothing was changed. Choose another target. To replace the existing file, PUT the text there with its ETag and then DELETE the source.")
+	case errors.Is(err, syncengine.ErrSamePath):
+		err = errHTTP(http.StatusConflict, "source and target are the same path", "Nothing was changed. Accented letters in new names are always composed (NFC), so a rename to the decomposed form is not possible.")
+	}
+	if err != nil {
+		m.logger.Warn("api rename failed", "from", from, "to", to, "error", err)
+		m.logAction("rename_error", "from", from, "to", to, "error", err.Error())
+		return result, err
+	}
+	m.logger.Info("api rename completed", "from", from, "to", result.Path, "resumed", result.Resumed)
+	m.logAction("rename_complete", "from", from, "to", result.Path, "etag", result.Hash, "resumed", result.Resumed, "mirror_pending", result.MirrorPending)
+	return result, nil
+}
+
+// errRename says which files there are after a rename that stopped halfway.
+func errRename(partial *syncengine.RenameError) error {
+	out := httpError{
+		status:  http.StatusInternalServerError,
+		message: partial.Error(),
+		hint:    "Nothing is lost. Wait about ten seconds and send the same request with the same If-Match again: that completes the rename. The source is only deleted if the target has the same contents.",
+		extra: map[string]any{"paths": map[string]syncengine.Existence{
+			partial.From: partial.FromExists,
+			partial.To:   partial.ToExists,
+		}},
+	}
+	var (
+		unknown   *syncengine.UnknownOutcomeError
+		notReady  *syncengine.NotReadyError
+		contended *syncengine.ContendedError
+		stale     httpError
+	)
+	switch {
+	case errors.As(partial.Err, &unknown):
+		out.status = http.StatusBadGateway
+		if unknown.Timeout {
+			out.status = http.StatusGatewayTimeout
+		}
+	case errors.As(partial.Err, &notReady):
+		out.status = http.StatusBadGateway // 503 would mean that nothing was changed
+	case errors.As(partial.Err, &stale), errors.Is(partial.Err, syncengine.ErrTargetExists):
+		out.status = http.StatusConflict
+		out.hint = "Nothing is lost, but another device changed one of the two files during the rename, so both were kept. GET both and compare them. Delete the one that is not needed with its own ETag, after merging what is missing in the other."
+	case errors.As(partial.Err, &contended):
+		out.status = http.StatusConflict
+		out.hint = "Another device deleted the target during the rename, so the source was kept. Send the same request again if you still want the rename."
+	}
+	return out
+}
+
+// params reads the query parameters of a request, and remembers the first problem.
+// Unknown ones are refused: ignoring them would give a result that the caller does
+// not expect.
+type params struct {
+	values url.Values
+	err    error
+}
+
+func newParams(r *http.Request, allowed ...string) *params {
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	p := &params{values: values}
+	if err != nil {
+		p.fail("invalid query string", "Percent-encode the values of the parameters, for example with curl --get --data-urlencode.")
+	}
+	for _, name := range slices.Sorted(maps.Keys(values)) {
+		if !slices.Contains(allowed, name) {
+			hint := "This endpoint takes no parameters."
+			if len(allowed) != 0 {
+				hint = "The parameters are " + strings.Join(allowed, ", ") + "."
+			}
+			p.fail(fmt.Sprintf("unknown parameter %q", name), hint)
+		}
+	}
+	return p
+}
+
+func (p *params) fail(message string, hint string) {
+	if p.err == nil {
+		p.err = errHTTP(http.StatusBadRequest, message, hint)
+	}
+}
+
+// one returns the value of a parameter that may be given only once.
+func (p *params) one(name string) string {
+	if len(p.values[name]) > 1 {
+		p.fail(name+" is given more than once", "Send it once.")
+	}
+	return p.values.Get(name)
+}
+
+func (p *params) bool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(p.one(name))) {
+	case "", "false", "0", "no":
+		return false
+	case "true", "1", "yes":
+		return true
+	}
+	p.fail(name+" must be true or false", "Send "+name+"=true, or leave it out.")
+	return false
+}

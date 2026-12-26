@@ -171,3 +171,24 @@ documentation and observed traffic.
   day. `pull`, `get`, `list` and the like fail.
 - Why this matters: with one permanently unreadable entry, deletions that a resume does
   not deliver stay invisible, and each reconnect replays a bit more. The status shows it.
+
+11. Renames through the API
+- Context: `POST /api/rename` sends what the official client sends for a rename: a `push`
+  of the new path with `relatedpath`, hash, encrypted `size` and `pieces`, the body if the
+  reply is not `ok`, and then a delete of the old path. See also 2026-03-09, 1 to 3.
+- Unclear: whether the version history of the old path is then available under the new
+  one, on the server and in the apps; whether the server deletes the old path by itself;
+  what other devices do between the two messages; and whether a case-only rename works on
+  devices with a filesystem that ignores letter case.
+- Current client behavior: the API works with either answer to the second question. The
+  specification, the agent guide and `GET /api` say that the history may stay behind.
+- Why this matters: an agent that tidies up a vault could cut many notes off from their
+  history. To be tested with a separate vault before agents may rename in a real one.
+
+12. An append with an unknown outcome
+- Context: after a lost connection, the API finds out from the contents of the file
+  whether an append was stored.
+- Unclear: whether the server can still store an upload of a closed connection after it
+  has answered on a new one.
+- Current client behavior: it assumes that it cannot. The same goes for a `PUT`.
+- Why this matters: otherwise a repeated append could put the text into the file twice.

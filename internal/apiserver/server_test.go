@@ -21,7 +21,10 @@ import (
 	"github.com/wojas/ob1/internal/vaultstore"
 )
 
-const testAPIToken = "api-test-token"
+const (
+	testAPIToken = "api-test-token"
+	testTimeout  = 10 * time.Second
+)
 
 type apiHarness struct {
 	t          *testing.T
@@ -494,4 +497,11 @@ func readOnlyActionLog(t *testing.T, root string) string {
 		t.Fatalf("read action log: %v", err)
 	}
 	return string(body)
+}
+
+func requireNoError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -51,6 +52,7 @@ type httpError struct {
 	message    string
 	hint       string
 	retryAfter time.Duration
+	extra      map[string]any // more fields for the reply
 }
 
 type statusRecorder struct {
@@ -147,6 +149,10 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleList(w, r)
 	case r.URL.Path == "/api/ripgrep":
 		s.handleRipgrep(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/append/"):
+		s.handleAppend(w, r)
+	case r.URL.Path == "/api/rename":
+		s.handleRename(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "not found", "")
 	}
@@ -192,9 +198,9 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "unsupported If-None-Match", "Send If-None-Match: * without If-Match to create a file only if it does not exist, or If-Match with an ETag to update an existing file.")
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024*1024))
+		body, err := readBody(w, r)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "read request body", "Send the raw file bytes as the request body; the maximum accepted size is 64 MiB.")
+			writeHTTPError(w, err)
 			return
 		}
 		result, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*")
@@ -202,17 +208,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, err)
 			return
 		}
-		payload := map[string]any{
-			"ok":   true,
-			"path": result.Path,
-			"etag": result.Hash,
-		}
-		if result.MirrorPending {
-			payload["mirror"] = "pending"
-			payload["hint"] = "The file is stored in the vault. Do not send it again. GET and search show the previous version until the local copy is repaired, which happens automatically."
-		}
-		w.Header().Set("ETag", quoteETag(result.Hash))
-		writeJSON(w, http.StatusOK, payload)
+		writeStored(w, result, map[string]any{"path": result.Path})
 	case http.MethodDelete:
 		if vaultPath == "" {
 			writeError(w, http.StatusBadRequest, "file path is required", "Use /api/notes/<vault-relative-file-path> for DELETE.")
@@ -398,6 +394,8 @@ const authRejectedHint = "The sync server does not accept the account token of t
 // their own.
 func fromEngine(err error) error {
 	var (
+		renaming    *syncengine.RenameError
+		contended   *syncengine.ContendedError
 		otherName   *syncengine.OtherNameError
 		parent      *syncengine.ParentIsFileError
 		tooLarge    *syncengine.TooLargeError
@@ -407,6 +405,15 @@ func fromEngine(err error) error {
 		initial     *syncengine.InitialSyncError
 	)
 	switch {
+	case errors.As(err, &renaming): // before all others, because it can contain one
+		return errRename(renaming)
+	case errors.As(err, &contended):
+		return httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    contended.Error(),
+			hint:       "Nothing was changed. Somebody is editing the file. Wait for the time in Retry-After and send the same request again.",
+			retryAfter: 5 * time.Second,
+		}
 	case errors.As(err, &otherName):
 		return errHTTP(http.StatusConflict, otherName.Error(), "Nothing was changed. If you mean the existing one, GET /api/notes/"+escapePath(otherName.Existing)+" and use exactly that path, with its ETag. If not, choose a name that differs in more than letter case or accents.")
 	case errors.As(err, &parent):
@@ -472,7 +479,7 @@ func writeHTTPError(w http.ResponseWriter, err error) {
 		if httpErr.retryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(httpErr.retryAfter.Seconds()))))
 		}
-		writeError(w, httpErr.status, httpErr.message, httpErr.hint)
+		writeErrorWith(w, httpErr.status, httpErr.message, httpErr.hint, httpErr.extra)
 		return
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -483,9 +490,14 @@ func writeHTTPError(w http.ResponseWriter, err error) {
 }
 
 func writeError(w http.ResponseWriter, status int, message string, hint string) {
+	writeErrorWith(w, status, message, hint, nil)
+}
+
+func writeErrorWith(w http.ResponseWriter, status int, message string, hint string, extra map[string]any) {
 	payload := map[string]any{
 		"error": strings.TrimSpace(message),
 	}
+	maps.Copy(payload, extra)
 	if strings.TrimSpace(hint) != "" {
 		payload["hint"] = strings.TrimSpace(hint)
 	} else if defaultHint := defaultErrorHint(status); defaultHint != "" {
@@ -499,7 +511,7 @@ func defaultErrorHint(status int) string {
 	case http.StatusUnauthorized:
 		return "Get the bearer token from the API operator or configured environment and send Authorization: Bearer <token> on every /api request. Never read or modify .ob1/ state directly."
 	case http.StatusMethodNotAllowed:
-		return "Use GET for /api, /api/status, /api/notes, /api/list, and /api/ripgrep; use PUT or DELETE only with /api/notes/<path>."
+		return "Use GET for /api, /api/status, /api/notes, /api/list, and /api/ripgrep; use PUT or DELETE only with /api/notes/<path>, and POST only with /api/append/<path> and /api/rename."
 	case http.StatusNotFound:
 		return "Call GET /api/list to discover valid vault paths."
 	default:
