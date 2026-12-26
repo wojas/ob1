@@ -119,8 +119,8 @@ full remote listing.
   `Retry-After` until it is back. Before the very first sync, reads return `503` too.
 - `GET /api/status` and the headers `X-Ob1-Sync-State` and `X-Ob1-Last-Sync` on every
   reply tell how current the mirror is: `live`, `syncing`, `offline`, `stale` (no sync
-  for longer than `--stale-after`, 2 minutes), or `auth_rejected` (run `ob1 login` and
-  restart).
+  for longer than `--stale-after`, 2 minutes), `mirror_error` (nothing can be stored in
+  the mirror), or `auth_rejected` (run `ob1 login` and restart).
 - With `--mirror <dir>`, the mirror is in a visible folder with read-only files, which
   agents may read directly. The folder must be empty or not exist the first time, and
   must be outside of the vault directory. To move it later, stop the API, move the
@@ -131,7 +131,8 @@ full remote listing.
   that directory is uploaded or deleted; clean it up yourself.
 - A file that cannot be downloaded does not stop the others. `GET` returns its
   previous version, or `503` if there is none, and the download is retried after
-  1 minute, doubling to 1 hour.
+  1 minute, doubling to 1 hour. While the mirror takes no files, because its disk is full
+  or not writable, nothing is downloaded, and only a local test is repeated.
 - Before each write, the API waits until it has every change that the sync server
   sent earlier, and then checks the ETag. The sync protocol has no conditional
   upload, so a change that another device makes during the last round trip of a

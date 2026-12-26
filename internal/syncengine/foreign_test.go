@@ -323,6 +323,37 @@ func TestCorruptIndexKeepsTheMirror(t *testing.T) {
 	h.requireRejected(map[string]string{})
 }
 
+// Somebody can put back a file that was removed.
+func TestScanTakesOverTheCurrentVersion(t *testing.T) {
+	h := newVisibleHarness(t, map[string]string{"dir/a.md": "a", "b.md": "b"}, func(cfg *Config) {
+		cfg.ScanInterval, cfg.FileRetryMin, cfg.FileRetryMax = time.Hour, time.Hour, time.Hour
+	})
+	h.server.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+		if ev.Op == "pull" {
+			fault.Reply = `{"err":"boom"}`
+		}
+		return fault
+	})
+	must(t, os.Remove(h.file("dir/a.md")))
+	must(t, os.Remove(h.file("b.md")))
+	h.engine.scan()
+	if got := h.engine.Status().ForeignCount; got != 2 {
+		t.Fatalf("%d foreign changes", got)
+	}
+	h.eventually("both are missing", func() bool { return h.engine.Status().Unavailable.Count == 2 })
+	h.tamper("dir/a.md", "a")
+	h.tamper("b.md", "other")
+	h.engine.scan()
+	h.server.SetHook(nil)
+	if h.read("dir/a.md") != "a" {
+		t.Fatal("the file was not taken over")
+	}
+	h.requireRejected(map[string]string{"b.md": "other"})
+	if info, err := os.Stat(h.file("dir/a.md")); err != nil || info.Mode().Perm() != visibleFilePerm {
+		t.Fatalf("mode: %v, %v", info, err)
+	}
+}
+
 // Moving to another filesystem means copying and deleting.
 func TestMoveAsideToAnotherFilesystem(t *testing.T) {
 	h := newVisibleHarness(t, map[string]string{"a.md": "a"}, func(cfg *Config) { cfg.ScanInterval = time.Hour })

@@ -63,7 +63,11 @@ type MirrorReport struct {
 	Path string `json:"path"`
 	// Readable says that agents may read the files at Path directly. Nobody may
 	// ever change them.
-	Readable    bool          `json:"readable"`
+	Readable bool `json:"readable"`
+	// Error says why the mirror takes no files at all, and RetryAt when that is
+	// tested again. Until then, nothing is downloaded.
+	Error       string        `json:"error,omitempty"`
+	RetryAt     time.Time     `json:"retry_at,omitzero"`
 	Files       int           `json:"files"`
 	Folders     int           `json:"folders"`
 	Pending     ProblemReport `json:"pending"`
@@ -123,6 +127,8 @@ func (m *Manager) Report() StatusReport {
 		Mirror: MirrorReport{
 			Path:        m.engine.FilesDir(),
 			Readable:    m.config.MirrorDir != "",
+			Error:       status.MirrorError,
+			RetryAt:     status.MirrorRetryAt.UTC(),
 			Files:       status.Files,
 			Folders:     status.Folders,
 			Pending:     problemReport(status.Pending),

@@ -53,6 +53,7 @@ Every reply has `X-Ob1-Sync-State`, and `X-Ob1-Last-Sync` with the time of the l
 | `live` | Up to date. |
 | `syncing`, `offline` | A recent change can be missing. Reading works. Writing can return `503`. |
 | `stale` | No sync for minutes or longer. Reading works; tell the user when age matters. No writing. |
+| `mirror_error` | The copy cannot be updated, for example because the disk is full. Reading returns old texts. Tell the operator, and do not write until it is solved. |
 | `auth_rejected` | Tell the operator to run `ob1 login` and restart the API. Do not keep trying to write. |
 
 If `mirror.readable` in `GET /api/status` is `true`, you may also read the files in the

@@ -1,6 +1,7 @@
 package syncengine
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -48,7 +49,7 @@ type mirror struct {
 	lock     *filelock.Lock
 
 	// For tests.
-	writeError func() error
+	writeError func(size int64) error // for creating a file of a size
 	rename     func(from, to string) error
 }
 
@@ -193,11 +194,6 @@ func (m *mirror) hash(vaultPath string, side bool, info os.FileInfo) (string, er
 // write stores a copy atomically, in place of the file with that name. The result
 // is its modification time for localCopy.
 func (m *mirror) write(vaultPath string, side bool, body []byte) (modified int64, err error) {
-	if m.writeError != nil {
-		if err := m.writeError(); err != nil {
-			return 0, err
-		}
-	}
 	root, name := m.locate(vaultPath, side)
 	if dir := path.Dir(name); dir != "." {
 		if err := root.MkdirAll(dir, m.dirPerm()); err != nil {
@@ -214,7 +210,7 @@ func (m *mirror) write(vaultPath string, side bool, body []byte) (modified int64
 
 	temp := tempName("tmp")
 	perm := m.filePerm()
-	file, err := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	file, err := m.create(root, temp, perm, int64(len(body)))
 	if err != nil {
 		return 0, err
 	}
@@ -237,6 +233,80 @@ func (m *mirror) write(vaultPath string, side bool, body []byte) (modified int64
 		return 0, err
 	}
 	return info.ModTime().UnixNano(), nil
+}
+
+func (m *mirror) create(root *os.Root, name string, perm os.FileMode, size int64) (*os.File, error) {
+	if m.writeError != nil {
+		if err := m.writeError(size); err != nil {
+			return nil, err
+		}
+	}
+	return root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+}
+
+// probe does everything that write needs to be able to do for a path, with a
+// temporary file of the given size. It creates no folders.
+func (m *mirror) probe(vaultPath string, side bool, size int64) (err error) {
+	if !side {
+		if err := m.reopen(); err != nil {
+			return err
+		}
+	}
+	root, name := m.locate(vaultPath, side)
+	dir, inside := ".", true // the deepest folder that exists
+	if name != "" {
+		for _, part := range strings.Split(name, "/") {
+			here := path.Join(dir, part)
+			info, err := root.Lstat(here) // also fails for a name that is too long
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			if inside = inside && err == nil && info.IsDir(); !inside {
+				continue
+			}
+			dir = here
+			if m.visible && !side {
+				if err := m.setPerm(dir, visibleDirPerm); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	temp, target := tempName("probe"), path.Join(dir, tempName("probe"))
+	file, err := m.create(root, temp, filePerm, size)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = root.Remove(temp)
+			_ = root.Remove(target)
+		}
+	}()
+	block := bytes.Repeat([]byte{'.'}, 64<<10)
+	for left := size; left > 0 && err == nil; left -= int64(len(block)) {
+		_, err = file.Write(block[:min(left, int64(len(block)))])
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = root.Rename(temp, target)
+	}
+	if err == nil {
+		err = root.Remove(target)
+	}
+	return err
+}
+
+// probeAll finds out if both directories take files at all.
+func (m *mirror) probeAll() error {
+	const size = 64 << 10
+	if err := m.probe("", false, size); err != nil {
+		return err
+	}
+	return m.probe("", true, size)
 }
 
 func (m *mirror) setPerm(name string, perm os.FileMode) error {

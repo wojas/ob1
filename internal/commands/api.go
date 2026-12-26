@@ -91,6 +91,9 @@ the last sync. GET /api/status has the same state and all details:
   syncing        connecting, catching up, or downloading files
   offline        no connection, but the last sync was not long ago
   stale          not connected and up to date for longer than --stale-after
+  mirror_error   connected, but nothing can be stored in the mirror, for example because
+                 the disk is full or not writable. Nothing is downloaded until a local
+                 test succeeds, after 1 minute, doubling to 1 hour
   auth_rejected  the sync server refuses the account token: run "ob1 login" and
                  restart the API; it retries after 1 minute, doubling to 1 hour
 

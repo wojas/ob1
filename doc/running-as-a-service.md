@@ -86,6 +86,7 @@ curl -s -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" $OB1_SAFE_NOTES_URL/api
 | `syncing` | Connecting, catching up or downloading. | Wait. |
 | `offline` | No connection, for less than `--stale-after`. | Wait. |
 | `stale` | The last sync is longer ago than `--stale-after` (2 minutes). | Look at `sync.last_error`. |
+| `mirror_error` | Nothing can be stored in the mirror, because its disk is full or not writable. | Read `mirror.error` and solve that. ob1 goes on by itself after its next test, see `mirror.retry_at`, or after a restart. |
 | `auth_rejected` | The sync server refuses the account token. | Read `sync.last_error`, run `ob1 login`, restart the service. |
 
 Also look at `mirror.unavailable` (files that cannot be downloaded),

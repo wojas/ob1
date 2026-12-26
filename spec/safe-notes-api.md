@@ -112,6 +112,8 @@ The mirror belongs to the API. Whatever it did not write there itself is a forei
 change. The API never uploads and never deletes it, but moves it to
 `.ob1/api-cache/rejected/<time>/<path>` and restores the version of the server.
 
+- An untracked file with the contents that the server has for its path is taken over
+  instead, if the mirror misses that file.
 - A scan looks for foreign changes at startup and every `--scan-interval`. A tracked
   file whose size or modification time is not the recorded one is hashed. If the hash
   differs too, it is moved aside (`changed`). An untracked file, or a folder without
@@ -204,7 +206,14 @@ Downloads:
 - A file that cannot be downloaded or stored is retried after 1 minute, doubling to
   1 hour, or as soon as it changes again. Nothing else waits for it, the start of
   the API included. A lost connection counts from the second time in a row.
-- While the local disk is full, one download at a time finds out if that changed.
+- Before each download, a small temporary file shows whether the mirror takes files in
+  that folder. If not, nothing is downloaded. After a file could not be stored, that
+  test has the size of the file.
+- If the mirror takes no files at all, because it is full, read-only or belongs to
+  another user, every download waits. The test is repeated after 1 minute, doubling to 1
+  hour, and only when it succeeds, the downloads continue. Until then, the state is
+  `mirror_error`, and `mirror.error` in the status says why. A problem with one file or
+  folder only stops the files that it is about.
 - A file that takes the name of a folder, or the reverse, replaces it. Folders
   without files are not created in the mirror.
 
@@ -271,9 +280,10 @@ nothing is missing, which happens about every 20 seconds. It survives a restart.
 | `syncing` | Connecting, catching up, or downloading files. |
 | `offline` | The connection failed, and the last sync was within `--stale-after`. |
 | `stale` | Not connected and caught up, and the last sync is longer ago than `--stale-after`. |
+| `mirror_error` | Connected, but nothing can be stored in the mirror, so it misses every change since then. Lasts until the operator solves that. Changes are still sent to the server. |
 | `auth_rejected` | The server refuses the account token. Lasts until the operator runs `ob1 login` and restarts the API. |
 
-The first line that applies counts, in the order `auth_rejected`, `live`, `syncing`
+The first line that applies counts, in the order `auth_rejected`, `mirror_error`, `live`, `syncing`
 while caught up, `stale`, `offline`, `syncing`.
 
 ### `GET /api/status`
@@ -339,6 +349,8 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
 - `last_error` and `next_attempt` are there while there is no connection.
 - `undecodable` is left out if there is none. Such entries do not change the state. `uids`
   has at most 20.
+- `mirror.error` and `mirror.retry_at` are there while the mirror takes no files at all, also
+  if the state is another one because there is no connection.
 - `readable` is true with `--mirror`. Agents must not touch `path` otherwise.
 - `search.available` is false if the API cannot find ripgrep, and `error` then says why.
 - `foreign_changes.count` is a total that survives restarts. `recent` has the last 20,

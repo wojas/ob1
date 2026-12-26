@@ -128,6 +128,11 @@ func (e *Engine) forget(ent *entry) {
 func (e *Engine) adopt(path string) bool {
 	e.mirrorMu.Lock()
 	defer e.mirrorMu.Unlock()
+	return e.takeOver(path)
+}
+
+// takeOver is adopt for a caller that holds mirrorMu.
+func (e *Engine) takeOver(path string) bool {
 	e.mu.Lock()
 	ent := e.state.entries[path]
 	if ent == nil {
@@ -155,6 +160,17 @@ func (e *Engine) adopt(path string) bool {
 	e.reportLocked(Change{Path: ent.path, Source: ent.source})
 	e.action("adopt_cache_file", "path", ent.path)
 	return true
+}
+
+// takeOverKey is takeOver for the file that belongs under a local name.
+func (e *Engine) takeOverKey(key string) bool {
+	e.mu.Lock()
+	owner := ""
+	if owners := e.state.files[key]; len(owners) != 0 {
+		owner = owners[0]
+	}
+	e.mu.Unlock()
+	return owner != "" && e.takeOver(owner)
 }
 
 func (e *Engine) scanLoop(ctx context.Context) {
@@ -217,7 +233,7 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 	// The slots only change with mirrorMu held. What does change is taken here.
 	copies := make(map[string]localCopy)
 	folders := make(map[string]bool)
-	files := make(map[string]bool)
+	files := make(map[string]string) // the exact name of the file that belongs there
 	e.mu.Lock()
 	for key, owner := range e.state.slots {
 		copies[key] = e.state.entries[owner].copy
@@ -225,8 +241,8 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 			folders[folder] = true
 		}
 	}
-	for key := range e.state.files {
-		files[key] = true
+	for key, owners := range e.state.files {
+		files[key] = path.Base(owners[0])
 	}
 	for folder := range e.state.below {
 		folders[folder] = true
@@ -257,7 +273,7 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 		key := e.mirror.rules.key(name)
 		has, tracked := copies[key]
 		kind := ForeignAdded
-		if tracked || files[key] {
+		if tracked || files[key] != "" {
 			kind = ForeignChanged
 		}
 		if item.IsDir() {
@@ -302,6 +318,9 @@ func (e *Engine) scanMirror(now time.Time) (map[ForeignKind]int, error) {
 				}
 				return nil
 			}
+		}
+		if !tracked && files[key] == path.Base(name) && info.Mode().IsRegular() && e.takeOverKey(key) {
+			return nil
 		}
 		found = append(found, finding{name, key, kind})
 		return nil

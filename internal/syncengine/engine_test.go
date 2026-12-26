@@ -76,7 +76,7 @@ func TestOwnWritesStayInTheMirror(t *testing.T) {
 			h := newHarness(t, map[string]string{"a.md": "0", "b.md": "0", "gone.md": "x"}, nil)
 			h.server.SetEcho(echo)
 			h.engine.mirrorMu.Lock()
-			h.engine.mirror.writeError = func() error { time.Sleep(5 * time.Millisecond); return nil } // let the echo win
+			h.engine.mirror.writeError = func(int64) error { time.Sleep(5 * time.Millisecond); return nil } // let the echo win
 			h.engine.mirrorMu.Unlock()
 			pulls := h.countOps("pull")
 			for i := 1; i <= 5; i++ {
@@ -397,17 +397,15 @@ func TestFileThatCannotBeDownloaded(t *testing.T) {
 	}
 }
 
-// With a full disk, one download shows that nothing can be stored. The others
-// must not be sent for nothing.
+// With a full disk, nothing can be stored, so nothing must be sent.
 func TestFullDisk(t *testing.T) {
 	h := newHarness(t, map[string]string{"a.md": "a"}, func(cfg *Config) {
-		cfg.FileRetryMin, cfg.FileRetryMax = 150*time.Millisecond, 150*time.Millisecond
+		cfg.FileRetryMin, cfg.FileRetryMax = 10*time.Millisecond, 20*time.Millisecond
 	})
-	var full atomic.Bool
-	full.Store(true)
+	var room atomic.Int64
 	h.engine.mirrorMu.Lock()
-	h.engine.mirror.writeError = func() error {
-		if full.Load() {
+	h.engine.mirror.writeError = func(size int64) error {
+		if size > room.Load() {
 			return syscall.ENOSPC
 		}
 		return nil
@@ -418,11 +416,103 @@ func TestFullDisk(t *testing.T) {
 		h.setRemote(fmt.Sprintf("%d.md", i), "x")
 	}
 	h.sync()
-	if status := h.engine.Status(); status.Unavailable.Count != 20 || pulls() != 1 {
-		t.Fatalf("%d downloads, unavailable %+v", pulls(), status.Unavailable)
+	time.Sleep(100 * time.Millisecond)
+	if status := h.engine.Status(); status.Unavailable.Count != 20 || pulls() != 0 || status.State != StateMirrorError || !strings.Contains(status.MirrorError, "space") || status.MirrorRetryAt.IsZero() {
+		t.Fatalf("%d downloads, status %+v", pulls(), status)
 	}
-	full.Store(false)
+
+	// Large files that do not fit are sent once, or not at all if a smaller one did
+	// not fit. The rest continues.
+	const size = 200_000
+	for _, name := range []string{"big1.md", "big2.md", "big3.md"} {
+		h.setRemote(name, strings.Repeat("x", size))
+	}
+	room.Store(size - 1)
+	h.eventually("the small files are there", func() bool { return h.engine.Status().Unavailable.Count == 3 && h.readOr("19.md", "") == "x" })
+	time.Sleep(100 * time.Millisecond)
+	if status := h.engine.Status(); pulls() != 21 || status.MirrorError != "" {
+		t.Fatalf("%d downloads, status %+v", pulls(), status)
+	}
+	h.eventually("live", func() bool { return h.engine.Status().State == StateLive })
+	room.Store(size)
 	h.eventually("everything is there", func() bool { return h.diff() == "" })
+	if pulls() != 24 {
+		t.Fatalf("%d downloads", pulls())
+	}
+}
+
+func TestMirrorThatCannotBeWritten(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("file modes do not stop root")
+	}
+	files := make(map[string]string)
+	for i := range 30 {
+		files[fmt.Sprintf("dir%d/%d.md", i%3, i)] = fmt.Sprint(i)
+	}
+	quick := func(cfg *Config) {
+		cfg.FileRetryMin, cfg.FileRetryMax = 5*time.Millisecond, 20*time.Millisecond
+	}
+
+	t.Run("all of it", func(t *testing.T) {
+		h := newVisibleHarness(t, files, quick)
+		pulls := h.countOps("pull")
+		dir := h.engine.FilesDir()
+		entries, err := os.ReadDir(dir)
+		must(t, err)
+		h.engine.mirrorMu.Lock() // no scan in between
+		for _, entry := range entries {
+			must(t, os.RemoveAll(filepath.Join(dir, entry.Name())))
+		}
+		must(t, os.Chmod(dir, 0o555))
+		h.engine.mirrorMu.Unlock()
+		defer os.Chmod(dir, 0o755)
+
+		h.eventually("it is reported", func() bool { return h.engine.Status().Unavailable.Count == len(files) })
+		h.put2("api.md", "new") // stored on the server
+		h.setRemote("dir1/new.md", "new")
+		time.Sleep(200 * time.Millisecond)
+		status := h.engine.Status()
+		if pulls() != 0 || status.State != StateMirrorError || !strings.Contains(status.MirrorError, "permission denied") {
+			t.Fatalf("%d downloads, status %+v", pulls(), status)
+		}
+		must(t, os.Chmod(dir, 0o755))
+		h.eventually("everything is there", func() bool { return h.diff() == "" })
+		h.eventually("live", func() bool { return h.engine.Status().State == StateLive })
+		if got := pulls(); got != len(files)+2 {
+			t.Fatalf("%d downloads", got)
+		}
+	})
+
+	// The mirror can be fine except for one folder, here because of a foreign folder
+	// that cannot be moved away.
+	t.Run("one folder", func(t *testing.T) {
+		h := newVisibleHarness(t, files, quick)
+		h.engine.mirrorMu.Lock()
+		h.engine.mirror.rename = func(string, string) error { return syscall.EPERM }
+		h.engine.mirrorMu.Unlock()
+		h.tamper("place", "in the way")
+		pulls := h.countOps("pull")
+		h.setRemote("place/a.md", "a")
+		h.setRemote("dir1/new.md", "new")
+		h.eventually("the other file is there", func() bool { return h.readOr("dir1/new.md", "") == "new" })
+		time.Sleep(200 * time.Millisecond)
+		status := h.engine.Status()
+		if pulls() != 2 || status.Unavailable.Count != 1 || status.MirrorError != "" {
+			t.Fatalf("%d downloads, status %+v", pulls(), status)
+		}
+		h.engine.mirrorMu.Lock()
+		h.engine.mirror.rename = os.Rename
+		h.engine.mirrorMu.Unlock()
+		h.eventually("everything is there", func() bool { return h.diff() == "" })
+	})
+}
+
+// put2 is put for a mirror that cannot be written.
+func (h *harness) put2(path string, body string) {
+	h.t.Helper()
+	if result, err := h.engine.Put(h.ctx, path, []byte(body), anything); err != nil || !result.MirrorPending {
+		h.t.Fatalf("put %s: %+v, %v", path, result, err)
+	}
 }
 
 func TestFilesAndFoldersThatSwapNames(t *testing.T) {

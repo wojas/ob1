@@ -24,6 +24,9 @@ const (
 	StateOffline State = "offline"
 	// StateStale: the last sync is longer ago than Config.StaleAfter.
 	StateStale State = "stale"
+	// StateMirrorError: connected, but the mirror takes no files, so it misses every
+	// change since that began.
+	StateMirrorError State = "mirror_error"
 	// StateAuthRejected: the server does not accept the account token. Only a new
 	// token helps.
 	StateAuthRejected State = "auth_rejected"
@@ -60,6 +63,11 @@ type Status struct {
 	RejectedDir  string    // where the files of those changes are kept
 	LastScan     time.Time // when the mirror was last checked for them
 	ScanError    string    // why that was not possible, or not completely
+
+	// MirrorError says why the mirror takes no files at all. Nothing is downloaded
+	// until a local test succeeds, the next one at MirrorRetryAt.
+	MirrorError   string
+	MirrorRetryAt time.Time
 
 	// AuthRejected is set while the server refuses the connection, most likely
 	// because of the account token.
@@ -115,6 +123,8 @@ func (e *Engine) stateLocked() State {
 	switch {
 	case e.refused:
 		return StateAuthRejected
+	case e.session != nil && e.mirrorErr != nil:
+		return StateMirrorError
 	case e.session != nil && e.complete && len(e.downloads) == 0 && !e.downloading:
 		return StateLive
 	case e.session != nil:
@@ -154,6 +164,9 @@ func (e *Engine) Status() Status {
 			NextAttempt: e.nextAttempt,
 			Exhausted:   e.exhausted,
 		},
+	}
+	if e.mirrorErr != nil {
+		status.MirrorError, status.MirrorRetryAt = e.mirrorErr.Error(), e.mirrorRetryAt
 	}
 	status.Undecodable.Count = len(e.undecoded)
 	if uids := slices.Sorted(maps.Keys(e.undecoded)); len(uids) != 0 {

@@ -51,9 +51,11 @@ type Engine struct {
 	downloading bool
 	failing     map[string]bool // paths with a problem that wait for a retry
 
-	diskProblem  error // why the filesystem takes no files at all
-	diskFailures int
-	diskRetryAt  time.Time
+	mirrorErr      error // why the mirror takes no files at all; see pauseLocked
+	mirrorFailures int
+	mirrorRetryAt  time.Time
+	blocked        map[string]bool // paths that wait for the mirror
+	noRoom         int64           // smallest file that did not fit on the disk; 0 if all did
 
 	// unclean says that the earlier run did not end with Close, or lost its index.
 	// Files in the mirror that are not in the index can then be its own, so the
@@ -113,6 +115,7 @@ func New(cfg Config) *Engine {
 		budget:     budget{max: cfg.MaxConnections, window: cfg.ConnectionWindow, file: filepath.Join(cfg.Dir, "connections.json")},
 		needFull:   true,
 		failing:    make(map[string]bool),
+		blocked:    make(map[string]bool),
 		undecoded:  make(map[int64]string),
 		appends:    appendRecords{byKey: make(map[string]*appendRecord)},
 		stopping:   make(chan struct{}),

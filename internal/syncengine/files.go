@@ -159,9 +159,13 @@ func (e *Engine) Available(bodies bool) error {
 	e.mu.Lock()
 	missing := !e.listed || bodies && !e.complete
 	downloading := e.session != nil
+	broken := e.mirrorErr
 	e.mu.Unlock()
 	if !missing {
 		return nil
+	}
+	if downloading && broken != nil {
+		return &InitialSyncError{NotReadyError{Reason: "the mirror cannot be written: " + broken.Error(), RetryAfter: time.Minute}}
 	}
 	if downloading {
 		return &InitialSyncError{NotReadyError{Reason: "downloading files", RetryAfter: 5 * time.Second}}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"syscall"
 	"time"
 
 	"github.com/wojas/ob1/internal/remotelist"
@@ -27,7 +26,21 @@ func (e *Engine) settleLocked(path string) {
 func (e *Engine) workLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		e.mu.Lock()
-		retry := e.retryLocked(time.Now())
+		now := time.Now()
+		retry := e.retryLocked(now)
+		test := false
+		if e.mirrorErr != nil {
+			for _, path := range e.downloads {
+				if ent := e.state.entries[path]; ent != nil {
+					ent.waiting = false
+					e.blockLocked(ent)
+				}
+			}
+			e.downloads = nil
+			wait := e.mirrorRetryAt.Sub(now)
+			test = wait <= 0 && len(e.settling) == 0
+			retry = min(retry, max(wait, 0))
+		}
 		var local, download string
 		s := e.session
 		switch {
@@ -43,9 +56,9 @@ func (e *Engine) workLoop(ctx context.Context) {
 			}
 		}
 		e.downloading = download != ""
-		e.busy = local != "" || e.downloading
+		e.busy = local != "" || test || e.downloading
 		if !e.busy {
-			if s != nil && !e.complete && e.idleLocked() {
+			if s != nil && !e.complete && e.idleLocked() && e.mirrorErr == nil {
 				e.complete, e.dirty = true, true
 				e.action("initial_sync_complete", "entries", len(e.state.entries))
 			}
@@ -56,6 +69,8 @@ func (e *Engine) workLoop(ctx context.Context) {
 		switch {
 		case local != "":
 			e.settle(local)
+		case test:
+			e.testMirror()
 		case download != "":
 			e.download(ctx, s, download)
 		default:
@@ -126,11 +141,13 @@ func (e *Engine) settle(path string) {
 		err = e.move(ent, side)
 	}
 
+	if err != nil {
+		e.mirrorFailed(ent, err)
+		return
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	switch {
-	case err != nil:
-		e.problemLocked(ent, fmt.Errorf("update mirror: %w", err))
 	case ent.outdated():
 		if !ent.waiting && (ent.problem == "" || !time.Now().Before(ent.retryAt)) {
 			ent.waiting = true
@@ -196,35 +213,42 @@ func (e *Engine) move(ent *entry, side bool) error {
 // result is for localCopy.modified. The caller holds mirrorMu.
 func (e *Engine) store(ent *entry, body []byte, side bool) (int64, error) {
 	if !side {
-		if err := e.mirror.reopen(); err != nil {
-			return 0, err
-		}
-		folder := e.mirror.isFolder(ent.path)
-		var blocking []*entry
-		e.mu.Lock()
-		for _, path := range e.state.inTheWay(ent, folder) {
-			blocking = append(blocking, e.state.entries[path])
-		}
-		e.mu.Unlock()
-		for _, other := range blocking {
-			var err error
-			if remote, _ := e.look(other); remote.isFile() {
-				err = e.move(other, true)
-			} else {
-				err = e.discard(other)
-			}
-			if err != nil {
-				return 0, fmt.Errorf("make room for %q: %w", other.path, err)
-			}
-			e.mu.Lock()
-			e.settleLocked(other.path)
-			e.mu.Unlock()
-		}
-		if err := e.makeWay(ent, vaultcrypto.PlaintextHash(body)); err != nil {
+		if err := e.makeRoom(ent, vaultcrypto.PlaintextHash(body)); err != nil {
 			return 0, err
 		}
 	}
 	return e.mirror.write(ent.path, side, body)
+}
+
+// makeRoom moves or removes everything that keeps ent from being stored under its
+// real name. hash is that of the new version, if it is known. The caller holds
+// mirrorMu.
+func (e *Engine) makeRoom(ent *entry, hash string) error {
+	if err := e.mirror.reopen(); err != nil {
+		return err
+	}
+	folder := e.mirror.isFolder(ent.path)
+	var blocking []*entry
+	e.mu.Lock()
+	for _, path := range e.state.inTheWay(ent, folder) {
+		blocking = append(blocking, e.state.entries[path])
+	}
+	e.mu.Unlock()
+	for _, other := range blocking {
+		var err error
+		if remote, _ := e.look(other); remote.isFile() {
+			err = e.move(other, true)
+		} else {
+			err = e.discard(other)
+		}
+		if err != nil {
+			return fmt.Errorf("make room for %q: %w", other.path, err)
+		}
+		e.mu.Lock()
+		e.settleLocked(other.path)
+		e.mu.Unlock()
+	}
+	return e.makeWay(ent, hash)
 }
 
 // install puts a body in the mirror if it still is the current version of path.
@@ -244,7 +268,8 @@ func (e *Engine) install(path string, uid int64, body []byte) error {
 	e.mu.Unlock()
 
 	modified := has.modified
-	if has.hash != hash || has.side != side {
+	stored := has.hash != hash || has.side != side
+	if stored {
 		var err error
 		if modified, err = e.store(ent, body, side); err != nil {
 			return err
@@ -258,6 +283,12 @@ func (e *Engine) install(path string, uid int64, body []byte) error {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if stored {
+		e.mirrorFailures = 0
+		if int64(len(body)) >= e.noRoom {
+			e.noRoom = 0
+		}
+	}
 	if ent.remote.hash == "" && ent.remote.uid == uid {
 		ent.remote.hash = hash
 	}
@@ -273,7 +304,7 @@ func (e *Engine) install(path string, uid int64, body []byte) error {
 
 // download gets the current version of a file and puts it in the mirror.
 func (e *Engine) download(ctx context.Context, s *session, path string) {
-	if e.adopt(path) {
+	if e.adopt(path) || !e.prepare(path) {
 		return
 	}
 	if err := s.acquire(ctx); err != nil {
@@ -302,19 +333,13 @@ func (e *Engine) download(ctx context.Context, s *session, path string) {
 	}
 
 	if err := e.install(path, version.uid, body); err != nil {
-		e.mu.Lock()
-		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.EROFS) {
-			e.diskFailures++
-			e.diskProblem = err
-			e.diskRetryAt = time.Now().Add(retryDelay(e.diskFailures, e.cfg.FileRetryMin, e.cfg.FileRetryMax))
-		}
-		e.mu.Unlock()
-		e.downloadFailed(ent, version, fmt.Errorf("update mirror: %w", err), false)
+		e.mirrorMu.Lock()
+		e.mirrorFailed(ent, err)
+		e.mirrorMu.Unlock()
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.diskFailures = 0
 	e.settleLocked(path) // it may have changed during the download
 }
 
@@ -328,9 +353,9 @@ func (e *Engine) beginDownload(path string) (ent *entry, v version, ok bool) {
 	case ent == nil || !ent.outdated():
 	case e.own != nil && e.own.path == path:
 		// A write stores its own body, and has its path looked at after that.
-	case time.Now().Before(e.diskRetryAt):
+	case e.mirrorErr != nil:
 		// Do not make the server send what cannot be stored.
-		e.problemLocked(ent, fmt.Errorf("update mirror: %w", e.diskProblem))
+		e.blockLocked(ent)
 	case ent.remote.unconfirmed:
 		// Only the server knows the uid, which it tells in a listing.
 		e.problemLocked(ent, errors.New("the server did not tell the uid of this upload"))
