@@ -118,7 +118,7 @@ func (c *mcpClient) tools() []*mcp.Tool {
 	return list.Tools
 }
 
-var changingTools = []string{"append_to_note", "create_note", "delete_note", "edit_note", "rename_note", "replace_note"}
+var changingTools = []string{"append_to_note", "create_note", "delete_note", "edit_note", "get_upload_url", "rename_note", "replace_note"}
 
 func TestMCPTools(t *testing.T) {
 	requireRipgrep(t)
@@ -162,7 +162,7 @@ func TestMCPTools(t *testing.T) {
 			c.refused("read_note", args{"path": "inbox"}, "path is a folder")
 			c.refused("read_note", args{"path": ".ob1/vault.json"}, ".ob1")
 			c.refused("read_note", args{"path": "../x"}, "invalid path")
-			if text := c.ok("read_note", args{"path": "pic.png"}, "not text", "size: 3 bytes", etagOf("\xff\xfe\x00"), "not available through these tools"); strings.Contains(text, "text:") || strings.Contains(text, h.root) {
+			if text := c.ok("read_note", args{"path": "pic.png"}, "not text", "size: 3 bytes", etagOf("\xff\xfe\x00"), "Use get_download_url"); strings.Contains(text, "text:") || strings.Contains(text, h.root) {
 				t.Fatalf("binary file: %s", text)
 			}
 
@@ -343,7 +343,8 @@ func TestRESTAndMCPAgree(t *testing.T) {
 		}
 	}
 	for _, tool := range c.tools() {
-		if !covered[tool.Name] && tool.Name != "notes_status" {
+		// TestTransfersAgreeWithREST compares the two for transfers.
+		if !covered[tool.Name] && !slices.Contains([]string{"notes_status", "get_download_url", "get_upload_url"}, tool.Name) {
 			t.Errorf("%s is not compared", tool.Name)
 		}
 	}
@@ -604,7 +605,7 @@ func TestReadOnlyHints(t *testing.T) {
 		}
 	}
 	slices.Sort(marked)
-	if want := []string{"find_notes", "notes_status", "read_note", "search_notes"}; !slices.Equal(marked, want) {
+	if want := []string{"find_notes", "get_download_url", "notes_status", "read_note", "search_notes"}; !slices.Equal(marked, want) {
 		t.Fatalf("read-only are %v", marked)
 	}
 }
@@ -649,7 +650,7 @@ func TestEveryChangingToolIsLimited(t *testing.T) {
 		return all, changing
 	}
 	all, changing := names(h.mcp().tools())
-	if _, rest := slices.BinarySearch(all, "notes_status"); len(all) != 10 || len(changing) != len(changingTools) || !rest {
+	if _, rest := slices.BinarySearch(all, "notes_status"); len(all) != 12 || len(changing) != len(changingTools) || !rest {
 		t.Fatalf("tools %v", all)
 	}
 	noPush := func(ev testserver.Event) testserver.Fault {
@@ -662,7 +663,7 @@ func TestEveryChangingToolIsLimited(t *testing.T) {
 	h.limitWrites(true)
 	h.remote.SetHook(noPush)
 	c := h.mcp()
-	if left, changes := names(c.tools()); len(left) != 4 || len(changes) != 0 {
+	if left, changes := names(c.tools()); len(left) != 5 || len(changes) != 0 {
 		t.Fatalf("read-only: %v", left)
 	}
 	for _, tool := range changing {
@@ -828,7 +829,7 @@ func TestReadNoteThatIsNotText(t *testing.T) {
 		c.ok("read_note", args{"path": path}, "version: "+etagOf(string(files[path])), "type: "+kind, fmt.Sprintf("size: %d bytes", len(files[path])))
 	}
 	for path, want := range map[string]string{"big.png": "type: image/png", "a.pdf": "type: application/pdf", "a.bin": "type: application/octet-stream"} {
-		c.ok("read_note", args{"path": path}, want, "size: ", "not available through these tools", "version: ")
+		c.ok("read_note", args{"path": path}, want, "size: ", "Use get_download_url", "version: ")
 		if result := c.call("read_note", args{"path": path}); len(result.Content) != 1 {
 			t.Errorf("%s has %d parts", path, len(result.Content))
 		}

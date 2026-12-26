@@ -89,7 +89,7 @@ func (s *Server) addTools(server *mcp.Server) {
 	m := s.manager
 	addTool(s, server, reads("find_notes", "Find notes, other files and folders by name. Without regexp and glob, lists everything in folder. Folders end with a slash. Files other than .md show their size."), m.toolFind)
 	addTool(s, server, reads("search_notes", "Search in the text of Markdown notes, line by line. query is a Rust regular expression, unless fixed is set. Letter case matters: start query with (?i) to ignore it."), m.toolSearch)
-	addTool(s, server, reads("read_note", "Read a note. Also returns its version, which other tools need, and says if there is more to read with offset. Shows PNG, JPEG, GIF and WebP images of up to 2 MiB. For other files that are not text: only type, size and version."), m.toolRead)
+	addTool(s, server, reads("read_note", "Read a note. Also returns its version, which other tools need, and says if there is more to read with offset. Shows PNG, JPEG, GIF and WebP images of up to 2 MiB. For other files that are not text, use get_download_url."), m.toolRead)
 	addTool(s, server, changes("append_to_note", "Add text at the end of a note, on a new line. Creates the note if needed. A repeated call adds the text again, unless both have the same idempotency_key (any unique text).", false, false, ""), m.toolAppend)
 	addTool(s, server, changes("edit_note", "Replace old by new in a note. old must be in the note exactly once, with the same spaces and line breaks: include text around it if needed. An empty new deletes old. idempotency_key (any unique text) makes it safe to repeat the call.", true, false, ""), m.toolEdit)
 	addTool(s, server, changes("create_note", "Create a note, and its folders. Never replaces an existing note.", false, true,
@@ -99,6 +99,7 @@ func (s *Server) addTools(server *mcp.Server) {
 	addTool(s, server, changes("rename_note", "Rename or move one file. version is from read_note. An existing target is refused. Links in other notes are NOT updated: find them with search_notes.", true, true, ""), m.toolRename)
 	addTool(s, server, changes("delete_note", "Delete a file. version is from read_note: look at the text first. Without version, deletes an empty folder.", true, true,
 		"Wait about ten seconds, then look for it with find_notes. If it is gone, it was deleted. If it is still there, delete it again only if it has the same version."), m.toolDelete)
+	s.addTransferTools(server)
 	addTool(s, server, reads("notes_status", "Show whether the notes are up to date, what may be changed, and files that were edited without these tools."), m.toolStatus)
 }
 
@@ -220,7 +221,7 @@ func (m *Manager) toolRead(_ context.Context, in readInput) (answer, error) {
 			note += fmt.Sprintf(" Go on with offset %d.", part.last+1)
 		}
 		if part.lineCut {
-			note += fmt.Sprintf(" Line %d is too long and was cut. The rest of it is not available through these tools.", part.last)
+			note += fmt.Sprintf(" Line %d is too long and was cut. get_download_url gives you the whole file.", part.last)
 		}
 		head = append(head, note+" Never use a part as the text for replace_note.")
 	}
@@ -234,8 +235,8 @@ func (m *Manager) toolRead(_ context.Context, in readInput) (answer, error) {
 }
 
 const (
-	notTextReason  = "This file is not text. Its content is not available through these tools."
-	bigImageReason = "This image is larger than 2 MiB. Its content is not available through these tools."
+	notTextReason  = "This file is not text. Use get_download_url to get it."
+	bigImageReason = "This image is larger than 2 MiB. Use get_download_url to get it."
 )
 
 // mediaTypes has the types of the attachments that Obsidian knows, by extension.
@@ -256,7 +257,7 @@ func notShown(vaultPath string, size int64) (kind string, reason string) {
 	case kind != "" && !canShow(kind):
 		return kind, notTextReason
 	case size > maxNoteBytes:
-		return kind, fmt.Sprintf("This file is too large for this tool: it has %d bytes, the limit is %d. Nothing of it was read. If it is a note, search_notes finds lines in it. Do not use replace_note on it.", size, maxNoteBytes)
+		return kind, fmt.Sprintf("This file is too large for this tool: it has %d bytes, the limit is %d. Nothing of it was read. If it is a note, search_notes finds lines in it. get_download_url gives you the whole file. Do not use replace_note on it.", size, maxNoteBytes)
 	}
 	return kind, ""
 }

@@ -31,6 +31,7 @@ const mcpPath = "/mcp"
 const mcpInstructions = `These tools read and change the real notes of a person: an Obsidian vault that syncs to all their devices.
 - Change only what was asked. Read a note before you change it, and keep its style.
 - Reach the notes only with these tools, never through files or a shell.
+- For files that are not text, such as PDFs, run the curl command of get_download_url or get_upload_url. Use a shell only for that.
 - Paths are as the tools return them, such as "projects/My plan.md". Letter case matters. Do not encode them.
 - An error means that nothing was changed, unless it says otherwise. Do what its hint says. Only say that something is saved if a tool has confirmed it.
 - If a change is not allowed, do not retry it or look for another way. Tell the user.
@@ -79,12 +80,13 @@ func (s *Server) newMCPHandler() http.Handler {
 		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) { c.CacheScope = "private" },
 	})
 	s.addTools(server)
-	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		JSONResponse:                 true,
 		MaxRequestBodyBytes:          maxBodySize,
 		PropagateRequestCancellation: true, // as for REST
 	})
+	return withTransferBase(handler)
 }
 
 // localOrigin reports whether a request may come from where it does. Programs send no

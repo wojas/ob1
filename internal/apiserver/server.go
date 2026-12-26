@@ -37,6 +37,7 @@ type Server struct {
 	manager   *Manager
 	logger    *slog.Logger
 	mcp       http.Handler
+	transfers *transfers
 }
 
 type EntryDTO struct {
@@ -90,6 +91,7 @@ func NewServer(authToken string, manager *Manager, logger *slog.Logger) *Server 
 		authToken: authToken,
 		manager:   manager,
 		logger:    logger,
+		transfers: newTransfers(),
 	}
 	s.mcp = s.newMCPHandler()
 	return s
@@ -104,22 +106,59 @@ func (s *Server) Handler() http.Handler {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			s.logger.Info("api request completed", "method", r.Method, "path", r.URL.Path, "status", status, "bytes", recorder.bytes, "duration", time.Since(started))
+			s.logger.Info("api request completed", "method", r.Method, "path", loggedPath(r.URL.Path), "status", status, "bytes", recorder.bytes, "duration", time.Since(started))
 		}()
-		if r.URL.Path == mcpPath {
-			if !localOrigin(r) {
+		for _, front := range fronts {
+			if !front.matches(r.URL.Path) {
+				continue
+			}
+			if front.programs && !localOrigin(r) {
 				writeError(recorder, http.StatusForbidden, "requests from this origin are not allowed", "Only programs, and web pages of this machine, may use the MCP server.")
 				return
 			}
-			s.withAuth(s.mcp.ServeHTTP)(recorder, r)
-			return
-		}
-		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
-			s.withAuth(s.handleAPI)(recorder, r)
+			handle := func(w http.ResponseWriter, r *http.Request) { front.handle(s, w, r) }
+			if !front.ownToken {
+				handle = s.withAuth(handle)
+			}
+			handle(recorder, r)
 			return
 		}
 		writeError(recorder, http.StatusNotFound, "not found", "")
 	})
+}
+
+// front is a part of the server. Every request needs the bearer token, except with ownToken.
+type front struct {
+	path     string
+	exact    bool // also without anything after path
+	below    bool // for path followed by a slash and more
+	programs bool // not for web pages of other machines
+	ownToken bool // handle checks a token that is in the URL
+	handle   func(*Server, http.ResponseWriter, *http.Request)
+}
+
+var fronts = []front{
+	{path: mcpPath, exact: true, programs: true, handle: func(s *Server, w http.ResponseWriter, r *http.Request) { s.mcp.ServeHTTP(w, r) }},
+	{path: "/api", exact: true, below: true, handle: (*Server).handleAPI},
+	{path: transferPath, below: true, ownToken: true, handle: (*Server).handleTransfer},
+}
+
+func (f front) matches(path string) bool {
+	return f.exact && path == f.path || f.below && strings.HasPrefix(path, f.path+"/")
+}
+
+// loggedPath is what the log shows for the path of a request. One that is not known could
+// be the URL of a transfer with a mistake in it.
+func loggedPath(path string) string {
+	for _, front := range fronts {
+		if front.matches(path) {
+			if front.ownToken {
+				return front.path
+			}
+			return path
+		}
+	}
+	return "(unknown)"
 }
 
 func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
