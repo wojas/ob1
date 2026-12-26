@@ -208,3 +208,25 @@ func TestInterruptedRenameSaysWhatExists(t *testing.T) {
 	h.rename("a.md", "b.md", etagOf("text")).require(t, http.StatusConflict, "both", `"a.md": "exists"`, `"b.md": "exists"`)
 	h.requireContents(map[string]string{"a.md": "theirs", "b.md": "text"})
 }
+
+func TestPutWithoutABody(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("text"), "empty.md": {}})
+	put := func(target string, headers ...string) apiResponse {
+		all := map[string]string{"Authorization": "Bearer " + testAPIToken}
+		for i := 0; i < len(headers); i += 2 {
+			all[headers[i]] = headers[i+1]
+		}
+		return h.requestWithHeaders(http.MethodPut, "/api/notes/"+target, nil, all)
+	}
+	put("a.md", "If-Match", etagOf("text")).require(t, http.StatusBadRequest, "?empty=true")
+	put("a.md?empty=false", "If-Match", etagOf("text")).require(t, http.StatusBadRequest, "?empty=true")
+	put("a.md?force=true", "If-Match", etagOf("text")).require(t, http.StatusBadRequest, "unknown parameter")
+	put("a.md?empty=true").require(t, http.StatusPreconditionRequired)
+	put("a.md?empty=true", "If-Match", etagOf("old")).require(t, http.StatusPreconditionFailed)
+	h.requireContents(map[string]string{"a.md": "text", "empty.md": ""})
+
+	put("new.md", "If-None-Match", "*").require(t, http.StatusOK)
+	put("empty.md", "If-Match", etagOf("")).require(t, http.StatusOK)
+	put("a.md?empty=true", "If-Match", etagOf("text")).require(t, http.StatusOK, `"size": 0`)
+	h.requireContents(map[string]string{"a.md": "", "empty.md": "", "new.md": ""})
+}

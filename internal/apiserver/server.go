@@ -239,12 +239,18 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "unsupported If-None-Match", "Send If-None-Match: * without If-Match to create a file only if it does not exist, or If-Match with an ETag to update an existing file.")
 			return
 		}
+		params := newParams(r, "empty")
+		allowEmpty := params.bool("empty")
+		if params.err != nil {
+			writeHTTPError(w, params.err)
+			return
+		}
 		body, err := readBody(w, r)
 		if err != nil {
 			writeHTTPError(w, err)
 			return
 		}
-		result, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*")
+		result, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*", allowEmpty)
 		if err != nil {
 			writeHTTPError(w, err)
 			return

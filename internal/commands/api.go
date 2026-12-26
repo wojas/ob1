@@ -66,7 +66,8 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               case, path=FOLDER lists only what is inside a folder.
                               Without parameters, the whole vault. Others are refused.
   GET    /api/ripgrep?q=      search in the text of notes
-  PUT    /api/notes/<path>    create or replace a file
+  PUT    /api/notes/<path>    create or replace a file. An empty body is refused for a
+                              file that is not empty, unless ?empty=true is given.
   POST   /api/append/<path>   add text at the end of a file, or create it; no ETag
                               needed. Text files only. ?newline=none adds no line
                               break before the text, ?must_exist=true creates nothing.

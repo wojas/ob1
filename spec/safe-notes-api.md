@@ -508,6 +508,8 @@ Writes raw request bytes as a vault file.
   human copy/paste mistakes.
 - Missing `If-Match` for an existing file returns `428 Precondition Required`.
 - Non-matching `If-Match` returns `412 Precondition Failed`.
+- An empty body for a file that is not empty returns `400`, unless `?empty=true` is given: a
+  failed shell pipeline sends one. New files may be empty. Other parameters return `400`.
 - A path that exists as a folder returns `409 Conflict`.
 - Successful writes return the new `ETag` and a small JSON response with the `path`
   that was written.

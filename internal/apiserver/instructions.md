@@ -76,6 +76,7 @@ api -X DELETE -H "If-Match: $etag" "$base/api/notes/projects/old.md"
 - An existing file needs `If-Match` with the ETag of the text that your change is based
   on. Never take a new ETag without reading the new text.
 - `If-None-Match: *` creates a file, and returns `412` if it exists.
+- An empty body is refused with `400` for a file that is not empty. `?empty=true` empties it.
 - The reply to a `PUT` has the new `ETag` for your next change.
 - Another device can still change a note in the same moment as you. After writing to a
   note that somebody is editing, `GET` it again and check.

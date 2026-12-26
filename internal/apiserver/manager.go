@@ -15,8 +15,11 @@ import (
 
 	"github.com/wojas/ob1/internal/filelock"
 	"github.com/wojas/ob1/internal/syncengine"
+	"github.com/wojas/ob1/internal/vaultcrypto"
 	"github.com/wojas/ob1/internal/vaultstore"
 )
+
+var emptyHash = vaultcrypto.PlaintextHash(nil)
 
 // Manager gives the HTTP handlers access to the mirrored vault. It adds the
 // ETag rules of the API and the action log to a sync engine.
@@ -258,7 +261,8 @@ func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([
 
 // ConditionalPut creates or updates a file. A non-empty ifMatch requires the
 // file to exist in that version; createOnly requires that it does not exist.
-func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []byte, ifMatch string, createOnly bool) (syncengine.PutResult, error) {
+// An empty body replaces a file that is not empty only with allowEmpty.
+func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []byte, ifMatch string, createOnly bool, allowEmpty bool) (syncengine.PutResult, error) {
 	hasIfMatch := strings.TrimSpace(ifMatch) != ""
 	m.logAction("put_start", "path", vaultPath, "bytes", len(body), "has_if_match", hasIfMatch)
 	result, err := m.engine.Put(ctx, vaultPath, body, func(current *syncengine.Version) error {
@@ -273,6 +277,8 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 			return errHTTP(http.StatusPreconditionRequired, "If-Match is required for existing files", "GET the file first, then retry the PUT with the returned ETag or X-Ob1-ETag in If-Match.")
 		case !ifMatchContains(ifMatch, quoteETag(current.Hash)):
 			return errStale(current, "Refetch the file, merge your intended change with the latest body, then retry with the new ETag.")
+		case len(body) == 0 && !allowEmpty && current.Hash != emptyHash:
+			return errHTTP(http.StatusBadRequest, "the request body is empty, but the file is not", "Nothing was changed. Most likely the command that should have made the new text failed: send the complete text as the request body. Only if you mean to empty the file, repeat the request with ?empty=true. To delete the file, use DELETE.")
 		}
 		return nil
 	})
