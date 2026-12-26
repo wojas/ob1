@@ -341,7 +341,9 @@ git --git-dir ~/vault/.ob1/journal.git show ob1/mini:path/to/note.md
   macOS can only show one of them.
 - Files with a `.git` folder in their path are left out, because git cannot have them.
 - ob1 stores every version as a file of its own and never packs them. Run
-  `git --git-dir PATH gc` now and then, which is safe while the service runs.
+  `git --git-dir PATH gc` now and then, which is safe while the service runs. But do not run it on
+  a small machine if the repository has attachments (`--git-all`): git then needs several
+  hundred MB of memory. The default, text files only, keeps the journal small.
 
 ### Pushing it
 
@@ -352,15 +354,22 @@ or a path. ob1 runs neither git nor ssh for this, so not everything that works f
 
 | Remote | What it needs |
 |---|---|
-| `ssh://git@host/me/notes.git`, `git@host:me/notes.git` | A running ssh-agent that has the key, with `SSH_AUTH_SOCK` in the environment of the service, and the host key in `~/.ssh/known_hosts`. Key files are not read, and only `Hostname` and `Port` in `~/.ssh/config` have an effect. |
+| `ssh://git@host/me/notes.git`, `git@host:me/notes.git` | `--git-ssh-key FILE`, or a running ssh-agent that has the key, with `SSH_AUTH_SOCK` in the environment of the service. And the host key in `~/.ssh/known_hosts`. Key files that `~/.ssh/config` names are not read, and only `Hostname` and `Port` in `~/.ssh/config` have an effect. |
 | `https://user:token@host/me/notes.git` | The credentials in the URL. Credential helpers, the keychain and `.netrc` are not used. |
 | `/path/to/notes.git`, `file://...` | An installation of git in the `PATH` of the service. |
 
-- An ssh push was tested by hand against a Gitea server; the automated tests only push to
-  local repositories.
+- An ssh push with an ssh-agent was tested by hand against a Gitea server. The automated tests
+  push to local repositories, and with a key file to an ssh server that is part of the tests.
 - Other users of the machine can see the arguments of a process. Put a URL with a token in
   the config instead, and give the name:
   `git --git-dir PATH remote add nas https://...`, then `--git-push nas`.
+- `--git-ssh-key FILE` is for a service without an ssh-agent. ob1 reads the file once, at
+  startup, and does not start if the key is encrypted or if anyone but the owner of the file
+  has access to it. Make a key only for this, and allow it to write to that repository only
+  (a deploy key). See the example below.
+- ob1 never adds a host key. If the host is not in `known_hosts`, `push.last_error` has
+  `knownhosts: key is unknown`, or `unable to find any valid known_hosts file` if there is no such
+  file yet. `knownhosts: key mismatch` means that the server has another key than the known one.
 - systemd does not set `SSH_AUTH_SOCK` for a service. If your agent has a fixed socket, add
   `Environment=SSH_AUTH_SOCK=%t/ssh-agent.socket` or whatever its path is. On macOS, check
   `launchctl getenv SSH_AUTH_SOCK`, and that `ssh-add -l` lists the key after a reboot.
@@ -368,6 +377,18 @@ or a path. ob1 runs neither git nor ssh for this, so not everything that works f
   `rejected` and ob1 stops pushing until the next start.
 - The remote gets your notes in plain text, and what is in `.obsidian/`, where plugins can
   keep passwords. Obsidian Sync encrypts all of that.
+
+For the system service with its own user, as root:
+
+```sh
+sudo -u ob1 ssh-keygen -t ed25519 -N '' -f /var/lib/ob1/journal-key
+cat /var/lib/ob1/journal-key.pub          # add this to the git server
+# Compare the fingerprint that it asks about. This writes /var/lib/ob1/.ssh/known_hosts.
+sudo -u ob1 -H ssh -T -i /var/lib/ob1/journal-key git@nas.example
+```
+
+Then use the second `ExecStart=` line in
+[`ob1-api-system.service`](service/ob1-api-system.service) instead of the first.
 
 ### When it does not work
 
