@@ -19,8 +19,8 @@ updated per phase.
 ## Where this comes from
 
 - The owner's request of 2026-12-26.
-- The April 2026 discussions with the bot (`tmp/hermes-material/discussions.md`
-  in the main checkout). The owner's own points there: HTTP API in ob1, search
+- The April 2026 discussions between the owner and an assistant bot that uses
+  the vault. The owner's own points there: HTTP API in ob1, search
   by calling ripgrep, version header on updates, path regexp on listings, the
   server takes care of sync. Open at the time: renames, front matter index,
   which ripgrep options.
@@ -248,7 +248,7 @@ test vault should happen before phase 3 is finished, not after.
 
 ### Phase 7: rollout
 
-1. Read-only against the real vault on the Mac mini for a week; compare the
+1. Read-only against the real vault on one always-on machine for a week; compare the
    mirror with a fresh `ob1 pull` at the end.
 2. Writes enabled for one agent, limited to one folder by an allowlist flag.
 3. Replace the bot's pull, edit, put workflow with an API-based skill.
@@ -267,7 +267,7 @@ test vault should happen before phase 3 is finished, not after.
 ## Open decisions for the owner
 
 Answered on 2026-12-26 and worked into the text above: a test vault will be
-created, the Mac mini runs the daemon first, agents may read the mirror
+created, an always-on desktop machine runs the daemon first, agents may read the mirror
 directly, ob1 journals to git itself, and the work goes into one pull request.
 
 Still open: what the phase 6 probe run may do against the real server, and how
