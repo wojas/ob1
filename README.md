@@ -70,8 +70,10 @@ All commands support `--debug` for request and protocol logging (tokens, passwor
 
 Paths with a `.ob1` segment, in any letter case, are never uploaded, written locally,
 moved or removed, even if the remote vault contains them: that directory holds
-credentials and state. Other dot paths such as `.obsidian/` are synchronized like
-any other file.
+credentials and state. `put`, `get` and `pull` also skip, with a warning, every path
+that is a symbolic link in the local directory or goes through one, because it could
+lead there or outside of the directory. Other dot paths such as `.obsidian/` are
+synchronized like any other file.
 
 A failed, incomplete or corrupt download makes `cat`, `get` and `pull` fail
 before anything is written, and `put` fails if the server does not acknowledge

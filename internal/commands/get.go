@@ -27,7 +27,8 @@ listing makes the command fail before any downloaded file is written.
 
 Paths must stay inside the current directory. Absolute paths, paths that leave
 it, and paths with a ".ob1" segment in any letter case are skipped with a
-warning. Other dot paths such as .obsidian/snippets/a.css are allowed.
+warning. So are paths that are a symbolic link here, or go through one. Other dot
+paths such as .obsidian/snippets/a.css are allowed.
 `),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -76,9 +77,8 @@ warning. Other dot paths such as .obsidian/snippets/a.css are allowed.
 			metadataUpdated := 0
 			basesCopied := 0
 			for _, arg := range args {
-				targetPath, ok := safeLocalTarget(arg)
+				targetPath, ok := safeLocalFile(logger, arg)
 				if !ok {
-					logger.Warn("skipping dangerous path", "path", arg)
 					continue
 				}
 

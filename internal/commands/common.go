@@ -353,6 +353,24 @@ func safeLocalTarget(remotePath string) (string, bool) {
 	return cleaned, true
 }
 
+// safeLocalFile is safeLocalTarget for a file whose contents are read or written.
+// It also refuses symbolic links, which could lead to .ob1 state or out of the
+// current directory under any name. The log says why a path is refused.
+func safeLocalFile(logger *slog.Logger, remotePath string) (string, bool) {
+	target, ok := safeLocalTarget(remotePath)
+	if !ok {
+		logger.Warn("skipping dangerous path", "path", remotePath)
+		return "", false
+	}
+	for current := target; current != "."; current = filepath.Dir(current) {
+		if info, err := os.Lstat(current); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			logger.Warn("skipping path with a symbolic link in it", "path", remotePath, "link", current)
+			return "", false
+		}
+	}
+	return target, true
+}
+
 func localFileMatchesRemote(path string, entry remotelist.Entry, applyMetadata bool, verify bool) (bool, bool, error) {
 	info, err := os.Stat(path)
 	switch {

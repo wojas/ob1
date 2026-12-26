@@ -174,6 +174,49 @@ func TestStatePathsAreNeverSynchronized(t *testing.T) {
 	}
 }
 
+// A symbolic link must not lead a harmless name into .ob1 or out of the vault.
+func TestSymbolicLinksAreNotFollowed(t *testing.T) {
+	remote := map[string][]byte{"state/vault.json": []byte("planted"), "link.md": []byte("planted"), "out/a.md": []byte("planted"), "ok.md": []byte("ok")}
+	server, err := testserver.New(testserver.Options{InitialFiles: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	cli := newCLIHarness(t, server.APIBaseURL())
+	loginAndSetup(t, cli, server)
+	outside := t.TempDir()
+	cli.write(outside+"/a.md", "outside")
+	for name, target := range map[string]string{"state": ".ob1", "link.md": ".ob1/vault.json", "out": outside, "deep.md": outside + "/a.md"} {
+		if err := os.Symlink(target, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := cli.read(".ob1/vault.json")
+	paths := []string{"state/vault.json", "link.md", "out/a.md"}
+	for _, args := range [][]string{
+		append([]string{"put", "deep.md"}, paths...),
+		append([]string{"get"}, paths...), append([]string{"get", "--merge"}, paths...),
+		{"pull"}, {"pull", "--no-backup"}, {"pull", "--merge"}, {"--dry-run", "pull"},
+	} {
+		result := cli.run(args...)
+		result.requireSuccess(t)
+		if !strings.Contains(result.stderr, "symbolic link") {
+			t.Fatalf("%v gave no warning:\n%s", args, result.stderr)
+		}
+		if cli.read(".ob1/vault.json") != state || cli.read(outside+"/a.md") != "outside" {
+			t.Fatalf("%v wrote through a symbolic link", args)
+		}
+	}
+	for path, body := range remote {
+		if got, _ := server.FileBody(path); string(got) != string(body) {
+			t.Fatalf("remote %s is now %.20q", path, got)
+		}
+	}
+	if _, exists := server.FileBody("deep.md"); exists || cli.read("ok.md") != "ok" {
+		t.Fatal("wrong files were transferred")
+	}
+}
+
 func TestLogsContainNoCredentials(t *testing.T) {
 	server, err := testserver.New(testserver.Options{
 		Token: "secret-account-token", Password: "secret-account-password", VaultPassword: "secret-vault-password",

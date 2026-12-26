@@ -34,8 +34,9 @@ A download that fails, is incomplete, or does not match the hash in the vault
 listing makes the command fail before any downloaded file is written.
 
 Remote paths that would leave the current directory, and remote paths with a
-".ob1" segment in any letter case, are skipped with a warning. Other dot paths
-such as .obsidian/ are fetched.
+".ob1" segment in any letter case, are skipped with a warning. So are paths that
+are a symbolic link here, or go through one. Other dot paths such as .obsidian/
+are fetched.
 `),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			logger := rt.NewLogger(*debug)
@@ -87,10 +88,7 @@ such as .obsidian/ are fetched.
 			for _, entry := range snapshot.Entries {
 				scannedEntries++
 				if !entry.Folder && (!onlyNotes || strings.EqualFold(filepath.Ext(entry.Path), ".md")) {
-					targetPath, ok := safeLocalTarget(entry.Path)
-					if !ok {
-						logger.Warn("skipping dangerous path", "path", entry.Path)
-					} else {
+					if targetPath, ok := safeLocalFile(logger, entry.Path); ok {
 						upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun(), rt.IsVerify())
 						if err != nil {
 							return err
