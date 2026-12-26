@@ -17,6 +17,7 @@ import (
 
 	"github.com/wojas/ob1/internal/obsidianapi"
 	"github.com/wojas/ob1/internal/vaultcrypto"
+	"github.com/wojas/ob1/internal/vaultstore"
 )
 
 const (
@@ -186,7 +187,7 @@ func New(opts Options) (*Server, error) {
 		s.perFileMax = defaultPerFileMax
 	}
 
-	rawKey, err := vaultcrypto.DeriveKey(s.vaultPassword, withDefault(opts.VaultSalt, defaultVaultSalt))
+	rawKey, err := deriveKey(s.vaultPassword, withDefault(opts.VaultSalt, defaultVaultSalt))
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +236,22 @@ func New(opts Options) (*Server, error) {
 	return s, nil
 }
 
+var derivedKeys sync.Map
+
+// deriveKey remembers keys, because deriving one takes most of the time of a
+// test that runs with the race detector.
+func deriveKey(password string, salt string) ([]byte, error) {
+	id := [2]string{password, salt}
+	if key, ok := derivedKeys.Load(id); ok {
+		return key.([]byte), nil
+	}
+	key, err := vaultcrypto.DeriveKey(password, salt)
+	if err == nil {
+		derivedKeys.Store(id, key)
+	}
+	return key, err
+}
+
 func (s *Server) Close() {
 	if s == nil || s.server == nil {
 		return
@@ -264,6 +281,28 @@ func (s *Server) VaultID() string {
 	return s.vault.ID
 }
 
+// Token returns the account token that a sign in gives.
+func (s *Server) Token() string {
+	return s.token
+}
+
+// VaultState returns the vault configuration that "vault setup" would store for
+// a device with that name.
+func (s *Server) VaultState(device string) vaultstore.VaultState {
+	return vaultstore.VaultState{
+		VaultID:           s.vault.ID,
+		VaultName:         s.vault.Name,
+		Host:              s.vault.Host,
+		Region:            s.vault.Region,
+		EncryptionVersion: s.vault.EncryptionVersion,
+		EncryptionKey:     vaultcrypto.EncodeKey(s.rawKey),
+		Salt:              s.vault.Salt,
+		KeyHash:           s.keyHash,
+		DeviceName:        device,
+		UserEmail:         s.email,
+	}
+}
+
 func (s *Server) SignOutCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -286,6 +325,22 @@ func (s *Server) FileBody(filePath string) ([]byte, bool) {
 	}
 
 	return append([]byte(nil), current.Body...), true
+}
+
+// Contents returns the bodies of all files, and all folders with an empty body
+// and a slash at the end of the path.
+func (s *Server) Contents() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := make(map[string]string, len(s.entriesBy))
+	for filePath, current := range s.entriesBy {
+		if current.Folder {
+			filePath += "/"
+		}
+		out[filePath] = string(current.Body)
+	}
+	return out
 }
 
 // SetFileBody creates or changes a file as another device would. Open
