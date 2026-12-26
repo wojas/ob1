@@ -72,6 +72,12 @@ type pullRequest struct {
 	UID int64  `json:"uid"`
 }
 
+type historyRequest struct {
+	Op   string `json:"op"`
+	Path string `json:"path"`
+	Last int64  `json:"last"`
+}
+
 // PullReply precedes the binary frames of a download. Size counts encrypted
 // bytes.
 type PullReply struct {
@@ -280,6 +286,21 @@ func (c Codec) DeletePush(filePath string, ctime int64, mtime int64) (PushReques
 
 func (c Codec) Pull(uid int64) any {
 	return pullRequest{Op: "pull", UID: uid}
+}
+
+// History asks for the revisions of a path. What last means is not known, see
+// spec/open-questions.md.
+func (c Codec) History(filePath string, last int64) (any, error) {
+	encodedPath, err := c.encodeMetadata(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("encode file path %q: %w", filePath, err)
+	}
+	return historyRequest{Op: "history", Path: encodedPath, Last: last}, nil
+}
+
+// DecodePath decodes the path or relatedpath field of a message.
+func (c Codec) DecodePath(encoded string) (string, error) {
+	return c.decodeMetadata(encoded)
 }
 
 func (c Codec) EncryptBody(body []byte) ([]byte, error) {

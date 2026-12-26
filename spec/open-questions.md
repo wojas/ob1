@@ -97,7 +97,9 @@ documentation and observed traffic.
   and whether a superseded `uid` can still be pulled.
 - Current test server behavior: echo before the final reply (can be switched
   off), newest revision per path in `uid` order, all tombstones unless `initial`
-  is set, and old uids stay downloadable.
+  is set, and old uids stay downloadable. `history` returns all revisions of exactly
+  the requested path, newest first, with the fields of a push event; this is assumed
+  too.
 - Why this matters: tests that pass against these assumptions prove nothing
   about a server that behaves differently.
 
@@ -192,3 +194,13 @@ documentation and observed traffic.
   has answered on a new one.
 - Current client behavior: it assumes that it cannot. The same goes for a `PUT`.
 - Why this matters: otherwise a repeated append could put the text into the file twice.
+
+13. The `last` field of `history`
+- Context: the official headless client has a method that sends `history` with a path and
+  `last`, but nothing in it calls that method.
+- Unclear: whether `last` is the highest number of revisions to return or the `uid` to
+  continue from, whether it may be left out, and what other fields a reply has.
+- Current client behavior: only `ob1-probe` sends `history`. It uses the highest known
+  `uid` plus one, which asks for all revisions with either meaning.
+- Why this matters: with the wrong value the history of a renamed note looks empty
+  although it is there.

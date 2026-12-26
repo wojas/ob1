@@ -113,6 +113,10 @@ type pullRequest struct {
 	UID int64  `json:"uid"`
 }
 
+type historyRequest struct {
+	Path string `json:"path"`
+}
+
 type pushRequest struct {
 	Op          string  `json:"op"`
 	Path        string  `json:"path"`
@@ -607,6 +611,24 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 				if fault.LoseReply {
 					return
 				}
+			case "history":
+				var req historyRequest
+				if err := json.Unmarshal(message, &req); err != nil {
+					_ = c.sendJSON(map[string]any{"res": "err", "msg": "invalid history"})
+					return
+				}
+				decodedPath, err := vaultcrypto.DecodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, req.Path)
+				if err != nil {
+					_ = c.sendJSON(map[string]any{"res": "err", "msg": "decode path: " + err.Error()})
+					return
+				}
+				fault, handle := s.runHook(c, Event{Conn: c.number, Op: "history", Path: decodedPath})
+				if !handle {
+					continue
+				}
+				if err := s.handleHistory(c, normalizePath(decodedPath)); err != nil || fault.LoseReply {
+					return
+				}
 			case "push":
 				var req pushRequest
 				if err := json.Unmarshal(message, &req); err != nil {
@@ -711,6 +733,27 @@ func (s *Server) handlePull(c *client, req pullRequest, midPull func()) error {
 		frames = frames[2:]
 	}
 	return c.send(frames...)
+}
+
+// handleHistory sends all revisions of exactly this path, newest first, tombstones
+// included. That is an assumption, see spec/open-questions.md.
+func (s *Server) handleHistory(c *client, filePath string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	items := []pushEnvelope{}
+	for uid := s.lastUID; uid > 0; uid-- {
+		revision, ok := s.entriesByID[uid]
+		if !ok || revision.Path != filePath {
+			continue
+		}
+		item, err := s.encodePush(revision)
+		if err != nil {
+			return err
+		}
+		items = append(items, item)
+	}
+	return c.sendJSON(map[string]any{"items": items})
 }
 
 func (s *Server) handlePushStart(c *client, decodedPath string, req pushRequest) (*pendingUpload, error) {

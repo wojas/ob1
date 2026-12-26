@@ -55,6 +55,25 @@ func TestEveryRevisionHasItsOwnUID(t *testing.T) {
 	}
 }
 
+func TestHistoryHasTheRevisionsOfThePath(t *testing.T) {
+	s := newServer(t, Options{InitialFiles: map[string][]byte{"a.md": []byte("one"), "b.md": []byte("b")}})
+	must(t, s.SetFileBody("a.md", []byte("three")))
+	must(t, s.RenameFile("a.md", "c.md"))
+	c := dial(t, s, 0, true)
+	for path, want := range map[string][]int64{"a.md": {0, 5, 3}, "c.md": {5}, "none.md": {}} {
+		c.sendJSON(map[string]any{"op": "history", "path": c.encode(path), "last": 1000})
+		var reply struct{ Items []struct{ Size int64 } }
+		must(t, json.Unmarshal([]byte(c.readRaw()), &reply))
+		got := []int64{}
+		for _, item := range reply.Items {
+			got = append(got, item.Size)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("history of %s has sizes %v, want %v", path, got, want)
+		}
+	}
+}
+
 func TestChangesReachOtherConnectionsAndSender(t *testing.T) {
 	s := newServer(t, Options{})
 	sender, other := dial(t, s, 0, true), dial(t, s, 0, true)

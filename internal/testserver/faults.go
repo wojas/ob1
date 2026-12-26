@@ -32,10 +32,11 @@ type Event struct {
 	//   replay  init was accepted, the replay and ready follow
 	//   ping
 	//   pull    a download request
+	//   history
 	//   push    an upload announcement, folder create, rename or delete
 	//   chunk   a binary piece of an upload; the last one commits the upload
 	Op string
-	// Path is the vault path for pull, push and chunk.
+	// Path is the vault path for pull, history, push and chunk.
 	Path string
 	// Deleted is set for a push that deletes Path.
 	Deleted bool
