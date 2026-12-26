@@ -49,6 +49,10 @@ Do not send:
 - NUL bytes
 - a `.ob1` segment anywhere, in any letter case
 
+Letter case matters: `Note.md` and `note.md` are two files. The Unicode form of
+accented letters does not: a path finds the existing file in either form. New
+files get composed (NFC) names. The reply to a `PUT` has the actual `path`.
+
 Other dot folders such as `.obsidian/` can be read and written. Changes there
 affect the Obsidian apps, so make them only when asked.
 
@@ -116,10 +120,23 @@ to be recoverable:
   says so when the file no longer exists, or exists although you sent
   `If-None-Match: *`.
 - `428`: add `If-Match` from a prior `GET`.
-- `503`: the local copy of the file is damaged or being replaced. Retry the
-  `GET` shortly; if it repeats, ask the operator to restart the API. Do not
-  write the file before a `GET` succeeds.
-- `500`: wait briefly and retry; if changing data, refetch before retrying.
+- `413`: the file is larger than the sync server accepts. Nothing was sent.
+- `503` on a `GET`: the API has no intact copy of the file yet. Wait for the
+  seconds in `Retry-After` and retry. Do not write the file before a `GET`
+  succeeds. If the error says that the download failed, tell the operator.
+- `503` on a `PUT` or `DELETE`: nothing was changed, because the API is not
+  connected to the sync server or still catching up. Wait for the seconds in
+  `Retry-After` and send the same request again.
+- `502` or `504` on a `PUT` or `DELETE`: the connection broke during the write,
+  which may or may not be stored. Do not repeat it blindly. Wait about ten
+  seconds, `GET` the file, and compare: if your change is there, you are done. If
+  not, retry with the ETag of that `GET`.
+- `500`: the sync server refused the write, or something unexpected failed. Refetch
+  the file before you try again.
+
+A `PUT` can also succeed with `"mirror": "pending"` in the reply. The file is
+stored in the vault, but `GET` and search show it only after the API has repaired
+its local copy. Do not send it again.
 
 ## Search
 
@@ -140,20 +157,32 @@ Allowed query parameters:
 Do not put ripgrep flags in `q`. The API passes `q` as search data after `--`
 and searches the synchronized Markdown mirror only. The mirror is intended to be
 a complete, up-to-date copy of the vault's Markdown files while the API server
-is healthy; if sync is temporarily unavailable, wait briefly and retry.
+is healthy.
+
+Search does not cover:
+
+- files that could not be downloaded yet; `GET /api/list` shows them without
+  `etag`
+- a file whose name differs from that of another file only in letter case or
+  Unicode form, if the filesystem of the API server cannot keep both; it can be
+  read and written as usual
 
 ## Long-Running Sync
 
-The API keeps a complete local mirror of remote vault contents synchronized
-while it is running. It maintains a websocket watcher for low-latency updates
-and uses a conservative polling fallback. When the network or remote API has a
-hiccup, reconnects and failed polls back off up to a bounded maximum so the
-process can recover without pounding the remote server.
+The API keeps a complete local mirror of the vault. Changes by other devices
+arrive over one connection to the sync server. When that connection breaks, the
+API reconnects by itself, at first after 2 seconds and then less and less often,
+and catches up with what it missed.
 
-Reads and searches use the synchronized local mirror. Writes and deletes refresh
-remote metadata before checking ETags. If a write or delete fails because sync
-is temporarily unavailable, wait briefly, refetch the file, and retry only after
-checking the latest body and ETag.
+Reads and searches use the mirror and never wait for the network. While a newer
+version of a file is being downloaded, `GET` and `GET /api/list` show the previous
+one with its own ETag, and a write with that ETag returns `412`.
+
+Before a write, the API asks the sync server for everything that happened before,
+and only then checks your ETag. The sync protocol has no conditional upload, so a
+change that another device makes at the very moment of your write can still be
+overwritten. After writing to a note that somebody is editing, `GET` it again and
+check the result.
 
 On startup, the API checks every mirrored file against its hash, downloads the
 ones that do not match again, and reconciles its stored sync version and file listing against

@@ -35,12 +35,17 @@ documentation and observed traffic.
 - Unclear: The documented websocket `push` protocol does not expose a
   server-enforced precondition such as "only update/delete if the previous
   plaintext hash is X".
-- Current client behavior: the local API refreshes metadata immediately before
-  mutation and enforces ETag checks locally before sending `push` or delete
-  operations.
+- Current client behavior: the local API sends a `ping` on the connection that
+  delivers all changes, waits for the `pong`, checks the ETag against the state
+  after that, and uploads on the same connection. It cancels the upload if a change
+  of the same path comes in before the last piece is sent.
+- Remaining race: a change that the server accepts from another device after the
+  `pong`, and that has not reached the API before it sends the last piece, is
+  overwritten. That is about one round trip. A delete has no pieces, so the window
+  is the time until the server has the request.
 - Why this matters: local ETag checks prevent stale agent mistakes and
   concurrent local API writes, but cannot prove atomicity against a remote
-  client that changes the same path after the final metadata refresh.
+  client that changes the same path at the same moment.
 
 ## 2026-12-26
 
@@ -62,8 +67,12 @@ documentation and observed traffic.
 - Current client behavior: a download fails on `err`, `res:"err"`,
   `status:"err"`, `deleted:true`, a size that differs from the bytes received,
   or a body that does not match the hash in the listing. Nothing is written.
+  The API keeps the connection open after an error reply, also between two pieces,
+  and assumes that no more pieces follow.
 - Why this matters: one file that the server cannot deliver correctly makes
-  `pull` and an API sync fail as a whole, and prevents the API from starting.
+  `pull` fail as a whole. The API skips the file and tries it again later. If the
+  server closes the connection after such an error, or does send the remaining
+  pieces, each attempt costs a connection.
 
 3. Empty files and files without a hash
 - Context: for an empty file the official client sends `size` 0, `pieces` 0 and
@@ -72,10 +81,10 @@ documentation and observed traffic.
   `hash` field, and whether `size` 0 in a listing always means an empty file.
 - Current client behavior: a file with no hash and `size` 0 is treated as an
   empty file and gets the hash of one. A file with no hash and another size is
-  accepted if it decrypts to a non-empty body. The API then lists it without
-  `etag` and refuses to change or delete it.
-- Why this matters: without a hash a download cannot be verified, and an ETag
-  check has nothing to compare with.
+  accepted if it decrypts to a non-empty body. The API then uses the hash of that
+  body for this `uid`.
+- Why this matters: without a hash a download can only be verified by its
+  decryption, and until then an ETag check has nothing to compare with.
 
 4. Replay and echo behavior assumed by `internal/testserver`
 - Context: the official client matches a push against its own last upload until
@@ -89,3 +98,58 @@ documentation and observed traffic.
   is set, and old uids stay downloadable.
 - Why this matters: tests that pass against these assumptions prove nothing
   about a server that behaves differently.
+
+5. Order of the echo, the acknowledgement and changes of other devices
+- Context: the API applies events in the order in which they arrive, and an echo
+  tells it the `uid` of its own upload.
+- Unclear: whether events arrive in `uid` order, whether every event that the
+  server accepted before a `ping` arrives before the `pong`, and whether an event
+  can arrive after the acknowledgement of an upload that replaced it.
+- Current client behavior: an event is applied if its `uid` is not lower than the
+  one known for that path. Without an echo, the acknowledged upload counts as the
+  newest version. If another change of the same path came in during such an
+  upload, the API asks for the full listing. A change that comes in after the
+  acknowledgement is taken to be newer.
+- Why this matters: if a `pong` can overtake events, the ETag check misses remote
+  changes. If the server sends no echo and delivers an event late, the mirror shows
+  the wrong one of two versions until the next full listing, at most a day later.
+
+6. The sync cursor
+- Context: the API resumes with the highest cursor it has seen, which is the `uid`
+  of an event or the `version` of `ready`.
+- Unclear: whether a lower `uid` can still arrive later, how old a cursor may be,
+  and whether a `ready` after a full listing covers everything in that listing.
+- Current client behavior: during a replay the cursor only moves at `ready`, so an
+  interrupted replay starts again. A full listing at startup and once a day repairs
+  what a resume missed.
+- Why this matters: a change that is skipped stays invisible until that listing.
+
+7. Refused connections
+- Context: the official client reports every error reply to `init` as a failed
+  authentication.
+- Unclear: which messages mean a rejected token, and which a temporary problem or
+  a limit; whether the server or a proxy answers with an HTTP status instead; and
+  how many connections per account are acceptable.
+- Current client behavior: every error reply to `init`, and an HTTP 4xx status,
+  counts as refused. The API waits 1 minute, doubling to 1 hour, and shows this in
+  its status. It opens at most 12 connections in 10 minutes in any case.
+- Why this matters: a temporary error delays the API more than needed; the reverse
+  could get the account blocked.
+
+8. Upload limit
+- Context: the official client compares `perFileMax` with the size of the plain
+  file. The encrypted body, whose length is sent as `size`, is 28 bytes larger.
+- Unclear: which of the two the server checks.
+- Current client behavior: the API refuses a file if its encrypted size is over the
+  limit.
+- Why this matters: a file within 28 bytes of the limit is refused although the
+  official client uploads it.
+
+9. Cancelling an upload
+- Context: the protocol has no message to cancel an upload.
+- Unclear: whether closing the connection before the last piece discards the
+  upload in all cases.
+- Current client behavior: the API closes the connection when another device
+  changes the file during the upload, and reports that nothing was stored.
+- Why this matters: if the server stored it anyway, the change of the other device
+  would be overwritten. The mirror would show that after the reconnect.

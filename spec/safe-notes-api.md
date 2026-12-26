@@ -43,34 +43,91 @@ The API server continuously materializes a complete mirror of remote vault
 contents under
 `.ob1/api-cache/`.
 
-- File bodies live under `.ob1/api-cache/files/`.
+- File bodies live under `.ob1/api-cache/files/`, under their vault paths.
+- `.ob1/api-cache/collisions/` holds files whose name is taken, see "Colliding
+  names". The names there are hashes of the vault paths.
 - API metadata/index state lives outside `files/` under `.ob1/api-cache/`.
 - Private operator diagnostics live under `.ob1/api-cache/logs/` as JSON lines.
   They should include paths, counts, sync decisions, and errors, but never
   bearer tokens or file bodies.
-- `.ob1/api-cache/index.json` stores the last synced remote version and listing.
+- `.ob1/api-cache/index.json` stores the sync cursor and, per path, the remote
+  version and the version in the mirror. It is written at most every 5 seconds,
+  also during the first sync, and when the API stops.
   Startup must load it, verify every referenced local file against its hash in
   the index, prune untracked partial cache files, and perform a full remote
   reconciliation so files deleted upstream are deleted locally. A file that is
-  missing or does not match its hash is downloaded again.
+  missing or does not match its hash is downloaded again. After a crash this and
+  the replay of changes since the saved cursor cover what the index misses.
+- An index of an earlier version (`schema_version` 1) is read as a mirror in which
+  every file has the listed version.
 - An empty or corrupt `index.json` is renamed to
   `index.json.corrupt-<timestamp>` and the whole vault is downloaded again.
 - A downloaded body is stored only if its size and hash match what the server
   announced. An error reply never becomes a file.
-- The cache is populated at startup and refreshed while the server is running.
-- Remote update detection is driven by the sync websocket, with implementation
-  allowed to use a conservative resync fallback to recover from missed updates.
-- Watch reconnects and failed fallback polls must use bounded backoff so a
-  long-running API process can survive network hiccups without repeatedly
-  pounding the remote server.
 - Normal `GET`, list, and ripgrep requests read from this synchronized mirror
   and do not wait for a new remote fetch.
-- `PUT` and `DELETE` refresh metadata before checking ETags and sending remote
-  mutations.
+- A mirrored file that something else changed or removed is detected by its hash
+  when it is read, and downloaded again. It is never uploaded.
 
 All cache filesystem access must be rooted. The implementation should use
 `os.OpenRoot` / `os.Root` for `.ob1/api-cache/files/` operations where possible,
 plus explicit vault-path validation.
+
+## Synchronization
+
+`internal/syncengine` uses one long-lived websocket for everything: live changes,
+downloads, uploads and deletes.
+
+- One goroutine reads the connection. Pushes, `ready` and `pong` are events; any
+  other text frame answers the request in progress, and binary frames belong to
+  the download in progress. Requests are sent one at a time.
+- Every network operation has a deadline: 60 seconds for a reply, 20 for a pong,
+  2 minutes for each 2 MiB piece. After a missed deadline, or a reply that does
+  not fit, the connection is closed and opened again. An idle connection is
+  checked with a ping every 20 seconds.
+- Changes are applied per path to one state, and only if their `uid` is not older
+  than what is known for that path. The mirror follows that state.
+- After a disconnect, the API resumes from its cursor. At startup, once a day, and
+  when the order of two changes is in doubt, it asks for the full listing instead
+  and removes what is not in it. That listing is the newest information there is,
+  so it also wins over a version with a higher `uid`.
+
+Connections are limited to spare the server:
+
+- The first reconnect comes after 2 seconds, doubling to 60. A connection that
+  lasted 5 minutes resets this.
+- If the server refuses the connection, for example because the account token is
+  not valid any more, the wait is 60 seconds, doubling to 1 hour.
+- At most 12 connections are opened in 10 minutes. The times are kept in
+  `.ob1/api-cache/connections.json`, so restarts count too. When the limit is
+  reached, the API waits.
+
+Downloads:
+
+- Until a new version is downloaded and verified, the previous one is served with
+  its own ETag, in `GET` as well as in listings.
+- A file that cannot be downloaded or stored is retried after 1 minute, doubling to
+  1 hour, or as soon as it changes again. Nothing else waits for it, the start of
+  the API included. A lost connection counts from the second time in a row.
+- While the local disk is full, one download at a time finds out if that changed.
+- A file that takes the name of a folder, or the reverse, replaces it. Folders
+  without files are not created in the mirror.
+
+Colliding names:
+
+- At startup the API finds out whether the filesystem of the mirror ignores letter
+  case or the Unicode form of names.
+- If several vault paths have the same local name, the first one in byte order
+  keeps it. The others are stored in `collisions/`. They can be read and written
+  as usual, but ripgrep does not search them. The same goes for the files below a
+  path that is a file itself.
+- After a rename that only changes the letter case of a folder, that folder can
+  keep its old name in the mirror, which then shows in ripgrep results.
+
+The engine has a status (connection, cursor, times of the last sync, counts and
+first paths of pending, unavailable and colliding files, connection budget,
+refused token) and can report each change of the mirror to an observer. Neither
+has an endpoint yet.
 
 ## Path Rules
 
@@ -88,6 +145,10 @@ Reject paths that:
 - escape `.ob1/api-cache/files/` after URL decoding
 
 Remote entries with such a path are left out of the mirror and the listing.
+
+A path is looked up exactly as given, and if that does not exist, in any other
+Unicode form with the same NFC form. New files and folders get the NFC form of the
+requested name, inside the folder that exists. Letter case is never ignored.
 
 Other dot paths, such as `.obsidian/plugins/x/main.js`, can be read and written:
 agents need them to inspect and fix plugins and styles.
@@ -119,7 +180,8 @@ X-Ob1-ETag: <sha256-of-plaintext-body>
 The body always matches the hash in the index, so this is the ETag that the
 listing shows. If the mirrored file does not match, for example because it was
 changed behind the server's back, the request returns `503 Service Unavailable`
-without a body or ETag.
+without a body or ETag. So does a file that was not downloaded yet, or cannot be;
+the error then says why. `Retry-After` says when to try again.
 
 If `{path}` is a folder, returns a JSON direct-child listing.
 
@@ -148,7 +210,22 @@ Writes raw request bytes as a vault file.
 - Missing `If-Match` for an existing file returns `428 Precondition Required`.
 - Non-matching `If-Match` returns `412 Precondition Failed`.
 - A path that exists as a folder returns `409 Conflict`.
-- Successful writes return the new `ETag` and a small JSON response.
+- Successful writes return the new `ETag` and a small JSON response with the `path`
+  that was written.
+- If the server has stored the file but the local copy could not be written, the
+  response also has `"mirror": "pending"`. The API repairs the copy by itself.
+
+The following applies to `PUT` and `DELETE`:
+
+- `503 Service Unavailable` with `Retry-After`: not connected, not up to date yet,
+  or another write takes too long. The file was not changed. Missing parent
+  folders may have been created.
+- `502 Bad Gateway` (connection lost, or an unknown reply) and `504 Gateway Timeout`
+  (no reply): the write was sent and may or may not be stored. The mirror shows
+  the truth after the reconnect.
+- `413 Content Too Large`, `PUT` only: the encrypted file is larger than the
+  `perFileMax` of the server, or 199 MiB if it did not send one. Nothing was sent.
+- `500 Internal Server Error`: the server refused the change.
 
 Example:
 
@@ -207,8 +284,9 @@ JSON list entries use this shape:
 }
 ```
 
-`type` is `file` or `folder`. Folders omit `etag`. JSON `etag` fields use the
-bare hash; HTTP `ETag` headers use the RFC-required quoted form.
+`type` is `file` or `folder`. Folders omit `etag`, and so do files that have no
+local copy yet. JSON `etag` fields use the bare hash; HTTP `ETag` headers use the
+RFC-required quoted form.
 
 ## Error Shape
 
@@ -228,14 +306,22 @@ operations, and temporary remote sync failures.
 
 ## Conflict Guarantees
 
-The local API enforces ETag checks immediately before remote mutation using the
-freshest metadata it can obtain.
+A write goes over the connection that also delivers the changes of other devices:
 
-The current Obsidian sync protocol documentation does not describe a server-side
-compare-and-swap precondition for `push` or delete operations. That means the
-API prevents stale agent mistakes and local concurrent API writes, but a remote
-client racing after the final metadata refresh may still win or lose according
-to the underlying sync server behavior.
+1. The API sends a ping and waits for the pong, so that it has applied everything
+   the server sent before.
+2. It checks `If-Match` against the version on the server, which can be newer than
+   the one in the mirror.
+3. It creates missing parent folders and repeats the check.
+4. It sends the file. If a change of the same file comes in before the last piece is
+   sent, it closes the connection to cancel the upload and repeats the check.
+5. It reports success only after the acknowledgement of every piece.
+
+The sync protocol has no compare-and-swap for `push` or delete operations. A change
+that the server accepts from another device after it sent the last message that the
+API has seen, and before it has the last piece of the upload, is overwritten. That
+window is about one round trip. Writes through the API itself are sent one by one
+and cannot overwrite each other.
 
 ## Out Of Scope
 

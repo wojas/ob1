@@ -37,6 +37,19 @@ use the bare hash, and If-Match accepts either form. A PUT with If-Match on a
 note that was deleted or renamed returns 412 instead of recreating it. A PUT with
 "If-None-Match: *" only creates a file and returns 412 if it exists.
 
+Startup waits until the mirror is complete, and fails if the sync server cannot
+be reached or rejects the account token. Files that cannot be downloaded are
+skipped and retried after 1 minute, doubling to 1 hour. While running, the API
+uses one connection to the sync server. It reconnects after 2 seconds, doubling
+to 60, with at most 12 connections in 10 minutes, also across restarts. Startup
+waits when that limit is reached.
+
+Without a connection, reads and searches continue from the mirror, while PUT and
+DELETE return 503 with a Retry-After header. A file larger than the limit of the
+sync server is refused with 413. If the connection breaks during an upload, the
+result is 502 or 504 and the file may or may not be stored: GET it after the
+reconnect before writing again.
+
 Operator diagnostics are written as JSON lines under .ob1/api-cache/logs/.
 These logs include paths, counts, sync decisions, and errors, but not bearer
 tokens or file bodies.

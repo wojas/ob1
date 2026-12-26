@@ -99,6 +99,28 @@ upstream. Startup also checks every mirrored file against its hash and downloads
 damaged ones again. A corrupt index is kept as `index.json.corrupt-<timestamp>`
 and the whole vault is downloaded again.
 
+The API uses one connection to the sync server for everything. When it breaks,
+it reconnects after 2 seconds, doubling to 60, and never opens more than 12
+connections in 10 minutes, also across restarts. After a rejected account token
+it waits 1 minute, doubling to 1 hour. Once a day it compares the mirror with the
+full remote listing.
+
+- Reads, listings and searches keep working from the mirror without a connection.
+  `PUT` and `DELETE` return `503` with `Retry-After` until it is back.
+- A file that cannot be downloaded does not stop the others. `GET` returns its
+  previous version, or `503` if there is none, and the download is retried after
+  1 minute, doubling to 1 hour.
+- Before each write, the API waits until it has every change that the sync server
+  sent earlier, and then checks the ETag. The sync protocol has no conditional
+  upload, so a change that another device makes during the last round trip of a
+  write can still be overwritten. It stays in the version history of Obsidian Sync.
+- If the connection breaks during an upload, the API returns `502` or `504`, because
+  the file may or may not be stored. `GET` shows which after the reconnect.
+- When two file names differ only in letter case or Unicode form and the local
+  filesystem cannot keep both, one keeps its name in the mirror. The other is
+  kept in `.ob1/api-cache/collisions/`: `GET`, `PUT` and `DELETE` work as usual,
+  but search does not find it.
+
 Useful endpoints:
 
 | Endpoint | Description |

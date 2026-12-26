@@ -617,7 +617,10 @@ Write:
 - New files: ` + "`PUT /api/notes/path.md`" + ` with the raw body. Add ` + "`If-None-Match: *`" + ` to be sure you create it: the API returns ` + "`412`" + ` if the file exists.
 - Existing files: first ` + "`GET`" + ` the file, then ` + "`PUT`" + ` with ` + "`If-Match: <etag-from-get>`" + `.
 - If ` + "`PUT`" + ` returns ` + "`412`" + `, refetch the file and merge manually before trying again. If the refetch returns ` + "`404`" + `, the note was deleted or renamed: look for it with ` + "`GET /api/list`" + ` and do not recreate it at the old path unless that is what you want.
-- Successful ` + "`PUT`" + ` returns the new ` + "`ETag`" + `.
+- Successful ` + "`PUT`" + ` returns the new ` + "`ETag`" + `. With ` + "`\"mirror\": \"pending\"`" + ` in the reply, the file is stored but GET and search show it a little later; do not send it again.
+- ` + "`503`" + ` means that nothing was written, because the API is not connected or not up to date. Wait for the seconds in ` + "`Retry-After`" + ` and send the same request again.
+- ` + "`502`" + ` or ` + "`504`" + ` means that the connection broke during the write, which may or may not be stored. Wait about ten seconds, ` + "`GET`" + ` the file, and write again only if your change is not there.
+- ` + "`413`" + ` means that the file is larger than the sync server accepts.
 
 Delete:
 
@@ -629,11 +632,12 @@ Search:
 - ` + "`GET /api/ripgrep?q=text`" + ` searches the synchronized Markdown mirror.
 - Safe options: ` + "`ignore_case=true`" + `, ` + "`fixed=true`" + `, ` + "`word=true`" + `, ` + "`context=N`" + `, ` + "`max_count=N`" + `.
 - Do not pass command-line flags in ` + "`q`" + `; it is treated as search data.
-- The Markdown mirror is intended to be complete and up to date while the API server is healthy; if sync is temporarily unavailable, wait briefly and retry.
+- The Markdown mirror is intended to be complete and up to date while the API server is healthy. Files that could not be downloaded yet are not searched; ` + "`GET`" + ` returns ` + "`503`" + ` for them and ` + "`GET /api/list`" + ` shows them without ` + "`etag`" + `.
 
 Path constraints:
 
 - Use slash-separated vault-relative paths.
 - Do not use absolute paths, ` + "`.`" + `, ` + "`..`" + `, backslashes, empty path segments, or NUL bytes.
+- Letter case matters: ` + "`Note.md`" + ` and ` + "`note.md`" + ` are two files. The Unicode form of accents does not; new files get composed (NFC) names. Use the ` + "`path`" + ` in the reply to a ` + "`PUT`" + ` from then on.
 - A path with a ` + "`.ob1`" + ` segment, in any letter case, is always refused. Other dot folders such as ` + "`.obsidian/`" + ` can be read and written; changes there affect the Obsidian apps, so make them only when asked.
 `
