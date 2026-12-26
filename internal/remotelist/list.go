@@ -227,7 +227,7 @@ func pullFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state va
 				i--
 				continue
 			}
-			if text := websocketErrorText(chunk, msg); text != "" {
+			if text := ErrorText(chunk); text != "" {
 				return nil, fmt.Errorf("server refused: %s", text)
 			}
 			return nil, fmt.Errorf("unexpected text frame during pull: %s", strings.TrimSpace(string(chunk)))
@@ -374,8 +374,8 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 		entriesByUID[push.UID] = push.Entry
 		return push.Cursor, true, nil
 	default:
-		if msg.Status == "err" || msg.Res == "err" {
-			return 0, false, errors.New(strings.TrimSpace(msg.Msg))
+		if text := explicitError(payload); text != "" {
+			return 0, false, errors.New(text)
 		}
 		return 0, false, nil
 	}
@@ -397,15 +397,11 @@ func awaitInitOK(logger *slog.Logger, conn *websocket.Conn) error {
 			continue
 		}
 
+		if text := explicitError(payload); text != "" {
+			return errors.New(text)
+		}
 		if msg.Res == "ok" {
 			return nil
-		}
-
-		if msg.Status == "err" || msg.Res == "err" {
-			if strings.TrimSpace(msg.Msg) == "" {
-				return errors.New("websocket init failed")
-			}
-			return errors.New(strings.TrimSpace(msg.Msg))
 		}
 
 		return fmt.Errorf("unexpected websocket init response: %s", strings.TrimSpace(string(payload)))

@@ -54,8 +54,10 @@ documentation and observed traffic.
   The official client waits for it but ignores its contents.
 - Unclear: what the server sends for an accepted piece, whether the reply to
   the last piece differs from the others, and what a rejected piece looks like.
-- Current client behavior: only `{"res":"ok"}` without an error field counts as
-  accepted. Any other reply fails the upload, and the error contains the reply.
+- Current client behavior: only `{"res":"ok"}` counts as accepted, and not if the
+  reply also has `err` or `error`, or `err` as its `status`. The same goes for the
+  replies to folder creations, renames and deletes. Any other reply fails the
+  upload, and the error contains the reply.
 - Why this matters: if the real server acknowledges in another form, `put` and
   API writes report a failure although the file was stored. The reverse, a
   rejected upload reported as stored, would lose the new text.

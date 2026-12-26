@@ -20,8 +20,6 @@ func TestPutFailsWhenUploadPieceIsNotAcknowledged(t *testing.T) {
 	etag := h.get("a.md").header.Get("ETag")
 
 	replies := map[string]int{
-		// The server says no.
-		`{"res":"ok","err":"boom"}`: http.StatusInternalServerError,
 		// Nobody knows what the server did.
 		`{}`:              http.StatusBadGateway,
 		`{"res":"weird"}`: http.StatusBadGateway,
@@ -40,6 +38,22 @@ func TestPutFailsWhenUploadPieceIsNotAcknowledged(t *testing.T) {
 		if got := h.get("a.md"); got.body != "old" || got.header.Get("ETag") != etag {
 			t.Fatalf("mirror changed after ack %s: %q", reply, got.body)
 		}
+	}
+
+	// The same for changes without a body.
+	for _, reply := range testserver.ErrorReplies {
+		h.remote.SetHook(faultOn("push", "a.md", testserver.Fault{Reply: reply}))
+		if resp := h.delete("a.md", etag); resp.status != http.StatusInternalServerError {
+			t.Fatalf("DELETE with reply %s: status=%d body=%s", reply, resp.status, resp.body)
+		}
+		h.remote.SetHook(faultOn("push", "dir", testserver.Fault{Reply: reply}))
+		if resp := h.put("dir/b.md", "b", nil); resp.status != http.StatusInternalServerError {
+			t.Fatalf("PUT with reply %s to the folder: status=%d body=%s", reply, resp.status, resp.body)
+		}
+	}
+	h.sync()
+	if got := h.get("a.md"); got.body != "old" || h.get("dir").status != http.StatusNotFound {
+		t.Fatalf("mirror changed after a refused change: %q", got.body)
 	}
 
 	h.remote.SetHook(nil)

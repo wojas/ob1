@@ -170,11 +170,10 @@ func (s *session) init(version int64, initial bool) error {
 		if reply.Op == "pong" {
 			continue
 		}
-		if reply.Res != "ok" {
-			if text := remotelist.ErrorText(data); text != "" {
-				// The official client takes every error here for a failed login.
-				return &refusedError{text: text, auth: true}
-			}
+		if done, err := remotelist.CheckPushReply(data); err != nil {
+			// The official client takes every error here for a failed login.
+			return &refusedError{text: err.Error(), auth: true}
+		} else if !done {
 			return fmt.Errorf("unexpected init reply: %.200s", strings.TrimSpace(string(data)))
 		}
 		if reply.PerFileMax != nil && *reply.PerFileMax > 0 {

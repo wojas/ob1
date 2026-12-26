@@ -9,11 +9,17 @@ import (
 )
 
 // ErrorReplies holds one example of each error reply shape known from the
-// protocol notes, for use as Fault.Reply. All of them mean "boom".
+// protocol notes, and combinations that must not pass for a success, for use as
+// Fault.Reply. All of them mean "boom".
 var ErrorReplies = []string{
 	`{"res":"err","msg":"boom"}`,
 	`{"status":"err","msg":"boom"}`,
 	`{"err":"boom"}`,
+	`{"error":"boom"}`,
+	`{"res":"ok","err":"boom"}`,
+	`{"res":"ok","error":"boom"}`,
+	`{"res":"ok","error":{"text":"boom"}}`,
+	`{"res":"ok","status":"err","msg":"boom"}`,
 }
 
 // Event describes a request that is about to be handled.

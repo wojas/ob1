@@ -30,11 +30,8 @@ type initMessage struct {
 }
 
 type serverMessage struct {
-	Op     string `json:"op"`
-	Res    string `json:"res"`
-	Status string `json:"status"`
-	Msg    string `json:"msg"`
-	Err    string `json:"err"`
+	Op  string `json:"op"`
+	Res string `json:"res"`
 }
 
 type pushMessage struct {
@@ -241,11 +238,7 @@ func (c Codec) decodeMetadata(encoded string) (string, error) {
 
 // DecodePullReply reads the reply to a pull request, which can be an error.
 func DecodePullReply(body []byte) (PullReply, error) {
-	var status serverMessage
-	if err := json.Unmarshal(body, &status); err != nil {
-		return PullReply{}, fmt.Errorf("decode pull response: %w", err)
-	}
-	if text := websocketErrorText(body, status); text != "" {
+	if text := ErrorText(body); text != "" {
 		return PullReply{}, fmt.Errorf("server refused: %w", &RefusedError{Text: text})
 	}
 	var reply PullReply
@@ -258,14 +251,11 @@ func DecodePullReply(body []byte) (PullReply, error) {
 // CheckPushReply reads the reply to a PushRequest. When it reports false
 // without an error, the server wants the body.
 func CheckPushReply(body []byte) (done bool, err error) {
-	var reply serverMessage
-	if err := json.Unmarshal(body, &reply); err != nil {
-		return false, fmt.Errorf("decode push response: %w", err)
+	ok, err := isOK(body)
+	if ok || err != nil {
+		return ok, err
 	}
-	if isOK(reply) {
-		return true, nil
-	}
-	if text := websocketErrorText(body, reply); text != "" {
+	if text := ErrorText(body); text != "" {
 		return false, &RefusedError{Text: text}
 	}
 	return false, nil
@@ -275,59 +265,90 @@ func CheckPushReply(body []byte) (done bool, err error) {
 // an upload piece. Anything else counts as a failed upload: reporting a stored
 // file as failed is recoverable, reporting a rejected one as stored is not.
 func CheckPieceReply(body []byte) error {
-	var ack serverMessage
-	if err := json.Unmarshal(body, &ack); err != nil {
-		return fmt.Errorf("decode push chunk response: %w", err)
+	ok, err := isOK(body)
+	if ok || err != nil {
+		return err
 	}
-	if isOK(ack) {
-		return nil
-	}
-	if text := websocketErrorText(body, ack); text != "" {
+	if text := ErrorText(body); text != "" {
 		return &RefusedError{Text: text}
 	}
 	return fmt.Errorf("unexpected reply to an upload piece, the upload may not be stored: %.200s", strings.TrimSpace(string(body)))
 }
 
-// ErrorText returns the message of an error reply, or "" for any other message.
-func ErrorText(body []byte) string {
+// isOK reports whether a reply says that the server did what was asked. One that
+// also names an error in any known way is a RefusedError.
+func isOK(body []byte) (bool, error) {
 	var reply serverMessage
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return false, fmt.Errorf("decode reply: %w", err)
+	}
+	if text := explicitError(body); text != "" {
+		return false, &RefusedError{Text: text}
+	}
+	return reply.Res == "ok", nil
+}
+
+// ErrorText returns the message of an error reply, or "" for any other message.
+// It is for replies that do not say that all is well: there, a message alone
+// counts as an error too.
+func ErrorText(body []byte) string {
+	if text := explicitError(body); text != "" {
+		return text
+	}
+	var reply struct {
+		Message any `json:"message"`
+		Msg     any `json:"msg"`
+	}
 	if err := json.Unmarshal(body, &reply); err != nil {
 		return ""
 	}
-	return websocketErrorText(body, reply)
-}
-
-func isOK(reply serverMessage) bool {
-	return reply.Res == "ok" && reply.Err == "" && reply.Status != "err"
-}
-
-func websocketErrorText(body []byte, response serverMessage) string {
-	if text := strings.TrimSpace(response.Err); text != "" {
-		return text
-	}
-	if response.Status == "err" || response.Res == "err" {
-		if text := strings.TrimSpace(response.Msg); text != "" {
-			return text
-		}
-		return "request failed"
-	}
-
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return ""
-	}
-
-	for _, key := range []string{"err", "error", "message", "msg"} {
-		value, ok := raw[key]
-		if !ok {
-			continue
-		}
-		var text string
-		if err := json.Unmarshal(value, &text); err == nil && strings.TrimSpace(text) != "" {
+	for _, value := range []any{reply.Message, reply.Msg} {
+		if text, _ := value.(string); strings.TrimSpace(text) != "" {
 			return strings.TrimSpace(text)
 		}
 	}
+	return ""
+}
 
+// explicitError returns the message of a reply that names an error, whatever else
+// it says: in a field "err" or "error" of any type, or as its status or result.
+func explicitError(body []byte) string {
+	var reply struct {
+		Err    any `json:"err"`
+		Error  any `json:"error"`
+		Status any `json:"status"`
+		Res    any `json:"res"`
+		Msg    any `json:"msg"`
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return ""
+	}
+	for _, value := range []any{reply.Err, reply.Error} {
+		switch value := value.(type) {
+		case nil:
+		case string:
+			if text := strings.TrimSpace(value); text != "" {
+				return text
+			}
+		case bool:
+			if value {
+				return "request failed"
+			}
+		default:
+			text, _ := json.Marshal(value)
+			return string(text)
+		}
+	}
+	for _, value := range []any{reply.Status, reply.Res} {
+		word, _ := value.(string)
+		if word = strings.ToLower(strings.TrimSpace(word)); word != "err" && word != "error" {
+			continue
+		}
+		if text, _ := reply.Msg.(string); strings.TrimSpace(text) != "" {
+			return strings.TrimSpace(text)
+		}
+		return "request failed"
+	}
 	return ""
 }
 

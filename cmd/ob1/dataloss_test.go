@@ -53,6 +53,44 @@ func TestFailedDownloadLeavesLocalFilesAlone(t *testing.T) {
 	}
 }
 
+func TestRefusedChangesFail(t *testing.T) {
+	server, err := testserver.New(testserver.Options{InitialFiles: map[string][]byte{"a.md": []byte("remote")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	cli := newCLIHarness(t, server.APIBaseURL())
+	loginAndSetup(t, cli, server)
+	cli.run("pull").requireSuccess(t)
+	cli.write("a.md", "local")
+	for _, reply := range testserver.ErrorReplies {
+		for _, tc := range []struct {
+			op   string
+			args []string
+		}{
+			{"push", []string{"put", "a.md"}},
+			{"chunk", []string{"put", "a.md"}},
+			{"push", []string{"rm", "a.md"}},
+			{"init", []string{"--no-cache", "list"}},
+		} {
+			server.SetHook(func(ev testserver.Event) testserver.Fault {
+				if ev.Op == tc.op {
+					return testserver.Fault{Reply: reply}
+				}
+				return testserver.Fault{}
+			})
+			result := cli.run(tc.args...)
+			result.requireFailure(t)
+			if !strings.Contains(result.stderr, "boom") {
+				t.Fatalf("%v with reply %s to %s: %v", tc.args, reply, tc.op, result.stderr)
+			}
+		}
+	}
+	if got := cli.read("a.md"); got != "local" {
+		t.Fatalf("a.md is %q", got)
+	}
+}
+
 func (h *cliHarness) write(path string, body string) {
 	h.t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
