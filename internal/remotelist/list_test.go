@@ -2,14 +2,7 @@ package remotelist
 
 import (
 	"encoding/json"
-	"log/slog"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
-	"time"
-
-	"github.com/gorilla/websocket"
 
 	"github.com/wojas/ob1/internal/obsidianapi"
 	"github.com/wojas/ob1/internal/vaultcrypto"
@@ -155,36 +148,6 @@ func TestApplySnapshotMessageDeletesAllDuplicatePathUIDs(t *testing.T) {
 	}
 	if _, exists := entriesByUID[3]; !exists {
 		t.Fatalf("unrelated entry was deleted: %#v", entriesByUID)
-	}
-}
-
-func TestReadWatchJSONMessageTimesOutIdleConnection(t *testing.T) {
-	upgrader := websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool { return true },
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		time.Sleep(200 * time.Millisecond)
-	}))
-	t.Cleanup(server.Close)
-
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
-	}
-	defer conn.Close()
-
-	_, err = readWatchJSONMessageWithTimeout(slog.Default(), conn, 20*time.Millisecond)
-	if err == nil {
-		t.Fatal("expected idle websocket read to time out")
-	}
-	if !strings.Contains(strings.ToLower(err.Error()), "timeout") {
-		t.Fatalf("expected timeout error, got %v", err)
 	}
 }
 

@@ -43,15 +43,6 @@ type Upload struct {
 	MTime int64
 }
 
-const (
-	watchKeepaliveInterval = 30 * time.Second
-	watchIdleTimeout       = 2 * time.Minute
-)
-
-type pingRequest struct {
-	Op string `json:"op"`
-}
-
 func Snapshot(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState) ([]Entry, error) {
 	snapshot, err := SyncEntries(ctx, logger, token, state, nil, false)
 	if err != nil {
@@ -91,113 +82,6 @@ func SyncEntries(ctx context.Context, logger *slog.Logger, token string, state v
 		Entries: entries,
 		SavedAt: time.Now().UTC(),
 	}, nil
-}
-
-func WatchEntries(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, cached *CacheState, onSnapshot func(CacheState) error) error {
-	if strings.TrimSpace(token) == "" {
-		return errors.New("missing auth token")
-	}
-	if onSnapshot == nil {
-		return errors.New("missing snapshot callback")
-	}
-
-	startVersion := int64(0)
-	initial := true
-	baselineEntries := []Entry(nil)
-	if cached != nil {
-		startVersion = cached.Version
-		initial = false
-		baselineEntries = append([]Entry(nil), cached.Entries...)
-	}
-
-	rawKey, conn, err := dialAndInit(ctx, logger, token, state, startVersion, initial)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
-	}()
-
-	keepaliveDone := make(chan struct{})
-	defer close(keepaliveDone)
-	go watchKeepalive(ctx, logger, conn, keepaliveDone)
-
-	entries, version, err := snapshotEntriesWithReader(logger, conn, rawKey, state, baselineEntries, readWatchJSONMessage)
-	if err != nil {
-		return err
-	}
-	if err := onSnapshot(CacheState{
-		Version: version,
-		Entries: entries,
-		SavedAt: time.Now().UTC(),
-	}); err != nil {
-		return err
-	}
-
-	entriesByUID := make(map[int64]Entry, len(entries))
-	for _, entry := range entries {
-		entriesByUID[entry.UID] = entry
-	}
-
-	for {
-		payload, err := readWatchJSONMessage(logger, conn)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
-		}
-
-		nextVersion, changed, err := applySnapshotMessage(rawKey, state, entriesByUID, payload)
-		if err != nil {
-			return err
-		}
-		if !changed {
-			continue
-		}
-		if nextVersion > 0 {
-			version = nextVersion
-		}
-
-		nextEntries := make([]Entry, 0, len(entriesByUID))
-		for _, entry := range entriesByUID {
-			nextEntries = append(nextEntries, entry)
-		}
-		sort.Slice(nextEntries, func(i, j int) bool {
-			if nextEntries[i].Path == nextEntries[j].Path {
-				return nextEntries[i].UID < nextEntries[j].UID
-			}
-			return nextEntries[i].Path < nextEntries[j].Path
-		})
-		if err := onSnapshot(CacheState{
-			Version: version,
-			Entries: nextEntries,
-			SavedAt: time.Now().UTC(),
-		}); err != nil {
-			return err
-		}
-	}
-}
-
-func watchKeepalive(ctx context.Context, logger *slog.Logger, conn *websocket.Conn, done <-chan struct{}) {
-	ticker := time.NewTicker(watchKeepaliveInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-done:
-			return
-		case <-ticker.C:
-			if err := writeJSONMessage(logger, conn, pingRequest{Op: "ping"}); err != nil {
-				logger.Debug("websocket keepalive failed", "error", err)
-				return
-			}
-		}
-	}
 }
 
 func ReadFile(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, targetPath string, cached *CacheState, useCache bool) ([]byte, CacheState, error) {
@@ -393,17 +277,13 @@ func dialAndInit(ctx context.Context, logger *slog.Logger, token string, state v
 }
 
 func snapshotEntries(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state vaultstore.VaultState, baseline []Entry) ([]Entry, int64, error) {
-	return snapshotEntriesWithReader(logger, conn, rawKey, state, baseline, readJSONMessage)
-}
-
-func snapshotEntriesWithReader(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state vaultstore.VaultState, baseline []Entry, read func(*slog.Logger, *websocket.Conn) ([]byte, error)) ([]Entry, int64, error) {
 	entriesByUID := make(map[int64]Entry, len(baseline))
 	for _, entry := range baseline {
 		entriesByUID[entry.UID] = entry
 	}
 
 	for {
-		payload, err := read(logger, conn)
+		payload, err := readJSONMessage(logger, conn)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -557,17 +437,6 @@ func readJSONMessage(logger *slog.Logger, conn *websocket.Conn) ([]byte, error) 
 	logger.Debug("websocket recv", "payload", logutil.RedactJSON(body))
 
 	return body, nil
-}
-
-func readWatchJSONMessage(logger *slog.Logger, conn *websocket.Conn) ([]byte, error) {
-	return readWatchJSONMessageWithTimeout(logger, conn, watchIdleTimeout)
-}
-
-func readWatchJSONMessageWithTimeout(logger *slog.Logger, conn *websocket.Conn, idleTimeout time.Duration) ([]byte, error) {
-	if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
-		return nil, fmt.Errorf("set websocket read deadline: %w", err)
-	}
-	return readJSONMessage(logger, conn)
 }
 
 func readCommandResponse(logger *slog.Logger, conn *websocket.Conn) ([]byte, error) {
