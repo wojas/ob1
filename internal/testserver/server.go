@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -49,6 +50,10 @@ type Options struct {
 	// PerFileMax is sent in the init reply and enforced on the encrypted size
 	// of uploads. Zero means the default of 199 MiB.
 	PerFileMax int64
+	// IdleClose makes the server close a connection this long after the last
+	// message of the client; websocket pings and pongs do not count. The real
+	// server does it after about two minutes. Zero means never.
+	IdleClose time.Duration
 }
 
 type Server struct {
@@ -65,6 +70,7 @@ type Server struct {
 
 	mu         sync.Mutex
 	perFileMax int64
+	idleClose  time.Duration
 	signOuts   int
 	hook       Hook
 	noEcho     bool
@@ -91,6 +97,7 @@ type entry struct {
 	CTime       int64
 	MTime       int64
 	Device      string
+	Stored      int64 // when the server stored it
 }
 
 type pushEnvelope struct {
@@ -115,6 +122,17 @@ type pullRequest struct {
 
 type historyRequest struct {
 	Path string `json:"path"`
+}
+
+type historyItem struct {
+	UID         int64   `json:"uid"`
+	TS          int64   `json:"ts"`
+	Path        string  `json:"path"`
+	RelatedPath *string `json:"relatedpath"`
+	Size        *int64  `json:"size"` // null for a tombstone
+	Device      string  `json:"device"`
+	Folder      bool    `json:"folder"`
+	Deleted     bool    `json:"deleted"`
 }
 
 type pushRequest struct {
@@ -183,6 +201,7 @@ func New(opts Options) (*Server, error) {
 		token:         withDefault(opts.Token, defaultToken),
 		vaultPassword: withDefault(opts.VaultPassword, defaultVaultPassword),
 		perFileMax:    opts.PerFileMax,
+		idleClose:     opts.IdleClose,
 		clients:       make(map[*client]bool),
 		garbled:       make(map[string]bool),
 		lastUID:       100,
@@ -552,7 +571,7 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if handle {
-		if err := c.sendJSON(map[string]any{"res": "ok", "perFileMax": s.perFileMax}); err != nil {
+		if err := c.sendJSON(map[string]any{"res": "ok", "perFileMax": s.perFileMax, "userId": 1}); err != nil {
 			return
 		}
 		if fault, handle = s.runHook(c, Event{Conn: c.number, Op: "replay"}); handle {
@@ -567,8 +586,15 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 
 	var pending *pendingUpload
 	for {
+		if s.idleClose > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(s.idleClose))
+		}
 		messageType, message, err := conn.ReadMessage()
 		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				_ = conn.WriteControl(websocket.CloseMessage, nil, time.Now().Add(time.Second))
+			}
 			return
 		}
 		if c.isMuted() {
@@ -692,10 +718,10 @@ func (s *Server) handlePull(c *client, req pullRequest, midPull func()) error {
 	s.mu.Lock()
 	current, ok := s.entriesByID[req.UID]
 	s.mu.Unlock()
-	if !ok || current.Folder {
+	if ok && current.Folder {
 		return errors.New("unknown file")
 	}
-	if current.Deleted {
+	if !ok || current.Deleted {
 		return c.sendJSON(map[string]any{"deleted": true})
 	}
 
@@ -736,24 +762,39 @@ func (s *Server) handlePull(c *client, req pullRequest, midPull func()) error {
 }
 
 // handleHistory sends all revisions of exactly this path, newest first, tombstones
-// included. That is an assumption, see spec/open-questions.md.
+// included. What a path had before a rename stays in the history of the old path.
+// The "last" of the request is ignored: its meaning is not known.
 func (s *Server) handleHistory(c *client, filePath string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	items := []pushEnvelope{}
+	items := []historyItem{}
 	for uid := s.lastUID; uid > 0; uid-- {
 		revision, ok := s.entriesByID[uid]
 		if !ok || revision.Path != filePath {
 			continue
 		}
-		item, err := s.encodePush(revision)
+		push, err := s.encodePush(revision)
 		if err != nil {
 			return err
 		}
+		item := historyItem{
+			UID:     push.UID,
+			TS:      revision.Stored,
+			Path:    push.Path,
+			Device:  push.Device,
+			Folder:  push.Folder,
+			Deleted: push.Deleted,
+		}
+		if push.RelatedPath != "" {
+			item.RelatedPath = &push.RelatedPath
+		}
+		if !push.Deleted {
+			item.Size = &push.Size
+		}
 		items = append(items, item)
 	}
-	return c.sendJSON(map[string]any{"items": items})
+	return c.sendJSON(map[string]any{"items": items, "more": false})
 }
 
 func (s *Server) handlePushStart(c *client, decodedPath string, req pushRequest) (*pendingUpload, error) {
@@ -851,8 +892,7 @@ func (s *Server) finishUpload(c *client, upload pendingUpload) error {
 // events. It holds the lock throughout, so no change is missed or reordered.
 //
 // Only the newest revision of each path is sent, in uid order. Tombstones are
-// sent unless initial is set. Whether the real server does the same is recorded
-// in spec/open-questions.md.
+// sent unless initial is set. The real server does the same.
 func (s *Server) replay(c *client, version int64, initial bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -892,6 +932,7 @@ func (s *Server) replay(c *client, version int64, initial bool) error {
 // commitLocked stores next as a new revision with its own uid and sends it to
 // the subscribed connections. from is the uploading connection, or nil.
 func (s *Server) commitLocked(from *client, next *entry) error {
+	next.Stored = time.Now().UnixMilli()
 	next.Device = defaultDevice
 	if from != nil {
 		next.Device = from.device

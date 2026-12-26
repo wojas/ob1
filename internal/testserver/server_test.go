@@ -2,6 +2,8 @@ package testserver
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -60,16 +62,32 @@ func TestHistoryHasTheRevisionsOfThePath(t *testing.T) {
 	must(t, s.SetFileBody("a.md", []byte("three")))
 	must(t, s.RenameFile("a.md", "c.md"))
 	c := dial(t, s, 0, true)
-	for path, want := range map[string][]int64{"a.md": {0, 5, 3}, "c.md": {5}, "none.md": {}} {
+	for path, want := range map[string][]string{"a.md": {"null null", "5 null", "3 null"}, "c.md": {"5 a.md"}, "none.md": {}} {
 		c.sendJSON(map[string]any{"op": "history", "path": c.encode(path), "last": 1000})
-		var reply struct{ Items []struct{ Size int64 } }
-		must(t, json.Unmarshal([]byte(c.readRaw()), &reply))
-		got := []int64{}
-		for _, item := range reply.Items {
-			got = append(got, item.Size)
+		var reply struct {
+			Items []map[string]any
+			More  *bool
 		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("history of %s has sizes %v, want %v", path, got, want)
+		must(t, json.Unmarshal([]byte(c.readRaw()), &reply))
+		got := []string{}
+		for _, item := range reply.Items {
+			size, related := "null", "null"
+			if item["size"] != nil {
+				size = fmt.Sprint(item["size"])
+			}
+			if item["relatedpath"] == c.encode("a.md") {
+				related = "a.md"
+			}
+			got = append(got, size+" "+related)
+			if fields := slices.Sorted(maps.Keys(item)); !slices.Equal(fields, []string{"deleted", "device", "folder", "path", "relatedpath", "size", "ts", "uid"}) {
+				t.Errorf("fields %v", fields)
+			}
+			if item["ts"] == 0.0 || item["path"] != c.encode(path) || item["deleted"] != (size == "null") {
+				t.Errorf("item %v", item)
+			}
+		}
+		if !slices.Equal(got, want) || reply.More == nil || *reply.More {
+			t.Fatalf("history of %s has %q, want %q; more=%v", path, got, want, reply.More)
 		}
 	}
 }
@@ -88,6 +106,34 @@ func TestChangesReachOtherConnectionsAndSender(t *testing.T) {
 	sender.sendJSON(map[string]any{"op": "push", "path": sender.encode("dir/a.md"), "deleted": true})
 	sender.wantRaw(`{"res":"ok"}`)
 	other.want([]string{other.event()}, "-dir/a.md")
+}
+
+func TestPullOfAnUnknownUID(t *testing.T) {
+	c := dial(t, newServer(t, Options{}), 0, true)
+	c.sendJSON(map[string]any{"op": "pull", "uid": 1_000_000})
+	c.wantRaw(`{"deleted":true}`)
+	c.sendJSON(map[string]any{"op": "ping"})
+	c.wantRaw(`{"op":"pong"}`)
+}
+
+func TestIdleClose(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	c := dial(t, newServer(t, Options{IdleClose: idle}), 0, true)
+	started := time.Now()
+	for time.Since(started) < 2*idle {
+		c.sendJSON(map[string]any{"op": "ping"})
+		c.wantRaw(`{"op":"pong"}`)
+		time.Sleep(idle / 10)
+	}
+	// Websocket pings do not count.
+	go func() {
+		for c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) == nil {
+			time.Sleep(idle / 10)
+		}
+	}()
+	if _, _, err := c.conn.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseNoStatusReceived) {
+		t.Fatalf("idle connection: %v", err)
+	}
 }
 
 func TestPingAndPerFileMax(t *testing.T) {

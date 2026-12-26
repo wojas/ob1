@@ -56,9 +56,8 @@ func TestRunAllSteps(t *testing.T) {
 			t.Errorf("step %d is %s with %d facts", step.Number, step.Status, len(step.Facts))
 		}
 	}
-	// The test server closes the connection after the error of step 7.
 	accepted, _ := server.Connections()
-	if got := report.Totals; accepted != maxConnections || got.Connections != accepted || got.MessagesSent > 60 || got.BytesSent > 8*mib {
+	if got := report.Totals; accepted != maxConnections-1 || got.Connections != accepted || got.MessagesSent > 60 || got.BytesSent > 8*mib {
 		t.Errorf("%d connections accepted, totals %+v", accepted, got)
 	}
 	t.Logf("totals: %+v", report.Totals)
@@ -79,7 +78,7 @@ func TestRunAllSteps(t *testing.T) {
 		{6, "pull of the file: the body is the expected one", true},
 		{6, "pieces of the pull", 3},
 		{6, "the event comes between two pieces", "inconclusive, it came after the last piece"},
-		{7, "it is an error reply", true},
+		{7, "it is an error reply", false},
 		{8, "the path is in a new listing", false},
 		{9, "events for that note", 1},
 		{9, "the replay has a tombstone for the empty note", true},
@@ -103,7 +102,7 @@ func TestRunAllSteps(t *testing.T) {
 			t.Errorf("a secret was written")
 		}
 	}
-	if got := strings.Count(transcript.String(), `"keyhash":"<redacted>"`); got != maxConnections {
+	if got := strings.Count(transcript.String(), `"keyhash":"<redacted>"`); got != maxConnections-1 {
 		t.Errorf("%d init messages in the transcript", got)
 	}
 	if !strings.Contains(transcript.String(), `"path_decrypted":"note.md"`) || !strings.Contains(transcript.String(), `"relatedpath_decrypted":"ob1-probe-`) {
@@ -142,7 +141,7 @@ func TestRunRecordsOtherBehavior(t *testing.T) {
 		if got, _ := fact(t, report, 11, "history of the new path").(string); !strings.HasPrefix(got, "not asked") {
 			t.Errorf("second history request: %v", got)
 		}
-		if report.Totals.Connections != maxConnections {
+		if report.Totals.Connections != maxConnections-1 {
 			t.Errorf("%d connections", report.Totals.Connections)
 		}
 	})
@@ -155,6 +154,8 @@ func TestRunRecordsOtherBehavior(t *testing.T) {
 				fault.Drop = true
 			case ev.Op == "pull" && strings.HasSuffix(ev.Path, "-note.md"):
 				fault.Reply = `{"err":"gone"}`
+			case ev.Op == "pull" && ev.Path == "":
+				fault.Drop = true
 			}
 			return fault
 		})
@@ -171,8 +172,8 @@ func TestRunRecordsOtherBehavior(t *testing.T) {
 		if must(t, err); string(body) != `{"err":"gone"}` {
 			t.Errorf("pull reply %s", body)
 		}
-		// The test server closes B after the error of step 7, so this run needs
-		// every connection of the limit but the last.
+		// The server closes B in step 7 too, so this run needs every connection of
+		// the limit.
 		if report.Totals.Connections != maxConnections+1 {
 			t.Errorf("%d connections", report.Totals.Connections)
 		}
@@ -261,7 +262,7 @@ func TestSilence(t *testing.T) {
 					// Only A is to be closed, and it is the last but one.
 					time.AfterFunc(100*time.Millisecond, func() {
 						server.SetHook(func(ev testserver.Event) testserver.Fault {
-							return testserver.Fault{Drop: ev.Op == "ping" && ev.Conn == 5}
+							return testserver.Fault{Drop: ev.Op == "ping" && ev.Conn == 4}
 						})
 					})
 				}
@@ -279,13 +280,13 @@ func TestSilence(t *testing.T) {
 		for _, line := range lines(t, transcript) {
 			message, _ := line.Message.(map[string]any)
 			if line.Dir == "sent" && message["op"] == "init" {
-				inSilence = line.Conn == "B3"
+				inSilence = line.Conn == "B2"
 			}
 			if inSilence && line.Dir == "sent" && message["op"] == "ping" {
 				pings[line.Conn]++
 			}
 		}
-		if pings["A3"] != 1 || pings["B3"] < 3 {
+		if pings["A3"] != 1 || pings["B2"] < 3 {
 			t.Errorf("pings during the silence: %v", pings)
 		}
 	}
