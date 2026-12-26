@@ -137,7 +137,7 @@ func (c Codec) Init(token string, version int64, initial bool) any {
 // The server knows the credentials by now and could repeat them, so no error has
 // more of an unknown reply than its shape, or an error text without them.
 func (c Codec) CheckInitReply(token string, body []byte) error {
-	if ok, _ := isOK(body); ok {
+	if reply, err := decodeReply(body); err == nil && reply.Res == "ok" {
 		return nil
 	}
 	hide := func(text string) string {
@@ -331,44 +331,67 @@ func DecodePullReply(body []byte) (PullReply, error) {
 	return reply, nil
 }
 
-// CheckPushReply reads the reply to a PushRequest. When it reports false
-// without an error, the server wants the body.
+// CheckPushReply reads the reply to a PushRequest: {"res":"ok"} means that the
+// server did it, {"res":"next"} that it wants the body. Then done is false. After
+// any other reply nothing may be sent, because nobody knows what it would mean.
 func CheckPushReply(body []byte) (done bool, err error) {
-	ok, err := isOK(body)
-	if ok || err != nil {
-		return ok, err
+	reply, err := decodeReply(body)
+	if err != nil {
+		return false, err
 	}
-	if text := ErrorText(body); text != "" {
-		return false, &RefusedError{Text: text}
+	switch reply.Res {
+	case "ok":
+		return true, nil
+	case "next":
+		return false, nil
 	}
-	return false, nil
+	return false, unexpectedReply("a push", body)
 }
 
-// CheckPieceReply accepts only the one reply known to mean that the server took
-// an upload piece. Anything else counts as a failed upload: reporting a stored
-// file as failed is recoverable, reporting a rejected one as stored is not.
-func CheckPieceReply(body []byte) error {
-	ok, err := isOK(body)
-	if ok || err != nil {
+// CheckPieceReply accepts only the replies known to mean that the server took an
+// upload piece: {"op":"ok"} for the last one, {"op":"next"} for the others.
+// Anything else counts as a failed upload: reporting a stored file as failed is
+// recoverable, reporting a rejected one as stored is not.
+func CheckPieceReply(body []byte, last bool) error {
+	reply, err := decodeReply(body)
+	if err != nil {
 		return err
 	}
+	want := "next"
+	if last {
+		want = "ok"
+	}
+	if reply.Op != want {
+		return unexpectedReply("an upload piece", body)
+	}
+	return nil
+}
+
+// IsReplyOp reports whether a message with this "op" is the reply to an upload
+// piece. Those are the only replies that have an "op"; other messages with one are
+// events.
+func IsReplyOp(op string) bool {
+	return op == "next" || op == "ok"
+}
+
+// decodeReply reads a reply. One that names an error in any known way is a
+// RefusedError, whatever else it says.
+func decodeReply(body []byte) (serverMessage, error) {
+	var reply serverMessage
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return reply, fmt.Errorf("decode reply: %w", err)
+	}
+	if text := explicitError(body); text != "" {
+		return reply, &RefusedError{Text: text}
+	}
+	return reply, nil
+}
+
+func unexpectedReply(what string, body []byte) error {
 	if text := ErrorText(body); text != "" {
 		return &RefusedError{Text: text}
 	}
-	return fmt.Errorf("unexpected reply to an upload piece, the upload may not be stored: %.200s", strings.TrimSpace(string(body)))
-}
-
-// isOK reports whether a reply says that the server did what was asked. One that
-// also names an error in any known way is a RefusedError.
-func isOK(body []byte) (bool, error) {
-	var reply serverMessage
-	if err := json.Unmarshal(body, &reply); err != nil {
-		return false, fmt.Errorf("decode reply: %w", err)
-	}
-	if text := explicitError(body); text != "" {
-		return false, &RefusedError{Text: text}
-	}
-	return reply.Res == "ok", nil
+	return fmt.Errorf("unexpected reply to %s, the change may not be stored: %.200s", what, strings.TrimSpace(string(body)))
 }
 
 // ErrorText returns the message of an error reply, or "" for any other message.

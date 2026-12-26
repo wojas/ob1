@@ -68,6 +68,72 @@ func TestRemoteEditDuringAWriteIsNotOverwritten(t *testing.T) {
 	}
 }
 
+func TestUploadInPieces(t *testing.T) {
+	h := newHarness(t, map[string]string{"a.md": "old"}, nil)
+	pieces := h.countOps("chunk")
+	h.put("a.md", "one piece")
+	h.put("b.md", strings.Repeat("x", 5<<20))
+	h.put("empty.md", "")
+	if got := pieces(); got != 1+3 {
+		t.Fatalf("%d pieces", got)
+	}
+	h.sync()
+	h.requireEqual()
+	h.requireConnections(1)
+}
+
+func TestWrongReplyToAnUpload(t *testing.T) {
+	big := strings.Repeat("x", 5<<20)
+	for _, tc := range testserver.WrongUploadReplies {
+		t.Run(fmt.Sprintf("piece %d, %s", tc.Chunk, tc.Reply), func(t *testing.T) {
+			h := newHarness(t, map[string]string{"a.md": "old"}, nil)
+			var pieces atomic.Int32
+			h.server.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+				if ev.Op == "chunk" {
+					pieces.Add(1)
+				}
+				if (ev.Op == "push" || ev.Op == "chunk") && ev.Chunk == tc.Chunk {
+					fault.Reply = tc.Reply
+				}
+				return fault
+			})
+			_, err := h.engine.Put(h.ctx, "a.md", []byte(big), anything)
+			var unknown *UnknownOutcomeError
+			var refused *remotelist.RefusedError
+			if strings.Contains(tc.Reply, "boom") {
+				if !errors.As(err, &refused) {
+					t.Fatalf("put: %v", err)
+				}
+			} else if !errors.As(err, &unknown) || unknown.Timeout {
+				t.Fatalf("put: %v", err)
+			}
+			h.server.SetHook(nil)
+			h.sync()
+			h.requireEqual()
+			if got := int(pieces.Load()); got != tc.Chunk || h.read("a.md") != "old" {
+				t.Fatalf("%d pieces sent, a.md is %.20q", got, h.read("a.md"))
+			}
+		})
+	}
+}
+
+// A reply to a piece that comes when no upload is waiting for it means that the
+// replies are out of step. It must not be taken for an event and ignored.
+func TestPieceReplyWithoutAnUpload(t *testing.T) {
+	for _, reply := range []string{`{"op":"ok"}`, `{"op":"next"}`} {
+		h := newHarness(t, map[string]string{"a.md": "old"}, nil)
+		h.server.SetHook(on("ping", "", testserver.Fault{Reply: reply}))
+		var notReady *NotReadyError
+		if _, err := h.engine.Put(h.ctx, "a.md", []byte("new"), anything); !errors.As(err, &notReady) || !strings.Contains(err.Error(), "no request asked for") {
+			t.Fatalf("put after a stray %s: %v", reply, err)
+		}
+		h.server.SetHook(nil)
+		h.sync()
+		h.put("a.md", "new")
+		h.requireConnections(2)
+	}
+}
+
 // Own writes must neither be undone by the event stream nor be downloaded, with
 // and without an echo from the server.
 func TestOwnWritesStayInTheMirror(t *testing.T) {

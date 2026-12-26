@@ -99,13 +99,33 @@ func TestChangesReachOtherConnectionsAndSender(t *testing.T) {
 	// The echo comes before the final acknowledgement.
 	sender.upload("dir/a.md", "body", 1)
 	sender.want([]string{sender.event(), sender.event()}, "dir", "dir/a.md")
-	sender.wantRaw(`{"res":"ok"}`)
+	sender.wantRaw(`{"op":"ok"}`)
 	other.want([]string{other.event(), other.event()}, "dir", "dir/a.md")
 
 	s.SetEcho(false)
 	sender.sendJSON(map[string]any{"op": "push", "path": sender.encode("dir/a.md"), "deleted": true})
 	sender.wantRaw(`{"res":"ok"}`)
 	other.want([]string{other.event()}, "-dir/a.md")
+}
+
+func TestUploadReplies(t *testing.T) {
+	s := newServer(t, Options{InitialFiles: map[string][]byte{"old.md": []byte("old")}})
+	c := dial(t, s, 0, true)
+	c.upload("big.md", "three pieces", 3) // checks the replies up to the last piece
+	c.want([]string{c.event()}, "big.md")
+	c.wantRaw(`{"op":"ok"}`)
+
+	c.sendJSON(map[string]any{"op": "push", "path": c.encode("empty.md"), "hash": c.encode(vaultcrypto.PlaintextHash(nil)), "size": 0, "pieces": 0})
+	c.want([]string{c.event()}, "empty.md")
+	c.wantRaw(`{"res":"ok"}`)
+
+	// A rename needs no body and leaves the old path alone.
+	c.sendJSON(map[string]any{"op": "push", "path": c.encode("new.md"), "relatedpath": c.encode("old.md"), "size": 31, "pieces": 1})
+	c.want([]string{c.event()}, "new.md<old.md")
+	c.wantRaw(`{"res":"ok"}`)
+	if body, ok := s.FileBody("old.md"); !ok || string(body) != "old" {
+		t.Fatalf("old path after the rename: %q, %v", body, ok)
+	}
 }
 
 func TestPullOfAnUnknownUID(t *testing.T) {
@@ -152,7 +172,7 @@ func TestPingAndPerFileMax(t *testing.T) {
 	}
 	c.upload("small.md", "x", 1)
 	c.event()
-	c.wantRaw(`{"res":"ok"}`)
+	c.wantRaw(`{"op":"ok"}`)
 }
 
 func TestErrorReplies(t *testing.T) {
@@ -420,11 +440,11 @@ func (c *testClient) upload(path string, body string, pieces int) {
 		"op": "push", "path": c.encode(path), "hash": c.encode(vaultcrypto.PlaintextHash([]byte(body))),
 		"size": len(encrypted), "pieces": pieces,
 	})
-	c.wantRaw(`{"res":"continue"}`)
+	c.wantRaw(`{"res":"next"}`)
 	size := (len(encrypted) + pieces - 1) / pieces
 	for i := range pieces {
 		if i > 0 {
-			c.wantRaw(`{"res":"ok"}`)
+			c.wantRaw(`{"op":"next"}`)
 		}
 		piece := encrypted[i*size : min((i+1)*size, len(encrypted))]
 		must(c.t, c.conn.WriteMessage(websocket.BinaryMessage, piece))

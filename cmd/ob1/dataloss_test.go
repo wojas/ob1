@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wojas/ob1/internal/testserver"
@@ -88,6 +89,46 @@ func TestRefusedChangesFail(t *testing.T) {
 	}
 	if got := cli.read("a.md"); got != "local" {
 		t.Fatalf("a.md is %q", got)
+	}
+}
+
+func TestPutChecksTheReplyToEachPiece(t *testing.T) {
+	server, err := testserver.New(testserver.Options{InitialFiles: map[string][]byte{"big.md": []byte("remote")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	cli := newCLIHarness(t, server.APIBaseURL())
+	loginAndSetup(t, cli, server)
+	big := strings.Repeat("x", 5<<20)
+	cli.write("big.md", big)
+	cli.write("small.md", "one piece")
+
+	for _, tc := range testserver.WrongUploadReplies {
+		server.SetHook(func(ev testserver.Event) testserver.Fault {
+			if (ev.Op == "push" || ev.Op == "chunk") && ev.Chunk == tc.Chunk {
+				return testserver.Fault{Reply: tc.Reply}
+			}
+			return testserver.Fault{}
+		})
+		result := cli.run("put", "big.md")
+		result.requireFailure(t)
+		if !strings.Contains(result.stderr, "unexpected reply") && !strings.Contains(result.stderr, "boom") {
+			t.Fatalf("reply %s to piece %d: %s", tc.Reply, tc.Chunk, result.stderr)
+		}
+	}
+
+	var pieces atomic.Int32
+	server.SetHook(func(ev testserver.Event) testserver.Fault {
+		if ev.Op == "chunk" {
+			pieces.Add(1)
+		}
+		return testserver.Fault{}
+	})
+	cli.run("put", "big.md", "small.md").requireSuccess(t)
+	contents := server.Contents()
+	if contents["big.md"] != big || contents["small.md"] != "one piece" || pieces.Load() != 3+1 {
+		t.Fatalf("%d pieces sent, small.md is %q", pieces.Load(), contents["small.md"])
 	}
 }
 

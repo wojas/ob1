@@ -830,7 +830,7 @@ func sendPush(logger *slog.Logger, conn *websocket.Conn, req PushRequest, encryp
 			return err
 		}
 
-		if err := CheckPieceReply(ackBody); err != nil {
+		if err := CheckPieceReply(ackBody, end == len(encryptedBody)); err != nil {
 			return err
 		}
 	}

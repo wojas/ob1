@@ -22,6 +22,31 @@ var ErrorReplies = []string{
 	`{"res":"ok","status":"err","msg":"boom"}`,
 }
 
+// WrongUploadReplies holds replies to the parts of an upload of three pieces that
+// must make it fail, because they are not the one that belongs there. Chunk is as in
+// Event; 0 stands for the metadata.
+var WrongUploadReplies = []struct {
+	Chunk int
+	Reply string
+}{
+	{0, `{}`},
+	{0, `{"op":"next"}`},
+	{0, `{"op":"ok"}`},
+	{0, `{"res":"later"}`},
+	{0, `{"res":"next","err":"boom"}`},
+	{0, `{"res":"ok","err":"boom"}`},
+	{1, `{"op":"ok"}`},
+	{1, `{"res":"ok"}`},
+	{1, `{"res":"next"}`},
+	{1, `{"op":"next","err":"boom"}`},
+	{2, `{"op":"ok"}`},
+	{3, `{"op":"next"}`},
+	{3, `{"res":"ok"}`},
+	{3, `{"res":"ok","err":"boom"}`},
+	{3, `{"op":"ok","err":"boom"}`},
+	{3, `{"op":"ok","status":"err","msg":"boom"}`},
+}
+
 // Event describes a request that is about to be handled.
 type Event struct {
 	// Conn numbers the websocket connections in the order the server accepted

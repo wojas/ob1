@@ -696,15 +696,17 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 			}
 
 			pending.buffer.Write(message)
+			reply := "next"
 			if pending.received == pending.pieces {
 				if err := s.finishUpload(c, *pending); err != nil {
 					_ = c.sendJSON(map[string]any{"res": "err", "msg": err.Error()})
 					return
 				}
 				pending = nil
+				reply = "ok"
 			}
 
-			if err := c.sendJSON(map[string]any{"res": "ok"}); err != nil || fault.LoseReply {
+			if err := c.sendJSON(map[string]any{"op": reply}); err != nil || fault.LoseReply {
 				return
 			}
 		default:
@@ -866,7 +868,7 @@ func (s *Server) handlePushStart(c *client, decodedPath string, req pushRequest)
 		return nil, c.sendJSON(map[string]any{"res": "ok"})
 	}
 
-	if err := c.sendJSON(map[string]any{"res": "continue"}); err != nil {
+	if err := c.sendJSON(map[string]any{"res": "next"}); err != nil {
 		return nil, err
 	}
 

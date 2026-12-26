@@ -247,7 +247,7 @@ func (s *session) run(h handler) {
 			if s.deliver(frame{data: data}) {
 				continue
 			}
-			if msg.Op != "" {
+			if msg.Op != "" && !remotelist.IsReplyOp(msg.Op) {
 				s.logger.Warn("ignoring unknown event from the server", "op", msg.Op)
 				continue
 			}
@@ -431,14 +431,15 @@ func (s *session) push(req remotelist.PushRequest, body []byte, overtaken func()
 			s.close(errOvertaken)
 			return errOvertaken
 		}
-		if err := s.send(websocket.BinaryMessage, body[start:min(start+remotelist.PieceSize, len(body))], s.cfg.TransferTimeout); err != nil {
+		end := min(start+remotelist.PieceSize, len(body))
+		if err := s.send(websocket.BinaryMessage, body[start:end], s.cfg.TransferTimeout); err != nil {
 			return err
 		}
 		data, err := s.reply(r, "a piece of an upload", s.cfg.TransferTimeout)
 		if err != nil {
 			return err
 		}
-		if err := remotelist.CheckPieceReply(data); err != nil {
+		if err := remotelist.CheckPieceReply(data, end == len(body)); err != nil {
 			return s.unlessRefused(err)
 		}
 	}
