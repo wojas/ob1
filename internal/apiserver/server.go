@@ -107,6 +107,8 @@ type httpError struct {
 	hint    string
 }
 
+var errMirrorMismatch = errHTTP(http.StatusServiceUnavailable, "local copy does not match the synchronized version", "Wait briefly and retry the GET. If it repeats, ask the operator to restart the API, which downloads damaged copies again. Do not write this file until a GET succeeds.")
+
 type snapshotSummary struct {
 	filesWritten int
 	filesRemoved int
@@ -363,7 +365,20 @@ func (m *Manager) RefreshFull(ctx context.Context) error {
 	return nil
 }
 
+// ReadFile returns a mirrored file and its ETag. The body always matches the
+// hash in the index, so its ETag is the one the listing shows.
 func (m *Manager) ReadFile(vaultPath string) ([]byte, string, remotelist.Entry, error) {
+	for attempt := 0; ; attempt++ {
+		body, etag, entry, err := m.readFileOnce(vaultPath)
+		if !errors.Is(err, errMirrorMismatch) || attempt == 2 {
+			return body, etag, entry, err
+		}
+		// The file may just have been replaced, with its entry about to follow.
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (m *Manager) readFileOnce(vaultPath string) ([]byte, string, remotelist.Entry, error) {
 	m.mu.RLock()
 	entry, ok := m.entries[vaultPath]
 	root := m.filesRoot
@@ -379,7 +394,12 @@ func (m *Manager) ReadFile(vaultPath string) ([]byte, string, remotelist.Entry, 
 	if err != nil {
 		return nil, "", remotelist.Entry{}, err
 	}
-	return body, quoteETag(plaintextHash(body)), entry, nil
+	hash := plaintextHash(body)
+	if entry.Hash != "" && entry.Hash != hash {
+		m.logAction("read_file_mismatch", "path", vaultPath, "index_hash", entry.Hash, "file_hash", hash)
+		return nil, "", remotelist.Entry{}, errMirrorMismatch
+	}
+	return body, quoteETag(hash), entry, nil
 }
 
 func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([]EntryDTO, error) {
@@ -599,7 +619,15 @@ func (m *Manager) loadIndex() error {
 
 	var state remotelist.CacheState
 	if err := json.Unmarshal(body, &state); err != nil {
-		return fmt.Errorf("decode api cache index: %w", err)
+		// The index only repeats what the server knows. Keep it for diagnosis
+		// and start from an empty mirror.
+		asidePath := indexPath + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+		if renameErr := os.Rename(indexPath, asidePath); renameErr != nil {
+			return fmt.Errorf("set aside corrupt api cache index (%w): %w", err, renameErr)
+		}
+		m.logger.Warn("api cache index is corrupt; downloading the vault again", "kept_as", asidePath, "error", err)
+		m.logAction("load_index_corrupt", "kept_as", asidePath, "error", err.Error())
+		return nil
 	}
 
 	safe := m.safeEntries(state.Entries)
@@ -611,19 +639,16 @@ func (m *Manager) loadIndex() error {
 			loaded[entry.Path] = entry
 			continue
 		}
-		localPath := filepath.Join(m.filesDir, filepath.FromSlash(entry.Path))
-		info, err := os.Lstat(localPath)
+		// A dropped entry makes the full sync that follows download the file.
+		err := m.verifyCacheFile(entry)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			missingFiles++
 			m.logAction("load_index_missing_file", "path", entry.Path)
-			continue
 		case err != nil:
-			return fmt.Errorf("stat cached file %s: %w", entry.Path, err)
-		case !info.Mode().IsRegular():
 			invalidFiles++
-			m.logAction("load_index_invalid_file", "path", entry.Path, "mode", info.Mode().String())
-			continue
+			m.logger.Warn("mirrored file does not match the index; downloading it again", "path", entry.Path, "error", err)
+			m.logAction("load_index_invalid_file", "path", entry.Path, "error", err.Error())
 		default:
 			loaded[entry.Path] = entry
 		}
@@ -635,6 +660,31 @@ func (m *Manager) loadIndex() error {
 	m.mu.Unlock()
 
 	m.logAction("load_index_complete", "version", state.Version, "entries", len(loaded), "missing_files", missingFiles, "invalid_files", invalidFiles)
+	return nil
+}
+
+// verifyCacheFile checks that the mirrored file is the version in entry.
+func (m *Manager) verifyCacheFile(entry remotelist.Entry) error {
+	info, err := m.filesRoot.Lstat(entry.Path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file: %s", info.Mode())
+	}
+	file, err := m.filesRoot.Open(entry.Path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	sum := sha256.New()
+	if _, err := io.Copy(sum, file); err != nil {
+		return err
+	}
+	if hash := hex.EncodeToString(sum.Sum(nil)); hash != entry.Hash {
+		return fmt.Errorf("file has hash %s, index says %q", hash, entry.Hash)
+	}
 	return nil
 }
 
@@ -1049,6 +1099,10 @@ func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState,
 				m.logAction("write_cache_file_error", "path", file.Entry.Path, "bytes", len(file.Body), "error", err.Error())
 				return err
 			}
+			// The entry follows its file at once: an entry left behind by a
+			// later failure would name another version than the file holds.
+			m.setEntry(file.Entry)
+			nextByPath[file.Entry.Path] = file.Entry
 			fetchedFiles = pulled
 			if pulled == 1 || pulled == total || pulled%100 == 0 {
 				m.logger.Info("api sync fetch progress", "pulled", pulled, "total", total, "path", file.Entry.Path)
@@ -1063,6 +1117,9 @@ func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState,
 			return snapshotSummary{}, err
 		}
 		m.logAction("fetch_changed_files_complete", "count", fetchedFiles)
+		for i, entry := range next.Entries {
+			next.Entries[i] = nextByPath[entry.Path]
+		}
 	} else {
 		m.logAction("fetch_changed_files_skipped", "reason", "no_changed_files")
 	}
@@ -1072,6 +1129,7 @@ func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState,
 			m.logAction("write_cache_file_error", "path", path, "bytes", len(body), "error", err.Error())
 			return snapshotSummary{}, err
 		}
+		m.setEntry(nextByPath[path])
 	}
 	removedFiles := 0
 	for path, old := range previous {
@@ -1099,6 +1157,12 @@ func (m *Manager) applySnapshot(ctx context.Context, next remotelist.CacheState,
 		filesWritten: fetchedFiles + len(preloaded),
 		filesRemoved: removedFiles,
 	}, nil
+}
+
+func (m *Manager) setEntry(entry remotelist.Entry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.entries[entry.Path] = entry
 }
 
 func (m *Manager) safeEntries(entries []remotelist.Entry) []remotelist.Entry {
@@ -1321,6 +1385,9 @@ func unquoteETag(etag string) string {
 
 func ifMatchContains(header string, etag string) bool {
 	bare := unquoteETag(etag)
+	if bare == "" {
+		return false
+	}
 	for _, part := range strings.Split(header, ",") {
 		candidate := strings.TrimSpace(part)
 		if candidate == etag || candidate == bare {

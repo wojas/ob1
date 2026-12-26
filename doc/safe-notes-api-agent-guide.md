@@ -103,6 +103,9 @@ to be recoverable:
   path or another operation.
 - `412`: refetch, merge or reconfirm, then retry with the new ETag.
 - `428`: add `If-Match` from a prior `GET`.
+- `503`: the local copy of the file is damaged or being replaced. Retry the
+  `GET` shortly; if it repeats, ask the operator to restart the API. Do not
+  write the file before a `GET` succeeds.
 - `500`: wait briefly and retry; if changing data, refetch before retrying.
 
 ## Search
@@ -139,7 +142,8 @@ remote metadata before checking ETags. If a write or delete fails because sync
 is temporarily unavailable, wait briefly, refetch the file, and retry only after
 checking the latest body and ETag.
 
-On startup, the API reconciles its stored sync version and file listing against
+On startup, the API checks every mirrored file against its hash, downloads the
+ones that do not match again, and reconciles its stored sync version and file listing against
 the remote vault so upstream deletes are removed from the local mirror.
 
 The API writes private operator diagnostics under `.ob1/api-cache/logs/`. Agents

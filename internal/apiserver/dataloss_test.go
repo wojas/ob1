@@ -2,8 +2,11 @@ package apiserver
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -30,6 +33,96 @@ func TestPutFailsWhenUploadPieceIsNotAcknowledged(t *testing.T) {
 	if resp := h.put("a.md", "new", map[string]string{"If-Match": etag}); resp.status != http.StatusOK {
 		t.Fatalf("PUT after recovery status=%d body=%s", resp.status, resp.body)
 	}
+}
+
+func TestStartupReplacesDamagedMirrorFiles(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "dir/b.md": []byte("beta"), "c.md": []byte("gamma")})
+	h.stop()
+	h.tamper("a.md", "ALPHA") // same size
+	h.tamper("dir/b.md", "")
+	outside := filepath.Join(h.root, "outside")
+	if err := os.Rename(h.mirrorPath("c.md"), outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, h.mirrorPath("c.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.start(); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"a.md": "alpha", "dir/b.md": "beta", "c.md": "gamma"} {
+		if got := h.get(path); got.status != http.StatusOK || got.body != want {
+			t.Fatalf("%s after restart: status=%d body=%q", path, got.status, got.body)
+		}
+		h.requireSameETag(path)
+	}
+}
+
+func TestStartupSetsCorruptIndexAside(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
+	cacheDir := filepath.Join(h.root, ".ob1", "api-cache")
+	for i, corrupt := range []string{"", "{\"version\": 1, \"entr", "[]"} {
+		h.stop()
+		if err := os.WriteFile(filepath.Join(cacheDir, "index.json"), []byte(corrupt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.start(); err != nil {
+			t.Fatalf("start with index %q: %v", corrupt, err)
+		}
+		if got := h.get("a.md"); got.body != "alpha" {
+			t.Fatalf("note after start with index %q: %q", corrupt, got.body)
+		}
+		kept, err := filepath.Glob(filepath.Join(cacheDir, "index.json.corrupt-*"))
+		if err != nil || len(kept) != i+1 {
+			t.Fatalf("kept indexes %v, err=%v", kept, err)
+		}
+		if body, err := os.ReadFile(kept[i]); err != nil || string(body) != corrupt {
+			t.Fatalf("kept index has %q, err=%v", body, err)
+		}
+	}
+}
+
+// A body that is not the listed version must not be served: an agent could
+// combine it with the ETag from the listing and overwrite a version it has
+// never seen.
+func TestDamagedMirrorFileIsNotServed(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
+	h.tamper("a.md", "")
+	got := h.get("a.md")
+	if got.status != http.StatusServiceUnavailable || got.header.Get("ETag") != "" || !strings.Contains(got.body, "hint") {
+		t.Fatalf("GET damaged file: status=%d etag=%q body=%s", got.status, got.header.Get("ETag"), got.body)
+	}
+	h.tamper("a.md", "alpha")
+	h.requireSameETag("a.md")
+}
+
+// A sync that fails halfway leaves a newer file next to an older index. If the
+// note then returns to the older version, the file must follow.
+func TestMirrorFollowsNoteThatRevertsAfterFailedSync(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("one"), "b.md": []byte("one")})
+	h.remote.SetHook(faultOn("pull", "b.md", testserver.Fault{Reply: `{"err":"boom"}`}))
+	for _, path := range []string{"a.md", "b.md"} {
+		if err := h.remote.SetFileBody(path, []byte("two")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.manager.Refresh(context.Background()); err == nil {
+		t.Fatal("refresh succeeded although b.md cannot be downloaded")
+	}
+	h.requireSameETag("a.md")
+
+	h.remote.SetHook(nil)
+	if err := h.remote.SetFileBody("a.md", []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.manager.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.get("a.md"); got.body != "one" {
+		t.Fatalf("a.md is %q, status %d", got.body, got.status)
+	}
+	h.requireSameETag("a.md")
 }
 
 // badPulls are replies that must never end up as a file: all known error
@@ -142,6 +235,38 @@ func (h *apiHarness) start() error {
 		_ = manager.Close()
 	})
 	return nil
+}
+
+func (h *apiHarness) mirrorPath(path string) string {
+	return filepath.Join(h.root, ".ob1", "api-cache", "files", filepath.FromSlash(path))
+}
+
+func (h *apiHarness) tamper(path string, body string) {
+	h.t.Helper()
+	if err := os.WriteFile(h.mirrorPath(path), []byte(body), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// requireSameETag checks that GET and the listing agree on the ETag.
+func (h *apiHarness) requireSameETag(path string) {
+	h.t.Helper()
+	resp := h.request(http.MethodGet, "/api/list", nil, testAPIToken)
+	var list struct{ Entries []EntryDTO }
+	if err := json.Unmarshal([]byte(resp.body), &list); err != nil {
+		h.t.Fatal(err)
+	}
+	for _, entry := range list.Entries {
+		if entry.Path != path {
+			continue
+		}
+		got := h.get(path)
+		if etag := got.header.Get("X-Ob1-ETag"); got.status != http.StatusOK || etag == "" || etag != entry.ETag {
+			h.t.Fatalf("%s: GET status=%d etag=%q, listing etag=%q", path, got.status, etag, entry.ETag)
+		}
+		return
+	}
+	h.t.Fatalf("%s is not listed", path)
 }
 
 func (h *apiHarness) get(path string) apiResponse {

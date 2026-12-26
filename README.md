@@ -86,7 +86,9 @@ environment and must never read or modify `.ob1/` state directly. See
 Operator diagnostics are written as JSON lines under `.ob1/api-cache/logs/`.
 The API records its last synced version and listing in `.ob1/api-cache/index.json`
 and reconciles that state on startup, including local removal of files deleted
-upstream.
+upstream. Startup also checks every mirrored file against its hash and downloads
+damaged ones again. A corrupt index is kept as `index.json.corrupt-<timestamp>`
+and the whole vault is downloaded again.
 
 Useful endpoints:
 

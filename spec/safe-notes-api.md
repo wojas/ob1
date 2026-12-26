@@ -49,9 +49,14 @@ contents under
   They should include paths, counts, sync decisions, and errors, but never
   bearer tokens or file bodies.
 - `.ob1/api-cache/index.json` stores the last synced remote version and listing.
-  Startup must load it, verify referenced local files still exist, prune
-  untracked partial cache files, and perform a full remote reconciliation so
-  files deleted upstream are deleted locally.
+  Startup must load it, verify every referenced local file against its hash in
+  the index, prune untracked partial cache files, and perform a full remote
+  reconciliation so files deleted upstream are deleted locally. A file that is
+  missing or does not match its hash is downloaded again.
+- An empty or corrupt `index.json` is renamed to
+  `index.json.corrupt-<timestamp>` and the whole vault is downloaded again.
+- A downloaded body is stored only if its size and hash match what the server
+  announced. An error reply never becomes a file.
 - The cache is populated at startup and refreshed while the server is running.
 - Remote update detection is driven by the sync websocket, with implementation
   allowed to use a conservative resync fallback to recover from missed updates.
@@ -104,6 +109,11 @@ If `{path}` is a file, returns raw bytes and:
 ETag: "<sha256-of-plaintext-body>"
 X-Ob1-ETag: <sha256-of-plaintext-body>
 ```
+
+The body always matches the hash in the index, so this is the ETag that the
+listing shows. If the mirrored file does not match, for example because it was
+changed behind the server's back, the request returns `503 Service Unavailable`
+without a body or ETag.
 
 If `{path}` is a folder, returns a JSON direct-child listing.
 
