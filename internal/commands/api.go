@@ -33,7 +33,9 @@ the token from their operator or environment and must never read or modify
 The API keeps a complete local mirror synchronized with the remote vault while
 running. Existing-file PUT and all DELETE requests require If-Match. The HTTP
 ETag header is quoted as required by the RFC; JSON etag fields and X-Ob1-ETag
-use the bare hash, and If-Match accepts either form.
+use the bare hash, and If-Match accepts either form. A PUT with If-Match on a
+note that was deleted or renamed returns 412 instead of recreating it. A PUT with
+"If-None-Match: *" only creates a file and returns 412 if it exists.
 
 Operator diagnostics are written as JSON lines under .ob1/api-cache/logs/.
 These logs include paths, counts, sync decisions, and errors, but not bearer

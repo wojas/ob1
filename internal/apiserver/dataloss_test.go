@@ -125,6 +125,49 @@ func TestMirrorFollowsNoteThatRevertsAfterFailedSync(t *testing.T) {
 	h.requireSameETag("a.md")
 }
 
+func TestPutPreconditionsOnExistence(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"gone.md": []byte("text"), "moved.md": []byte("text"), "there.md": []byte("text")})
+	etag := h.get("gone.md").header.Get("ETag")
+	if err := h.remote.DeleteFile("gone.md"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.remote.RenameFile("moved.md", "new-name.md"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"gone.md", "moved.md"} {
+		resp := h.put(path, "zombie", map[string]string{"If-Match": etag})
+		if resp.status != http.StatusPreconditionFailed || !strings.Contains(resp.body, "deleted or renamed") {
+			t.Fatalf("PUT If-Match on missing %s: status=%d body=%s", path, resp.status, resp.body)
+		}
+		if _, exists := h.remote.FileBody(path); exists {
+			t.Fatalf("%s was recreated", path)
+		}
+	}
+	if resp := h.put("gone.md", "again", nil); resp.status != http.StatusOK {
+		t.Fatalf("PUT without If-Match on a missing path: status=%d body=%s", resp.status, resp.body)
+	}
+
+	for _, tc := range []struct {
+		path    string
+		headers map[string]string
+		status  int
+	}{
+		{"there.md", map[string]string{"If-None-Match": "*"}, http.StatusPreconditionFailed},
+		{"there.md", map[string]string{"If-None-Match": etag}, http.StatusBadRequest},
+		{"there.md", map[string]string{"If-None-Match": "*", "If-Match": etag}, http.StatusBadRequest},
+		{"created.md", map[string]string{"If-None-Match": "*"}, http.StatusOK},
+		{"created.md", map[string]string{"If-None-Match": "*"}, http.StatusPreconditionFailed},
+	} {
+		if resp := h.put(tc.path, "body of "+tc.path, tc.headers); resp.status != tc.status {
+			t.Fatalf("PUT %s with %v: status=%d want %d body=%s", tc.path, tc.headers, resp.status, tc.status, resp.body)
+		}
+	}
+	if body, _ := h.remote.FileBody("there.md"); string(body) != "text" {
+		t.Fatalf("there.md was overwritten with %q", body)
+	}
+}
+
 // badPulls are replies that must never end up as a file: all known error
 // shapes, an empty file, and a size that does not match the pieces.
 var badPulls = append([]string{

@@ -447,7 +447,9 @@ func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([
 	return out, nil
 }
 
-func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []byte, ifMatch string) (string, error) {
+// ConditionalPut creates or updates a file. A non-empty ifMatch requires the
+// file to exist in that version; createOnly requires that it does not exist.
+func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []byte, ifMatch string, createOnly bool) (string, error) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
@@ -468,6 +470,14 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 	if parent, conflict := parentFileConflict(entriesByPath, vaultPath); conflict {
 		m.logAction("put_rejected", "path", vaultPath, "reason", "parent_is_file", "parent", parent)
 		return "", errHTTP(http.StatusConflict, fmt.Sprintf("parent path %q is a file", parent), "Choose a different path; files cannot contain child paths.")
+	}
+	if !exists && strings.TrimSpace(ifMatch) != "" {
+		m.logAction("put_rejected", "path", vaultPath, "reason", "if_match_on_missing_file")
+		return "", errHTTP(http.StatusPreconditionFailed, "If-Match was sent but the file does not exist", "The note was deleted or renamed since you read it. Call GET /api/list to look for its new path and repeat your change there. Only if you mean to create a new note at this path, retry the PUT without If-Match.")
+	}
+	if exists && createOnly {
+		m.logAction("put_rejected", "path", vaultPath, "reason", "create_only_file_exists")
+		return "", errHTTP(http.StatusPreconditionFailed, "If-None-Match: * was sent but the file exists", "Choose another path, or GET the file and retry the PUT with its ETag in If-Match instead of If-None-Match.")
 	}
 	if exists {
 		if strings.TrimSpace(ifMatch) == "" {
@@ -824,12 +834,18 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "file path is required", "Use /api/notes/<vault-relative-file-path> for PUT.")
 			return
 		}
+		ifMatch := r.Header.Get("If-Match")
+		ifNoneMatch := strings.TrimSpace(strings.Join(r.Header.Values("If-None-Match"), ","))
+		if ifNoneMatch != "" && (ifNoneMatch != "*" || strings.TrimSpace(ifMatch) != "") {
+			writeError(w, http.StatusBadRequest, "unsupported If-None-Match", "Send If-None-Match: * without If-Match to create a file only if it does not exist, or If-Match with an ETag to update an existing file.")
+			return
+		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024*1024))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "read request body", "Send the raw file bytes as the request body; the maximum accepted size is 64 MiB.")
 			return
 		}
-		etag, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, r.Header.Get("If-Match"))
+		etag, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*")
 		if err != nil {
 			writeHTTPError(w, err)
 			return
@@ -1590,9 +1606,9 @@ Read:
 
 Write:
 
-- New files: ` + "`PUT /api/notes/path.md`" + ` with the raw body.
+- New files: ` + "`PUT /api/notes/path.md`" + ` with the raw body. Add ` + "`If-None-Match: *`" + ` to be sure you create it: the API returns ` + "`412`" + ` if the file exists.
 - Existing files: first ` + "`GET`" + ` the file, then ` + "`PUT`" + ` with ` + "`If-Match: <etag-from-get>`" + `.
-- If ` + "`PUT`" + ` returns ` + "`412`" + `, refetch the file and merge manually before trying again.
+- If ` + "`PUT`" + ` returns ` + "`412`" + `, refetch the file and merge manually before trying again. If the refetch returns ` + "`404`" + `, the note was deleted or renamed: look for it with ` + "`GET /api/list`" + ` and do not recreate it at the old path unless that is what you want.
 - Successful ` + "`PUT`" + ` returns the new ` + "`ETag`" + `.
 
 Delete:

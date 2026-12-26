@@ -70,6 +70,13 @@ For existing-file updates:
 3. Send `PUT /api/notes/<path>` with the raw new body and `If-Match`.
 4. If the API returns `412`, refetch the file, merge your intended change with
    the current body, and retry with the new ETag.
+5. If that refetch returns `404`, the note was deleted or renamed. Look for its
+   new path with `GET /api/list`. Send the `PUT` without `If-Match` only if you
+   really mean to create a note at the old path.
+
+For new files, send `PUT` without `If-Match`. Add `If-None-Match: *` to be sure
+that you create the file: if it exists by then, the API returns `412`. No other
+`If-None-Match` value is accepted.
 
 For deletes:
 
@@ -101,7 +108,9 @@ to be recoverable:
 - `404`: call `GET /api/list` to verify the path.
 - `409`: the operation targets a folder or folder/file conflict; choose a file
   path or another operation.
-- `412`: refetch, merge or reconfirm, then retry with the new ETag.
+- `412`: refetch, merge or reconfirm, then retry with the new ETag. The hint
+  says so when the file no longer exists, or exists although you sent
+  `If-None-Match: *`.
 - `428`: add `If-Match` from a prior `GET`.
 - `503`: the local copy of the file is damaged or being replaced. Retry the
   `GET` shortly; if it repeats, ask the operator to restart the API. Do not

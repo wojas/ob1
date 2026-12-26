@@ -130,6 +130,11 @@ Returns a recursive JSON listing of vault files and folders.
 Writes raw request bytes as a vault file.
 
 - New files do not require `If-Match`.
+- `If-None-Match: *` means "create only": if the file exists the request returns
+  `412 Precondition Failed`. Any other `If-None-Match` value, or a combination
+  with `If-Match`, returns `400`.
+- `If-Match` on a path that does not exist returns `412 Precondition Failed`,
+  because the note was deleted or renamed after the client read it.
 - Existing files require an exact ETag in `If-Match`.
 - The standards-compliant `ETag` response header is quoted, but `If-Match`
   accepts either the quoted header value or the bare hash to reduce agent and

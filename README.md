@@ -97,7 +97,7 @@ Useful endpoints:
 | `GET /api` | Agent instructions with examples and constraints. |
 | `GET /api/notes/<path>` | Return a file body with `ETag` and `X-Ob1-ETag`, or list a folder. |
 | `GET /api/list?regexp=<re>` | List the whole vault, optionally filtered by Go regexp. |
-| `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`. |
+| `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`; `If-None-Match: *` creates only. |
 | `DELETE /api/notes/<path>` | Delete a file. Requires `If-Match`. |
 | `GET /api/ripgrep?q=<text>` | Search the synchronized Markdown mirror with constrained ripgrep options. |
 
