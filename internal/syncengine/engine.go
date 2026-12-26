@@ -170,7 +170,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	} else {
 		e.scan()
 	}
-	if info, err := m.files.Load().Lstat("."); locksFolders && err == nil && info.Mode().Perm() != m.dirPerm() {
+	if info, err := m.files.Load().Lstat("."); locksFolders && err == nil && info.Mode().Perm()&0o222 != 0 {
 		e.logger.Warn("cannot make the folders of the mirror read-only, so agents get no error when they change files there", "path", e.files, "mode", info.Mode().Perm())
 	}
 	e.budget.load(time.Now())

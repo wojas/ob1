@@ -45,13 +45,42 @@ func TestVisibleMirrorIsReadOnly(t *testing.T) {
 	}
 }
 
+// Only the write permission of the mirror folder itself is taken away. Who else gets in is
+// up to the operator.
+func TestMirrorFolderKeepsOthersOut(t *testing.T) {
+	for before, want := range map[os.FileMode]os.FileMode{0o750: 0o550, 0o700: 0o500, 0o775: 0o555} {
+		dir := filepath.Join(t.TempDir(), "mirror")
+		must(t, os.Mkdir(dir, before))
+		must(t, os.Chmod(dir, before))
+		h := newVisibleHarness(t, map[string]string{"dir/a.md": "a"}, func(cfg *Config) { cfg.MirrorDir = dir })
+		check := func() {
+			t.Helper()
+			h.engine.mirrorMu.Lock()
+			defer h.engine.mirrorMu.Unlock()
+			if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != want {
+				t.Fatalf("%v: %v %v, want %v", before, info.Mode(), err, want)
+			}
+		}
+		check()
+		h.put("new.md", "b")
+		h.delete("dir/a.md")
+		h.tamper("foreign.md", "x")
+		h.waitForScan()
+		h.waitForScan()
+		check()
+		h.restart()
+		check()
+		h.requireEqual()
+	}
+}
+
 func TestDirectEditsFailAtOnce(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("file modes do not stop root")
 	}
 	for _, visible := range []bool{true, false} {
 		t.Run(fmt.Sprintf("visible=%v", visible), func(t *testing.T) {
-			h := newVisibleHarness(t, map[string]string{"a.md": "a", "dir/sub/b.md": "b", "dir/c.md": "c", "gone/d.md": "d"}, func(cfg *Config) {
+			h := newVisibleHarness(t, map[string]string{"a.md": "a", "dir/sub/b.md": "b", "dir/c.md": "c", "gone/d.md": "d", "seen/g.md": "g"}, func(cfg *Config) {
 				cfg.ScanInterval = time.Hour
 				if !visible {
 					cfg.MirrorDir = ""
@@ -61,6 +90,20 @@ func TestDirectEditsFailAtOnce(t *testing.T) {
 			h.put("a.md", "a2")
 			h.put("new/deep/e.md", "e")
 			h.delete("gone/d.md")
+			// The Finder keeps this folder in the mirror when its last note is gone.
+			h.meddle(func() { must(t, os.WriteFile(h.file("seen/"+finderFile), nil, 0o644)) })
+			h.delete("seen/g.md")
+			for _, folder := range []string{"gone", "seen"} {
+				if err := h.engine.DeleteFolder(h.ctx, folder); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.engine.scan()
+			for _, folder := range []string{"gone", "seen"} {
+				if _, err := os.Lstat(h.file(folder)); !os.IsNotExist(err) {
+					t.Fatalf("%s is still in the mirror: %v", folder, err)
+				}
+			}
 			if _, err := h.engine.Rename(h.ctx, "dir/c.md", "moved/c.md", false, anything); err != nil {
 				t.Fatal(err)
 			}

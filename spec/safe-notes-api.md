@@ -148,8 +148,10 @@ change. The API never uploads and never deletes it, but moves it to
 
 ### Mirror folder
 
-With `--mirror DIR` the files have mode `0444`, and all folders and `DIR` itself `0555`,
-whatever the umask is. Agents may read `DIR` directly. Files with a colliding name are not
+With `--mirror DIR` the files have mode `0444`, and all folders in it `0555`, whatever the
+umask is. `DIR` itself only loses its write permissions: with `0750`, it becomes `0550` and
+still keeps other users away from all notes. If the API creates it, it gets `0555`. Agents
+may read `DIR` directly. Files with a colliding name are not
 in it, see "Colliding names". Without `--mirror` the modes are `0400` and `0500`.
 
 Editing, creating, moving and deleting a file all need a writable file or folder, so an agent

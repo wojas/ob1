@@ -169,7 +169,8 @@ func (m *mirror) createAgain() error {
 }
 
 // dirPerm returns the permissions of folders, which are set regardless of the umask.
-// Others may read a mirror outside of the cache directory.
+// Others may read a mirror outside of the cache directory, as far as its own folder lets
+// them in, see setFolderPerm.
 func (m *mirror) dirPerm() os.FileMode {
 	perm := os.FileMode(0o500)
 	if m.visible {
@@ -191,11 +192,20 @@ func (m *mirror) filePerm() os.FileMode {
 	return 0o400
 }
 
-// setFolderPerm does nothing for anything but a folder.
-func (m *mirror) setFolderPerm(name string, perm os.FileMode) {
+// setFolderPerm sets the permissions of a folder, and does nothing for anything else.
+// extra is added to the usual ones.
+func (m *mirror) setFolderPerm(name string, extra os.FileMode) {
 	root := m.files.Load()
 	info, err := root.Lstat(name)
-	if err == nil && info.IsDir() && info.Mode().Perm() != perm {
+	if err != nil || !info.IsDir() {
+		return
+	}
+	perm := m.dirPerm()
+	if name == "." && m.visible {
+		// The operator can keep other users out here, for all notes.
+		perm = info.Mode().Perm()&^0o222 | 0o500
+	}
+	if perm |= extra; info.Mode().Perm() != perm {
 		_ = root.Chmod(name, perm)
 	}
 }
@@ -203,7 +213,7 @@ func (m *mirror) setFolderPerm(name string, perm os.FileMode) {
 // lockFolder makes a folder read-only.
 func (m *mirror) lockFolder(name string) {
 	if locksFolders {
-		m.setFolderPerm(name, m.dirPerm())
+		m.setFolderPerm(name, 0)
 	}
 }
 
@@ -213,7 +223,7 @@ func (m *mirror) unlock(folders ...string) (lock func()) {
 		return func() {}
 	}
 	for _, folder := range folders {
-		m.setFolderPerm(folder, m.dirPerm()|folderWrite)
+		m.setFolderPerm(folder, folderWrite)
 	}
 	return func() {
 		for _, folder := range folders {

@@ -139,7 +139,8 @@ disk that is not mounted.
 
 The folders of the mirror are read-only as well, except on Windows, also without --mirror,
 so that a direct edit fails at once. The API makes a folder writable only while it changes
-something in it. Before you move a mirror to another place, run "chmod u+w DIR". To delete
+something in it. DIR itself only loses its write permissions, so with mode 0750 or 0700 it
+still keeps other users out. Before you move a mirror to another place, run "chmod u+w DIR". To delete
 one, or .ob1, stop the API and run "chmod -R u+w DIR && rm -rf DIR".
 
 For 24 hours after such a change was found, every reply has the header

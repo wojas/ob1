@@ -87,8 +87,8 @@ sudo -u ob1 -H ob1 vault setup <vault-id>
 | Path | Owner | Mode | Who gets in |
 |---|---|---|---|
 | `/var/lib/ob1` | `ob1:ob1` | `0700` | Only the API. It has the login, and in `vault/.ob1/` the key, the token and the logs. |
-| `/srv/notes-mirror` | `ob1:notes-readers` | `0750` | The API, and members of `notes-readers`, who can only read. |
-| in `/srv/notes-mirror` | `ob1:ob1` | `0755`, files `0444` | Set by ob1. The mode of the folder itself keeps others out. |
+| `/srv/notes-mirror` | `ob1:notes-readers` | `0750`, then `0550` | The API, and members of `notes-readers`, who can only read. ob1 takes the write permission away. |
+| in `/srv/notes-mirror` | `ob1:ob1` | `0555`, files `0444` | Set by ob1. The mode of the folder itself keeps others out. |
 | `/usr/local/bin/ob1` | `root:root` | `0755` | Nobody but root can replace the program. |
 
 Then copy [`ob1-api-system.service`](service/ob1-api-system.service) to
@@ -187,8 +187,9 @@ are limited to 10 files of 10 MiB and 30 days, see the `--log-*` flags.
 With `--mirror DIR`, the notes are in `DIR` under their own names, and agents may read
 them there. Nobody may change them:
 
-- The files have mode `0444` and the folders `0755`, whatever the umask is. To keep
-  other users out, change the mode of `DIR` itself; ob1 leaves that alone.
+- The files have mode `0444` and the folders in `DIR` `0555`, whatever the umask is. To keep
+  other users out, change the mode of `DIR` itself, for example to `0550`; ob1 only takes
+  the write permissions away from it.
 - Every 5 minutes (`--scan-interval`), and at startup, ob1 looks for changes that it
   did not make. A changed or added file is moved to
   `.ob1/api-cache/rejected/<time>/`, and the version of the vault is restored. Nothing

@@ -90,6 +90,9 @@ func (e *Engine) setLocation(index indexFile) (location, *filelock.Lock, error) 
 		if err := os.Mkdir(loc.dir, 0o755); err != nil {
 			return location{}, nil, fmt.Errorf("create the mirror folder: %w", err)
 		}
+		if err := os.Chmod(loc.dir, 0o755); err != nil { // whatever the umask is
+			return location{}, nil, err
+		}
 	}
 	lock, err := filelock.Dir(loc.dir)
 	if err != nil {
