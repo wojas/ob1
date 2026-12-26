@@ -1,6 +1,6 @@
 # Agent Workflow
 
-Use this workflow when an agent needs to read, search, or update notes in an `ob1`-managed vault.
+Use this workflow when an agent needs to read, search, or update notes in an `ob1`-managed vault without `ob1 api`. If that can run, connect the agent to its MCP server instead, see [`mcp.md`](mcp.md): it needs no local copy, and checks every change.
 
 ## Refresh Before Searching
 

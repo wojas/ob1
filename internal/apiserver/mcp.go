@@ -34,7 +34,7 @@ const mcpInstructions = `These tools read and change the real notes of a person:
 - Paths are as the tools return them, such as "projects/My plan.md". Letter case matters. Do not encode them.
 - An error means that nothing was changed, unless it says otherwise. Do what its hint says. Only say that something is saved if a tool has confirmed it.
 - If a change is not allowed, do not retry it or look for another way. Tell the user.
-- "Sync state" in a result means that the notes can be out of date. Say so if that matters. Changes can be refused until it is up to date.
+- "Sync state" in a result means that the notes can be out of date. Say so if that matters. Changes can be refused until they are up to date.
 - "overwrote" in a result means that your change replaced one of another device. Tell the user: that version is in the history of the note in Obsidian.
 - "rejected_changes" in a result means that somebody edited files of the server without these tools. That was undone.`
 

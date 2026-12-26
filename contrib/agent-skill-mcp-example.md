@@ -1,12 +1,11 @@
 ---
 name: notes
-description: When and how to change the user's Obsidian notes with the ob1 tools. Use it for everything that has to do with notes, daily notes, or the vault.
+description: When and how to change the user's Obsidian notes with the notes tools. Use it for everything that has to do with notes, daily notes, or the vault.
 ---
 
 # Notes
 
-Use the tools of the MCP server `ob1`, such as `find_notes`, `read_note` and `edit_note`.
-Never use a shell, `curl` or an editor for notes.
+Use the MCP tools for notes, such as `find_notes`, `read_note` and `edit_note`, and nothing else.
 
 - Reading and searching is always fine. Change a note only when the user asks for it, or for
   something that includes it. If you are not sure, ask first.
@@ -15,5 +14,11 @@ Never use a shell, `curl` or an editor for notes.
 - Rename or delete only when the user asks for exactly that. After a rename, search for links
   to the old name and tell the user which notes have them.
 - Afterwards, say which notes you changed, with their paths, and what is different in one
-  sentence each. If something was refused, or its outcome is not known, say that too.
-- If a tool says that the notes are not up to date, tell the user how old they are.
+  sentence each.
+- If a tool says that the notes are not up to date, tell the user how old they are. Do not
+  conclude from them that something does not exist.
+- If a tool refuses a change, do what it says. If the user does not allow the change, do not
+  look for another way: tell the user.
+- If the outcome of a change is not known, find out as the tool says before you repeat it.
+- If a change replaced a version of another device (`overwrote`), tell the user, who finds that
+  version in the history of the note in Obsidian.

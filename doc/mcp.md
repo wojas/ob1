@@ -1,9 +1,10 @@
 # MCP server: the notes as tools for agents
 
-`ob1 api` is also a server for the [Model Context Protocol](https://modelcontextprotocol.io).
-An agent gets typed tools, such as `read_note` and `edit_note`, and does not have to build
-requests with `curl`. The tools work on the same mirror, with the same checks, as the
-[REST API](safe-notes-api-agent-guide.md), which stays for scripts.
+This is how agents reach the notes: `ob1 api` is a server for the
+[Model Context Protocol](https://modelcontextprotocol.io) with typed tools, such as `read_note`
+and `edit_note`. The [REST API](safe-notes-api-agent-guide.md) and the command
+[`note`](../contrib/README.md) are for scripts, and for agents without MCP. They have the same
+checks.
 
 It is always on, at `/mcp` of the address given with `--listen`. The transport is Streamable
 HTTP, without sessions. There is no stdio transport.
@@ -13,9 +14,26 @@ HTTP, without sessions. There is no stdio transport.
 An agent needs the URL, such as `http://127.0.0.1:27123/mcp`, and the token of the REST API
 in the header `Authorization: Bearer <token>` of every request.
 [`running-as-a-service.md`](running-as-a-service.md#giving-an-agent-the-token) says how to
-hand over the token. In the examples it is in the environment variable `OB1_SAFE_NOTES_TOKEN`.
+hand over the token.
 
-Many clients read a JSON file like this one. The names of the fields differ:
+**Hermes Agent**, in its configuration file:
+
+```yaml
+mcp_servers:
+  notes:
+    url: "http://127.0.0.1:27123/mcp"
+    headers:
+      Authorization: "Bearer ${OB1_NOTES_TOKEN}"   # the variable goes in ~/.hermes/.env
+    # tools: {include: [find_notes, search_notes, read_note, notes_status]}   # register only these
+    # trust: untrusted   # ask the user before every tool call that is not marked read-only
+```
+
+This is taken from the configuration reference of Hermes Agent, and was checked against the
+logic of its client: a test sends the same requests. It was not tried with a live connection.
+The four tools in the comment are the ones that are marked read-only.
+
+In the other examples, the token is in the environment variable `OB1_SAFE_NOTES_TOKEN`. Many
+clients read a JSON file like this one, with other names for some fields:
 
 ```json
 {
@@ -79,11 +97,20 @@ is an example of what you can add: when to change notes, and how to report that.
 - A refused call has `isError` set, and its text says why and what to do. If it begins with
   `OUTCOME UNKNOWN`, the change may or may not be stored.
 - A result has a line `Sync state: ...` whenever the local copy is not up to date. The results
-  of changes have `rejected_changes` if files were edited directly in the mirror folder in
+  of changes have `rejected_changes` if files of the server were edited without the tools in
   the last 24 hours.
-- For a file that is not text, `read_note` returns only its size and version, and with
-  `--mirror` where it is in the mirror folder.
-- Only REST can empty a note, and search in other files than Markdown or in dot folders.
+- `overwrote` in the result of a change means that another device changed the note at the same
+  moment, and that this version was replaced. It is in the version history of the note in
+  Obsidian. For `append_to_note` and `edit_note`, the server first tries to make the change again
+  on top of that version, and then says `merged_with_concurrent_change`.
+- With an `idempotency_key`, the same call can be repeated after an unknown outcome. It is refused
+  if the note was changed since and it cannot be told whether the first call was stored, and also
+  if the key cannot be recorded. Nothing is changed then.
+- No tool leaves a note that is empty or has nothing but whitespace.
+- `read_note` shows PNG, JPEG, GIF and WebP images of up to 2 MiB. For larger ones, and other files
+  that are not text, it returns only the type, size and version.
+- The tools do not say where files are on the disk, also not with `--mirror`.
+- Only REST can leave an empty file, and search in other files than Markdown or in dot folders.
 
 ## Access
 

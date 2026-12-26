@@ -37,9 +37,10 @@ func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "api --listen HOST:PORT",
-		Short: "Run the authenticated local Safe Notes REST API and MCP server",
+		Short: "Run the authenticated local MCP server for agents, and REST API for scripts",
 		Long: strings.TrimSpace(`
-Run a local REST API and MCP server for safer agent access to vault files.
+Run a local MCP server for AI agents, and a REST API for scripts and for agents without
+MCP, for safer access to vault files.
 
 Every request requires Authorization: Bearer <token>. The token is stored
 in .ob1/api-auth.json and generated once when missing. Agents should receive
@@ -102,8 +103,8 @@ possible, and for the others, the reply says in "overwrote" which version was re
 one stays in the version history in Obsidian. GET /api/status lists the last 20 cases.
 A DELETE has no reply body otherwise.
 
-The same address serves these operations as tools to agents that support the Model
-Context Protocol (MCP), at /mcp, always on. The transport is Streamable HTTP; there is
+Agents use these operations as tools of the Model Context Protocol (MCP), at /mcp of the
+same address, always on. The transport is Streamable HTTP; there is
 no stdio transport. The token is the same, and so are all rules below. Tools:
   find_notes, search_notes, read_note, notes_status
   append_to_note, edit_note   no version needed

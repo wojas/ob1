@@ -55,7 +55,7 @@ func needOf(p *params) Need {
 // errNoText refuses a change that Need forbids. advice is for REST.
 func errNoText(advice string) error {
 	return errHTTP(http.StatusBadRequest, "the note would have no text", "Nothing was changed. "+advice+"Only if you mean to leave an empty file, repeat the request with ?empty=true. To delete a file, use DELETE.").
-		tools("", "Nothing was changed. It would be empty, or only have whitespace. An empty note is a mistake, so these tools never leave one. Give the text that the note should have. If the user wants the note to be gone, use delete_note.")
+		tools("", "Nothing was changed. After this change, it would be empty or only have whitespace. An empty note is a mistake, so these tools never leave one. Give the text that the note should have. If the user wants the note to be gone, use delete_note.")
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {

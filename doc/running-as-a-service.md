@@ -149,9 +149,8 @@ convention; ob1 does not read these variables.
   `.ob1/` has mode `0700`, and the API and a `--mirror` folder keep working.
 - To replace the token, stop the API, delete `.ob1/api-auth.json`, start the API, and
   hand out the new one.
-- An agent that supports MCP only needs the URL and the token in its MCP settings, see
-  [`mcp.md`](mcp.md). The rest of this list is for the REST API.
-- Tell the agent to start with `GET /api`, which returns the instructions, or give it
+- An agent needs only the URL and the token, in its MCP settings: see [`mcp.md`](mcp.md).
+- For an agent without MCP, there is the REST API. Tell it to start with `GET /api`, which returns the instructions, or give it
   [`safe-notes-api-agent-guide.md`](safe-notes-api-agent-guide.md). Or give it the command
   [`note`](../contrib/README.md), which reads the two variables from a file.
 
