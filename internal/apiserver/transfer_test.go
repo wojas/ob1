@@ -1075,6 +1075,79 @@ func TestTransfersAgreeWithREST(t *testing.T) {
 	}
 }
 
+// What another device or the server does during an upload is in the reply, as over REST.
+func TestTransfersAgreeWithRESTAboutOtherDevices(t *testing.T) {
+	files := map[string][]byte{"a.pdf": []byte("one")}
+	theirs := func(path string) func(h *transferHarness) {
+		return func(h *transferHarness) {
+			h.remote.SetDevice("phone")
+			h.atTheEnd(path, func(int) { requireNoError(t, h.remote.SetFileBody(path, []byte("theirs"))) })
+		}
+	}
+	fault := func(fault testserver.Fault) func(h *transferHarness) {
+		return func(h *transferHarness) { h.remote.SetHook(faultOn("push", "new/deep/b.pdf", fault)) }
+	}
+	// The folders are there already when the last check finds the file.
+	exists := func(h *transferHarness) {
+		h.remote.SetHook(faultOn("push", "new/deep", testserver.Fault{Before: func() {
+			requireNoError(t, h.remote.SetFileBody("new/deep/b.pdf", []byte("theirs")))
+		}}))
+	}
+	type reply struct {
+		Error     string         `json:"error"`
+		Hint      string         `json:"hint"`
+		Folders   []string       `json:"created_folders"`
+		Overwrote map[string]any `json:"overwrote"`
+	}
+	for _, tc := range []struct {
+		name          string
+		prepare       func(h *transferHarness)
+		path, version string
+		overwrote     bool
+		folders       string
+		hint          string
+	}{
+		{"replace", theirs("a.pdf"), "a.pdf", etagOf("one"), true, "[]", ""},
+		{"create", theirs("b.pdf"), "b.pdf", "", true, "[]", ""},
+		{"refused", fault(testserver.Fault{Reply: `{"err":"boom"}`}), "new/deep/b.pdf", "", false, "[new new/deep]", createdFoldersHint},
+		{"unknown outcome", fault(testserver.Fault{Drop: true}), "new/deep/b.pdf", "", false, "[new new/deep]", createdFoldersHint},
+		{"exists by then", exists, "new/deep/b.pdf", "", false, "[new new/deep]", createdFoldersHint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rest, tools := newTransferHarness(t, files), newTransferHarness(t, files)
+			url := tools.upload(tc.path, tc.version)
+			tc.prepare(rest)
+			tc.prepare(tools)
+			headers := map[string]string{"If-None-Match": "*"}
+			if tc.version != "" {
+				headers = map[string]string{"If-Match": tc.version}
+			}
+			want, got := rest.put(tc.path, "mine", headers), tools.putBody(url, "mine")
+			var inREST, inTransfer reply
+			requireNoError(t, json.Unmarshal([]byte(want.body), &inREST))
+			requireNoError(t, json.Unmarshal([]byte(got.body), &inTransfer))
+			if want.status != got.status {
+				t.Errorf("REST %d %s, transfer %d %s", want.status, want.body, got.status, got.body)
+			}
+			for _, reply := range []reply{inREST, inTransfer} {
+				if fmt.Sprint(reply.Folders) != tc.folders || (reply.Overwrote != nil) != tc.overwrote || !strings.Contains(reply.Hint, tc.hint) || strings.Count(reply.Hint, createdFoldersHint) > 1 {
+					t.Errorf("%+v", reply)
+				}
+			}
+			for _, name := range []string{"path", "device", "deleted", "hint"} {
+				if a, b := inREST.Overwrote[name], inTransfer.Overwrote[name]; a != b {
+					t.Errorf("overwrote.%s: REST %v, transfer %v", name, a, b)
+				}
+			}
+			rest.remote.SetHook(nil)
+			tools.remote.SetHook(nil)
+			if a, b := fmt.Sprint(rest.remote.Contents()), fmt.Sprint(tools.remote.Contents()); a != b {
+				t.Errorf("REST made %s, the transfer %s", a, b)
+			}
+		})
+	}
+}
+
 func TestFindNotesShowsWhatCanBeDownloaded(t *testing.T) {
 	h := newTransferHarness(t, map[string][]byte{"photos/cat.JPG": make([]byte, 1234567), "photos/2026/dog.jpg": make([]byte, 999), "photos/list.md": []byte("# List"), "a.pdf": make([]byte, 12345)})
 	c := h.c

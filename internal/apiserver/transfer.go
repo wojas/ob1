@@ -514,6 +514,9 @@ func (s *Server) errUpload(ticket *ticket, err error, body []byte) httpError {
 		}
 		out.hint += " Until " + ticket.expires.UTC().Format(time.RFC3339) + ", the same command works again."
 	}
+	if out.extra["created_folders"] != nil && !strings.Contains(out.hint, createdFoldersHint) {
+		out.hint += " " + createdFoldersHint
+	}
 	out.toolMessage, out.toolHint = "", ""
 	return out
 }
