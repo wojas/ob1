@@ -59,7 +59,7 @@ Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that
 | `get <file> [...]` | Download specific files. Skips files that are already up to date locally. Use `--merge` to merge text changes instead of overwriting. |
 | `pull` | Download all remote files. Use `--only-notes` to limit to `.md` files, `--merge` to merge text changes, and `--delete-unknown` to remove non-hidden local files that no longer exist remotely. Existing files are backed up before overwrite or deletion unless `--no-backup` is set. Local files are compared by hash, not only by size and time. |
 | `put <file> [...]` | Upload local files to the vault. Skips unchanged files. |
-| `api --listen <host:port>` | Run an authenticated local REST API for safer agent access to vault files. Requires an explicit listen address and binds only to loopback unless `--allow-non-loopback` is set. `--mirror <dir>` keeps the notes in a read-only folder that agents may read directly. |
+| `api --listen <host:port>` | Run an authenticated local REST API for safer agent access to vault files. Requires an explicit listen address and binds only to loopback unless `--allow-non-loopback` is set. `--mirror <dir>` keeps the notes in a read-only folder that agents may read directly. `--git-repo <path>` commits every change to a git repository. |
 | `experimental` | Experimental commands with known sync bugs. Do not use on production data. |
 | `experimental mv <source> <destination>` | Move or rename a remote file and its local copy. Destination must include a filename (directory paths like `archive/` are rejected). If the local destination exists, it is backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
 | `rm <file> [...]` | Remove remote files from the vault and remove local copies. Local files are backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
@@ -81,8 +81,8 @@ A failed, incomplete or corrupt download makes `cat`, `get` and `pull` fail
 before anything is written, and `put` fails if the server does not acknowledge
 every piece of an upload.
 
-`api` does not support `--dry-run` because startup may create `.ob1/api-auth.json`
-and `.ob1/api-cache/`.
+`api` does not support `--dry-run` because startup may create `.ob1/api-auth.json`,
+`.ob1/api-cache/` and the repository of `--git-repo`.
 
 ## Safe Notes API
 
@@ -151,6 +151,8 @@ remote listing. What it does in each kind of failure is in
   that directory is uploaded or deleted; clean it up yourself.
 - For 24 hours after such a change was found, every reply has their number in the header
   `X-Ob1-Rejected-Changes`, and the JSON replies to changes have it in `rejected_changes`.
+- With `--git-repo <path>`, see [below](#git-journal), the API commits every change of the
+  mirror to a git repository.
 - A file that cannot be downloaded does not stop the others. `GET` returns its
   previous version, or `503` if there is none, and the download is retried after
   1 minute, doubling to 1 hour. While the mirror takes no files, because its disk is full
@@ -206,6 +208,39 @@ backslashes, empty interior segments, and NUL bytes are rejected, and so is any
 path with a `.ob1` segment in any letter case. Other dot paths such as
 `.obsidian/plugins/` can be read and written. The API does not expose creating or renaming folders, or deleting one that is not empty.
 
+### Git journal
+
+```sh
+ob1 api --listen 127.0.0.1:27123 --git-repo .ob1/journal.git
+git --git-dir .ob1/journal.git log --stat --branches='ob1/*'
+```
+
+With `--git-repo <path>`, the API commits every change of the mirror to a branch of its
+own, whether another device made it or an agent. Nothing is read back from there into
+the vault.
+
+| Flag | Default | |
+|---|---|---|
+| `--git-repo <path>` | off | A new path becomes a bare repository. In an existing one, only the branch is touched, not its worktrees, index, `HEAD` or other branches. |
+| `--git-branch <name>` | `ob1/<hostname>` | Must be new, or from an earlier run: its contents become those of the vault. Nothing else may commit to it. |
+| `--git-all` | off | Commit all files. Otherwise only text: valid UTF-8 without NUL bytes, at most 5 MiB. |
+| `--git-push <remote>` | off | Push the branch to a remote of the repository, a URL or a path. Never forced. |
+| `--git-push-interval <duration>` | `1m` | Push at most this often. |
+| `--git-author-name`, `--git-author-email` | `ob1`, `ob1@localhost` | Author of the commits. |
+
+- A burst of changes is one commit, made after 2 seconds of silence or at the latest after
+  30. Messages start with `sync:` (another device), `api:` (this API), or `reconcile:` (found
+  by comparing everything, which happens at startup and after a failure).
+- If something else moves the branch, or it is checked out, the journal stops until that is
+  undone. It never merges or overwrites. This and all other trouble with git shows in
+  `journal` in `GET /api/status`, and does not affect syncing or requests.
+- The repository cannot be in the mirror folder, in `.ob1/api-cache/`, or around them or the
+  vault directory. In the vault directory, it has to be in `.ob1/`.
+- The commits have the notes in plain text, and also the settings in `.obsidian/`, where
+  plugins can keep passwords.
+
+`doc/running-as-a-service.md` says which authentication a push can use.
+
 ## Experimental Commands
 
 - `ob1 experimental ...` commands have known sync bugs and are not safe for production data.
@@ -228,6 +263,7 @@ ob1 rm old/path.md
 | `.ob1/api-cache/` | Materialized cache used by `ob1 api` |
 | `.ob1/api-cache/logs/` | Private API action logs for operator debugging |
 | `.ob1/api-cache/rejected/` | Files that something else put in the API mirror; never deleted by ob1 |
+| `.ob1/journal.git` | A good place for the repository of `ob1 api --git-repo`, but not the default |
 | `.ob1/base/` | Merge bases used by `get --merge` and `pull --merge` |
 | `.ob1/backup/` | Backups created by `pull` before overwriting or deleting local files |
 

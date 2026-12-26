@@ -3,7 +3,7 @@
 `ob1 api` is meant to run all the time. It starts without a network connection,
 reconnects by itself, and stops in order on `SIGTERM`: it takes no new requests,
 gives those in progress 10 seconds, and then closes the mirror. That can take up to
-25 seconds in all; the examples allow 40.
+25 seconds in all, or 37 with a git journal; the examples allow 40.
 
 ## Before the first start
 
@@ -193,7 +193,8 @@ Also look at `mirror.unavailable` (files that cannot be downloaded),
 `mirror.foreign_changes` (see below), `sync.overwrites` (versions of other devices that a
 change of the API replaced, because both came at the same moment; restore them from the
 version history in Obsidian unless `merged` is true) and `sync.connections.wait_reason` (why ob1
-waits before it connects again; it goes on by itself).
+waits before it connects again; it goes on by itself). With a git journal, look at `journal.stopped`,
+`journal.last_error` and `journal.push`.
 
 The files in `.ob1/api-cache/logs/` have a line for everything that the API does. They
 are limited to 10 files of 10 MiB and 30 days, see the `--log-*` flags.
@@ -315,6 +316,71 @@ that away first: a restored mirror must have nothing that is newer than the
 A disk that gets another device number at every mount needs nothing, as long as nothing
 else is in the folder. Some network filesystems also give a folder another inode number
 each time. There, use a local folder.
+
+## A git journal
+
+Add `--git-repo PATH` to the arguments, and ob1 commits every change of the mirror to that
+git repository, for example `--git-repo .ob1/journal.git` or
+`--git-repo /Users/you/notes-history.git`. A path that does not exist becomes a bare
+repository that only you can read; its parent folder must exist. Look at it with git:
+
+```sh
+git --git-dir ~/vault/.ob1/journal.git log --stat --branches='ob1/*'
+git --git-dir ~/vault/.ob1/journal.git show ob1/mini:path/to/note.md
+```
+
+- The branch is `ob1/<hostname>`, or `--git-branch`. Give the name yourself if the host name
+  can change, or if two services use one repository. Never commit to that branch, and
+  never give it one that has something else in it: the first commit makes it equal to the
+  vault.
+- Only text files of at most 5 MiB are committed; `--git-all` adds the rest. That can make the
+  repository several times as large as the vault.
+- Notes whose names differ only in letter case are all in the repository, but a checkout on
+  macOS can only show one of them.
+- Files with a `.git` folder in their path are left out, because git cannot have them.
+- ob1 stores every version as a file of its own and never packs them. Run
+  `git --git-dir PATH gc` now and then, which is safe while the service runs.
+
+### Pushing it
+
+With `--git-push REMOTE`, the branch is pushed in the background, at most every
+`--git-push-interval` (1 minute). `REMOTE` is a remote from the config of the repository, a URL
+or a path. ob1 runs neither git nor ssh for this, so not everything that works for
+`git push` works here:
+
+| Remote | What it needs |
+|---|---|
+| `ssh://git@host/me/notes.git`, `git@host:me/notes.git` | A running ssh-agent that has the key, with `SSH_AUTH_SOCK` in the environment of the service, and the host key in `~/.ssh/known_hosts`. Key files are not read, and only `Hostname` and `Port` in `~/.ssh/config` have an effect. |
+| `https://user:token@host/me/notes.git` | The credentials in the URL. Credential helpers, the keychain and `.netrc` are not used. |
+| `/path/to/notes.git`, `file://...` | An installation of git in the `PATH` of the service. |
+
+- An ssh push was tested by hand against a Gitea server; the automated tests only push to
+  local repositories.
+- Other users of the machine can see the arguments of a process. Put a URL with a token in
+  the config instead, and give the name:
+  `git --git-dir PATH remote add nas https://...`, then `--git-push nas`.
+- systemd does not set `SSH_AUTH_SOCK` for a service. If your agent has a fixed socket, add
+  `Environment=SSH_AUTH_SOCK=%t/ssh-agent.socket` or whatever its path is. On macOS, check
+  `launchctl getenv SSH_AUTH_SOCK`, and that `ssh-add -l` lists the key after a reboot.
+- A push is never forced. If the branch on the remote has other commits, the state is
+  `rejected` and ob1 stops pushing until the next start.
+- The remote gets your notes in plain text, and what is in `.obsidian/`, where plugins can
+  keep passwords. Obsidian Sync encrypts all of that.
+
+### When it does not work
+
+Trouble with the repository never stops syncing or requests, and does not change `state`.
+Look at `journal` in `GET /api/status`:
+
+| | Meaning | What to do |
+|---|---|---|
+| `stopped`: moved | Something else moved the branch. | Put it back, or restart the service to go on from where it is now. |
+| `stopped`: checked out | The branch is checked out in a worktree. | Check out something else there, such as `git checkout --detach`. |
+| `last_error` | The repository cannot be read or written. | ob1 tries again after 5 seconds, doubling to 5 minutes, and then commits all that it missed. |
+| `push.state`: `failing` | The last push failed. | Read `push.last_error`. ob1 tries again after the push interval, doubling to 1 hour. |
+
+ob1 only refuses to start if a setting can never work, such as a repository in the
+mirror folder, a folder with something other than a repository, or an unknown remote.
 
 ## One instance
 

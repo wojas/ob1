@@ -467,7 +467,26 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
     "last_scan": "2026-12-27T09:55:00Z",
     "scan_error": "left out if there is none"
   },
-  "search": {"available": true}
+  "search": {"available": true},
+  "journal": {
+    "enabled": true,
+    "repo": "/Users/you/vault/.ob1/journal.git",
+    "branch": "ob1/mini",
+    "content": "text",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "commit_time": "2026-12-27T09:59:00Z",
+    "pending": 0,
+    "reconcile_pending": false,
+    "stopped": "left out unless somebody has to do something",
+    "last_error": "left out if there is none",
+    "retry_at": "2026-12-27T10:00:05Z",
+    "push": {
+      "remote": "ssh://***@nas.example/me/notes.git",
+      "state": "failing",
+      "last_push": "2026-12-27T09:00:00Z",
+      "last_error": "left out if there is none"
+    }
+  }
 }
 ```
 
@@ -498,8 +517,50 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
   newest last. `kind` is `changed`, `added` or `removed`; the last has no `kept_as`. `size`
   is that of the file that was moved aside, and 0 for everything else. The contents are
   only in `rejected_dir`, for the operator.
-- A later `journal` section is reserved for the git journal (`StatusReport.Journal`,
-  `Manager.SetJournalStatus`).
+- `journal` is about the git journal, see below. Without `--git-repo` it is only
+  `{"enabled": false}`. Nothing in it has an effect on `state`.
+  - `content` is `text` or `all` (`--git-all`). `commit` is the tip of the branch.
+  - `pending` counts the changed files that are not committed yet. While
+    `reconcile_pending` is true, all files are still to be compared with the branch, and
+    `pending` does not count what that will find.
+  - `stopped` says why nothing is committed until somebody acts: the branch was moved or
+    is checked out. `last_error` has the error itself, or that of another failure, and
+    `retry_at` the time of the next attempt.
+  - `push` is left out without `--git-push`. `remote` has no credentials. `state` is `done`,
+    `pending`, `failing` (tried again later) or `rejected` (the remote branch has other
+    commits; no more pushes until a restart).
+
+### Git journal
+
+With `--git-repo`, every change of the mirror becomes a commit on one branch of a git
+repository. Packages: `internal/gitjournal` for the repository, `internal/mirrorjournal` for
+when and what to commit.
+
+- The engine only tells the worker which paths have changed, up to 10,000 of them. The
+  worker commits after 2 seconds without a change, at the latest after 30, and reads the
+  bodies from the engine at that time, checked by hash. So a commit has the versions
+  that the mirror has then, and a file that changed twice is in it once.
+- Everything that could have been missed is made up for by a comparison of the branch with
+  all files, in one commit: at startup, once the mirror is synchronized, after a failure,
+  and after more than 10,000 changes at once. Nothing is committed before that. The list
+  of files comes from the engine and not from the mirror folder. So names are always those
+  of the vault, files in the collision store are included, and a file that cannot be
+  downloaded stays in the branch as it was.
+- Text is valid UTF-8 without NUL bytes, of at most 5 MiB (5,242,880 bytes). Other files
+  are left out without `--git-all`, and removed from the branch if they were in it.
+- The first word of a commit message is `sync`, `api` or `reconcile`, or `api+sync` for a
+  mixed commit, in which every line has its own. A rename is an update and a delete. More
+  than one file are listed in the body, up to 20.
+- Paths with a segment that git refuses (`.git` and what filesystems take for it) are never
+  committed.
+- A failure is tried again after 5 seconds, doubling to 5 minutes. That includes a branch
+  that was moved or is checked out: ob1 looks, but writes nothing until it is as before.
+- At the end, what is pending is committed within 3 seconds, including a write that ends
+  while the engine closes, and pushed within 5.
+- Refused at startup: a repository in `.ob1/api-cache` or the `--mirror` folder, or around
+  one of them or the vault directory, and one in the vault directory that is not in `.ob1`.
+  The git directory and all worktrees of the repository count too. Also a folder that has
+  something else in it, an invalid branch name, and an unknown remote.
 
 ### Before the first sync
 

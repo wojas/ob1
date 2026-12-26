@@ -220,10 +220,13 @@ rename.
   it needs no second checkout of the vault.
 - `--git-repo PATH`, `--git-branch NAME` (default `ob1/<hostname>`) and
   `--git-push REMOTE` on `ob1 api`.
-- One commit per applied batch of changes; at startup one commit that makes the
-  branch equal to the mirror. The branch only moves forward from its own tip;
-  if something else moved it, journaling stops and status reports it.
-- A journal failure never blocks syncing or API writes.
+- Text files only by default, all files with `--git-all` (owner, 2026-12-26).
+- One commit per burst of changes; at startup one commit that makes the
+  branch equal to the vault as the engine knows it, not to the mirror folder, whose
+  names and files can differ. The branch only moves forward from its own tip;
+  if something else moved it, journaling stops and status reports it. It goes on
+  when the branch is back, or after a restart.
+- A journal failure never blocks syncing or API writes, nor the start of the API.
 
 ### Phase 6: the real server
 
