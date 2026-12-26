@@ -173,7 +173,7 @@ func (c *Config) checkMirrorDir() (string, error) {
 	if vaultstore.IsStatePath(dir) {
 		return refuse("is in a .ob1 folder, which agents must not read")
 	}
-	for _, protected := range append([]string{c.Dir}, c.Protected...) {
+	for _, protected := range slices.Concat(c.Protected, []string{c.Dir}) {
 		if resolved, err := filepath.EvalSymlinks(protected); err == nil {
 			protected = resolved
 		}
