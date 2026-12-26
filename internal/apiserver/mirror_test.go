@@ -193,7 +193,7 @@ func TestMirrorIsReadableOnceItIsComplete(t *testing.T) {
 
 func TestRejectedChangesAreInTheReplies(t *testing.T) {
 	const header, field = "X-Ob1-Rejected-Changes", `"rejected_changes"`
-	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "b.md": []byte("beta")})
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "b.md": []byte("beta"), "docs/c.md": []byte("c")})
 	for _, resp := range []apiResponse{h.get("a.md"), h.put("new.md", "1", nil), h.put("a.md", "x", nil), h.request(http.MethodGet, "/api/status", nil, testAPIToken)} {
 		if resp.header.Get(header) != "" || strings.Contains(resp.body, field) {
 			t.Fatalf("without rejected changes: %v %s", resp.header, resp.body)
@@ -209,7 +209,7 @@ func TestRejectedChangesAreInTheReplies(t *testing.T) {
 	}
 	for _, resp := range []apiResponse{
 		h.put("a.md", "x", nil), h.put("a.md", "x", map[string]string{"If-Match": "old"}), h.put("", "x", nil),
-		h.post("/api/append/a.md", "more"), h.rename("none.md", "c.md", "x"), h.delete("b.md", ""), h.post("/api/list", ""),
+		h.post("/api/append/a.md", "more"), h.edit("a.md", "more", "less"), h.edit("a.md", "none", "x"), h.delete("docs", ""), h.rename("none.md", "c.md", "x"), h.delete("b.md", ""), h.post("/api/list", ""),
 	} {
 		if !strings.Contains(resp.body, field) || resp.header.Get(header) != "1" {
 			t.Errorf("status %d, headers %v: %s", resp.status, resp.header, resp.body)

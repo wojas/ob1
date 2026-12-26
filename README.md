@@ -127,7 +127,7 @@ full remote listing.
   the mirror, or its folder is gone), or `auth_rejected` (run `ob1 login` and restart).
 - `--read-only` refuses every change with `403`. `--write-path <folder>`, which can be
   repeated, allows changes only inside of these folders of the vault; both paths of a rename
-  must be inside. `GET /api/status` shows the limit as `writes`.
+  must be inside. The folders themselves cannot be deleted. `GET /api/status` shows the limit as `writes`.
 - With `--mirror <dir>`, the mirror is in a visible folder with read-only files, which
   agents may read directly. The folder must be empty or not exist the first time, and
   must be outside of the vault directory. To move it later, stop the API, move the

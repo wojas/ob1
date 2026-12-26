@@ -150,8 +150,8 @@ something has it in "rejected_changes".
 With --read-only, every request that would change something is refused with 403. With
 --write-path FOLDER, which can be repeated, changes are only possible inside of these
 folders of the vault; others get 403, and for a rename both paths must be inside. FOLDER
-is a path in the vault such as projects/agent, with exact letter case; it does not have
-to exist yet. A .ob1 folder is not possible, and neither are both flags together. GET
+itself cannot be deleted, only empty folders inside it. FOLDER is a path in the vault such
+as projects/agent, with exact letter case; it does not have to exist yet. A .ob1 folder is not possible, and neither are both flags together. GET
 /api/status shows the limit as "writes": "all", "none" or the list of folders. This only
 limits the API: whoever can run ob1 or read .ob1 here can still change everything.
 

@@ -55,7 +55,7 @@ func TestEveryWriteRouteIsLimited(t *testing.T) {
 				resp.require(t, http.StatusForbidden, hint)
 			}
 		}
-		if covered < 4 {
+		if covered < 5 { // PUT, DELETE, append, edit, rename
 			t.Fatalf("only %d write routes", covered)
 		}
 		h.remote.SetHook(nil)
@@ -83,17 +83,57 @@ func TestWritesInsideTheAllowedFolders(t *testing.T) {
 	h.put("deep/er/new.md", "2", nil).require(t, http.StatusOK)
 	h.put("caf%C3%A9/new.md", "3", nil).require(t, http.StatusOK)
 	h.post("/api/append/in/b.md", "more").require(t, http.StatusOK)
+	h.edit("in/b.md", "more", "less").require(t, http.StatusOK)
 	h.rename("in/new.md", "deep/er/moved.md", etagOf("1")).require(t, http.StatusOK)
-	h.delete("in/b.md", etagOf("beta\nmore")).require(t, http.StatusNoContent)
+	h.delete("in/b.md", etagOf("beta\nless")).require(t, http.StatusNoContent)
 	for _, path := range []string{"in", "inside/a.md", "In/a.md", "deep/a.md", "deep/er2/a.md", "x/in/a.md", "a.md"} {
 		h.put(path, "x", nil).require(t, http.StatusForbidden, `\"in/\", \"deep/er/\"`)
+		h.edit(path, "alpha", "x").require(t, http.StatusForbidden, `\"in/\", \"deep/er/\"`)
 	}
 	h.put("in/../a.md", "x", nil).require(t, http.StatusBadRequest)
 	h.put("in%2F..%2Fa.md", "x", nil).require(t, http.StatusBadRequest)
+	h.edit("in/../a.md", "alpha", "x").require(t, http.StatusBadRequest)
 	h.delete("a.md", "").require(t, http.StatusForbidden) // and not 428
 	h.rename("a.md", "in/a.md", etagOf("alpha")).require(t, http.StatusForbidden)
 	h.rename("deep/er/new.md", "a2.md", "").require(t, http.StatusForbidden)
 	h.requireContents(map[string]string{"a.md": "alpha", "deep/er/new.md": "2", "deep/er/moved.md": "1", nfc + "/new.md": "3"})
+}
+
+// Deleting an empty folder needs no ETag, so the limit is all that protects one.
+func TestFolderDeletesAreLimited(t *testing.T) {
+	folders := []string{"in", "in/sub", "in2", "out", "deep", "deep/er", "deep/er/sub"}
+	files := make(map[string][]byte)
+	for _, folder := range folders {
+		files[folder+"/a.md"] = []byte("x")
+	}
+	h := newAPIHarness(t, files)
+	for name := range files {
+		h.delete(name, etagOf("x")).require(t, http.StatusNoContent)
+	}
+	requireFolders := func(want ...string) {
+		t.Helper()
+		for _, folder := range folders {
+			if _, there := h.remote.Contents()[folder+"/"]; there != slices.Contains(want, folder) {
+				t.Fatalf("%s: %v, want only %v", folder, there, want)
+			}
+		}
+	}
+
+	h.limitWrites(true)
+	for _, folder := range folders {
+		h.delete(folder, "").require(t, http.StatusForbidden, "read-only")
+	}
+	requireFolders(folders...)
+
+	h.limitWrites(false, "in", "deep/er")
+	h.delete("in/sub", "").require(t, http.StatusNoContent)
+	h.delete("deep/er/sub", "").require(t, http.StatusNoContent)
+	// They are empty now, but the allowed folders themselves stay.
+	for _, folder := range []string{"in", "in/", "%69n", "in2", "out", "deep", "deep/er"} {
+		h.delete(folder, "").require(t, http.StatusForbidden, `\"in/\"`)
+	}
+	requireFolders("in", "in2", "out", "deep", "deep/er")
+	h.requireContents(map[string]string{})
 }
 
 // The engine refuses what an endpoint forgets.
@@ -106,7 +146,8 @@ func TestEngineChecksTheLimit(t *testing.T) {
 	_, appended := engine.Append(ctx, "a.md", []byte("x"), syncengine.AppendOptions{}, anything)
 	_, out := engine.Rename(ctx, "in/b.md", "b.md", false, anything)
 	_, in := engine.Rename(ctx, "a.md", "in/a.md", false, anything)
-	for i, err := range []error{put, appended, out, in, engine.Delete(ctx, "a.md", anything)} {
+	errs := []error{put, appended, out, in, engine.Delete(ctx, "a.md", anything), engine.DeleteFolder(ctx, "out"), engine.DeleteFolder(ctx, "in")}
+	for i, err := range errs {
 		if httpErr, ok := err.(httpError); !ok || httpErr.status != http.StatusForbidden {
 			t.Errorf("%d: %v", i, err)
 		}

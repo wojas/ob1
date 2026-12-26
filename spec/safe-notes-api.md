@@ -323,6 +323,8 @@ that is not inside one of the folders; for a rename, for either of the two paths
 
 - A path matches if it starts with the folder and a slash, in any Unicode form. Letter case
   counts. A file with the path of the folder itself is not inside.
+- For the deletion of an empty folder, that folder must be inside. So an allowed folder can
+  be emptied, but not deleted itself, and neither can the folders around it.
 - A folder with a `.ob1` segment, an absolute path, an empty one, and one with `.` or `..`
   is refused at startup, and so are both flags together. The folder does not have to exist.
   It is created with the first file, and so are the folders around it.
