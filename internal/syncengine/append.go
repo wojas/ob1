@@ -47,7 +47,7 @@ var (
 	// another path.
 	ErrKeyReused = errors.New("the key was used for another append")
 	// ErrUnresolved is returned by Append if an earlier call with the key had an
-	// unknown outcome, and the file has changed too much since then to find out.
+	// unknown outcome, and the file has changed since then.
 	ErrUnresolved = errors.New("it cannot be determined whether the earlier append was stored, because the file was changed since")
 	// ErrUnresolvedMissing is an ErrUnresolved for a file that does not exist now, but
 	// did at some time since the earlier call began, or could have.
@@ -65,8 +65,6 @@ type appendRecord struct {
 	result  AppendResult // what it is, or would be
 	base    string       // hash of the file before; empty if there was none
 	before  snapshot
-	// had says that the file contained the text before.
-	had bool
 }
 
 // snapshot identifies what the server had for a path. As long as it is the same,
@@ -171,11 +169,11 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 				// Either it was stored before the file went away, or not. Creating the file
 				// would bring back a deleted note, or add the text to a second one.
 				return AppendResult{}, ErrUnresolvedMissing
-			case base == earlier.result.Hash || !earlier.had && bytes.Contains(old, text):
+			case base == earlier.result.Hash:
 				earlier.done = true
-				earlier.result.Hash, earlier.result.Size = base, int64(len(old))
 				return earlier.repeat(), nil
 			default:
+				// Also if the text is in the file: another device can have written it.
 				return AppendResult{}, ErrUnresolved
 			}
 		}
@@ -186,7 +184,7 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 		}
 		body = append(body, text...)
 		result := AppendResult{PutResult: PutResult{Path: target, Hash: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}, Created: !exists}
-		record := &appendRecord{request: request, target: target, result: result, base: base, had: bytes.Contains(old, text)}
+		record := &appendRecord{request: request, target: target, result: result, base: base}
 
 		_, err = e.send(ctx, target, version{hash: result.Hash, size: result.Size}, body, func(current *Version) error {
 			if err := check(current); err != nil {

@@ -597,10 +597,11 @@ request can be sent again after `502`, `504` or a lost reply, and the text appea
 
 - If the text was stored, the reply is that of the first request, with
   `"repeated": true`. The `ETag` is the one after the append, and can be old by now.
-- If the outcome was unknown, the API compares the file with what it was before and what
-  it would be. If another device has changed it since then, and the text is in it but was
-  not there before, that counts as stored. If the text is not in it, the reply is `409`,
-  because the text could have been stored and changed.
+- If the outcome was unknown, the API compares the hash of the file with what it was before
+  and what it would be. If the file is exactly the result, the text was stored. If it is
+  still the version from before, the text is appended now. If it is anything else, the reply
+  is `409` and nothing is changed, also if the text is in the file: another device could have
+  written it there.
 - If the file does not exist any more, or was created and deleted since the first request,
   the reply is `409` too, and nothing is created. Otherwise a deleted note would come
   back, or the text would be in a renamed note and in a new one. The same goes for a file
@@ -648,8 +649,8 @@ Replaces a piece of text in a file.
 - The file has the result of the edit: it was stored.
 - The file has the contents and the modification time of before: it was not, and the edit is
   made now.
-- Something else changed the file: if `new` is in it and was not before, the edit counts as
-  stored. Otherwise the reply is `409`.
+- Anything else: the reply is `409` and nothing is changed, also if `new` is in the file.
+  Another device could have written it, at another place.
 
 The keys of appends and edits are kept apart, so a key that was used for an append is not
 recognized for an edit.

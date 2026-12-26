@@ -57,7 +57,6 @@ type editRecord struct {
 	// mtime is that of the file before. If somebody else wrote the same contents
 	// again after the edit, it is another one.
 	mtime int64
-	had   bool // the file contained the new text before
 }
 
 // editor serializes edits, so that a repeated one waits for the first to end.
@@ -271,13 +270,13 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syncengine.ErrDamaged) && !errors.As(err, &notMirrored) {
 			return EditResult{}, err
 		}
-		record := &editRecord{request: request, base: file.Hash, had: bytes.Contains(file.Body, []byte(new))}
+		record := &editRecord{request: request, base: file.Hash}
 		if opts.Key != "" {
 			record.mtime = m.mtimeOf(file.Path)
 		}
 		// What to answer if this is the current version.
 		var body []byte
-		verdict := earlier.resolve(file, record.mtime, new)
+		verdict := earlier.resolve(file, record.mtime)
 		if verdict == nil {
 			body, verdict = replaceOnce(file.Body, old, new, opts.AllowEmpty)
 		}
@@ -342,8 +341,9 @@ func checkEditMatch(current *syncengine.Version, ifMatch string) error {
 
 // resolve finds out whether an earlier edit with an unknown outcome was stored,
 // from the current version of the file. It returns nil if it was not, or if there
-// was none, errEditDone if it was, and another error if that cannot be known.
-func (r *editRecord) resolve(file syncengine.File, mtime int64, new string) error {
+// was none, errEditDone if it was, and another error if that cannot be known. That the
+// new text is in the file proves nothing: another device can have written it elsewhere.
+func (r *editRecord) resolve(file syncengine.File, mtime int64) error {
 	switch {
 	case r == nil:
 		return nil
@@ -351,10 +351,8 @@ func (r *editRecord) resolve(file syncengine.File, mtime int64, new string) erro
 		return errEditDone
 	case file.Hash == r.base && mtime == r.mtime:
 		return nil
-	case file.Hash != r.base && new != "" && !r.had && bytes.Contains(file.Body, []byte(new)):
-		return errEditDone // and somebody has changed something else since
 	}
-	return errHTTP(http.StatusConflict, "it cannot be determined whether the earlier edit was stored, because the file was changed since", "Nothing was changed now. GET the note and look for your change. If it is not there and still fits, send it again with a new Idempotency-Key.")
+	return errHTTP(http.StatusConflict, "it cannot be determined whether the earlier edit was stored, because the note was changed since", "Nothing was changed now. GET the note and look for your change at the place where you wanted it. If it is not there and still fits, send it again with a new Idempotency-Key.")
 }
 
 func (m *Manager) mtimeOf(vaultPath string) int64 {

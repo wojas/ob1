@@ -161,9 +161,10 @@ func TestEditAgainWithAKey(t *testing.T) {
 	}{
 		{"stored", lost, nil, http.StatusOK, `"repeated": true`, "one two!"},
 		{"not stored", dropped, nil, http.StatusOK, `"ok": true`, "one two!"},
-		{"stored, and changed elsewhere", lost, func(h *apiHarness) error { return h.remote.SetFileBody("a.md", []byte("1 two!")) }, http.StatusOK, `"repeated": true`, "1 two!"},
+		{"stored, and changed elsewhere", lost, func(h *apiHarness) error { return h.remote.SetFileBody("a.md", []byte("1 two!")) }, http.StatusConflict, "cannot be determined", "1 two!"},
 		{"stored, and undone", lost, func(h *apiHarness) error { return h.remote.SetFileBody("a.md", []byte("one two")) }, http.StatusConflict, "cannot be determined", "one two"},
 		{"not stored, and changed elsewhere", dropped, func(h *apiHarness) error { return h.remote.SetFileBody("a.md", []byte("1 two")) }, http.StatusConflict, "cannot be determined", "1 two"},
+		{"not stored, and the new text elsewhere", dropped, func(h *apiHarness) error { return h.remote.SetFileBody("a.md", []byte("two! one two")) }, http.StatusConflict, "cannot be determined", "two! one two"},
 		{"stored, and deleted", lost, func(h *apiHarness) error { return h.remote.DeleteFile("a.md") }, http.StatusConflict, "deleted or renamed", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

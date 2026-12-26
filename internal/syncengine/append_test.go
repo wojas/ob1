@@ -208,9 +208,12 @@ func TestAppendWithAKey(t *testing.T) {
 						h.setRemote(target, h.server.Contents()[target]+"\nedited")
 					}
 					result, err := retry(h, path)
-					if edited && !stored {
+					if edited { // the text can be there, but nobody knows from whom
 						if !errors.Is(err, ErrUnresolved) {
 							t.Fatalf("retry: %+v, %v", result, err)
+						}
+						if got := h.server.Contents()[target]; !strings.HasSuffix(got, "\nedited") {
+							t.Fatalf("the refused retry changed the file to %q", got)
 						}
 						return
 					}
