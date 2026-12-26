@@ -160,14 +160,20 @@ func TestPathInAnotherUnicodeForm(t *testing.T) {
 	const nfc, nfd = "caf\u00e9/a.md", "cafe\u0301/a.md"
 	h := newAPIHarness(t, map[string][]byte{nfc: []byte("text")})
 	got := h.get(url.PathEscape(nfd))
-	if got.status != http.StatusOK || got.body != "text" {
-		t.Fatalf("GET status=%d body=%s", got.status, got.body)
+	exact := got.header.Get("X-Ob1-Path")
+	if got.status != http.StatusOK || got.body != "text" || exact != "caf%C3%A9/a.md" {
+		t.Fatalf("GET status=%d path=%q body=%s", got.status, exact, got.body)
 	}
-	if list := h.get(url.PathEscape("cafe\u0301")); list.status != http.StatusOK || !strings.Contains(list.body, nfc) {
-		t.Fatalf("folder status=%d body=%s", list.status, list.body)
+	if list := h.get(url.PathEscape("cafe\u0301")); list.status != http.StatusOK || !strings.Contains(list.body, nfc) || list.header.Get("X-Ob1-Path") != "caf%C3%A9" {
+		t.Fatalf("folder status=%d headers=%v body=%s", list.status, list.header, list.body)
 	}
-	resp := h.put(url.PathEscape(nfd), "new", map[string]string{"If-Match": got.header.Get("ETag")})
-	if resp.status != http.StatusOK || !strings.Contains(resp.body, nfc) {
+	etag := map[string]string{"If-Match": got.header.Get("ETag")}
+	for _, resp := range []apiResponse{h.put(url.PathEscape(nfd), "new", etag), h.put(url.PathEscape(nfd), "new", nil), h.delete(url.PathEscape(nfd), etag["If-Match"])} {
+		if resp.status != http.StatusConflict || !strings.Contains(resp.body, "/api/notes/"+exact) {
+			t.Fatalf("write status=%d body=%s", resp.status, resp.body)
+		}
+	}
+	if resp := h.put(exact, "new", etag); resp.status != http.StatusOK || !strings.Contains(resp.body, nfc) {
 		t.Fatalf("PUT status=%d body=%s", resp.status, resp.body)
 	}
 	if body, _ := h.remote.FileBody(nfc); string(body) != "new" {

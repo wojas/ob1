@@ -38,7 +38,8 @@ func (own *ownWrite) matches(v version) bool {
 }
 
 // Put creates or replaces a file, and creates its parent folders. Without an
-// error, the server has confirmed that it stored the file.
+// error, the server has confirmed that it stored the file. An existing file is
+// only replaced under its exact path, see OtherNameError.
 func (e *Engine) Put(ctx context.Context, path string, body []byte, check Check) (PutResult, error) {
 	if err := e.beginWrite(ctx); err != nil {
 		return PutResult{}, err
@@ -209,7 +210,15 @@ func (e *Engine) admit(path string, want version, check Check) (target string, o
 	defer e.mu.Unlock()
 	e.finishLocked()
 
-	target = e.state.place(path)
+	target = path
+	if known := e.state.entries[path]; known == nil || known.remote.deleted {
+		if other := e.state.alike(path); other != "" {
+			return "", nil, &OtherNameError{Path: path, Existing: other}
+		}
+		if !want.deleted {
+			target = e.state.place(path)
+		}
+	}
 	if err := CheckPath(target); err != nil {
 		return "", nil, err
 	}

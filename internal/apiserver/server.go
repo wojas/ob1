@@ -170,12 +170,13 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		body, etag, err := s.manager.ReadFile(vaultPath)
+		file, err := s.manager.ReadFile(vaultPath)
 		if err == nil {
-			w.Header().Set("ETag", etag)
-			w.Header().Set("X-Ob1-ETag", unquoteETag(etag))
+			w.Header().Set("ETag", quoteETag(file.Hash))
+			w.Header().Set("X-Ob1-ETag", file.Hash)
+			w.Header().Set("X-Ob1-Path", escapePath(file.Path))
 			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write(body)
+			_, _ = w.Write(file.Body)
 			return
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -187,6 +188,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, err)
 			return
 		}
+		w.Header().Set("X-Ob1-Path", escapePath(s.manager.Resolve(vaultPath)))
 		writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 	case http.MethodPut:
 		if vaultPath == "" {
@@ -372,6 +374,15 @@ func validateVaultPath(raw string, allowRoot bool) (string, error) {
 	return value, nil
 }
 
+// escapePath returns a vault path as it is written in a URL.
+func escapePath(vaultPath string) string {
+	parts := strings.Split(vaultPath, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
 func directChild(prefix string, entry syncengine.Entry) (syncengine.Entry, bool) {
 	if prefix == "" {
 		if strings.Contains(entry.Path, "/") {
@@ -517,6 +528,7 @@ const authRejectedHint = "The sync server does not accept the account token of t
 // their own.
 func fromEngine(err error) error {
 	var (
+		otherName   *syncengine.OtherNameError
 		parent      *syncengine.ParentIsFileError
 		tooLarge    *syncengine.TooLargeError
 		notReady    *syncengine.NotReadyError
@@ -525,6 +537,8 @@ func fromEngine(err error) error {
 		initial     *syncengine.InitialSyncError
 	)
 	switch {
+	case errors.As(err, &otherName):
+		return errHTTP(http.StatusConflict, otherName.Error(), "Nothing was changed. If you mean the existing one, GET /api/notes/"+escapePath(otherName.Existing)+" and use exactly that path, with its ETag. If not, choose a name that differs in more than letter case or accents.")
 	case errors.As(err, &parent):
 		return errHTTP(http.StatusConflict, parent.Error(), "Choose a different path; files cannot contain child paths.")
 	case errors.As(err, &tooLarge):

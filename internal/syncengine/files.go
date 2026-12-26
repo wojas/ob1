@@ -67,6 +67,18 @@ func (e *ParentIsFileError) Error() string {
 	return fmt.Sprintf("parent path %q is a file", e.Parent)
 }
 
+// OtherNameError is returned by writes for a path that does not exist, while the
+// vault has the same name in other letter case or another Unicode form. Taking
+// that one could change a note that the caller has never read.
+type OtherNameError struct {
+	Path     string
+	Existing string // the exact path in the vault
+}
+
+func (e *OtherNameError) Error() string {
+	return fmt.Sprintf("%q does not exist, but %q does, which differs only in letter case or Unicode form", e.Path, e.Existing)
+}
+
 // TooLargeError is returned by Put. Both sizes count encrypted bytes.
 type TooLargeError struct {
 	Size  int64

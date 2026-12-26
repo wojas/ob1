@@ -140,6 +140,9 @@ full remote listing.
   filesystem cannot keep both, one keeps its name in the mirror. The other is
   kept in `.ob1/api-cache/collisions/`: `GET`, `PUT` and `DELETE` work as usual,
   but search does not find it.
+- Writing needs the exact path of a note. `PUT` and `DELETE` return `409` if only a
+  note exists whose name differs in letter case or Unicode form. Reads accept any
+  Unicode form and return the exact path in `X-Ob1-Path`.
 
 Useful endpoints:
 

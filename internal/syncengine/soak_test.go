@@ -215,6 +215,7 @@ func classify(t *testing.T, err error) string {
 		unknown  *UnknownOutcomeError
 		parent   *ParentIsFileError
 		refused  *remotelist.RefusedError
+		other    *OtherNameError
 	)
 	switch {
 	case err == nil:
@@ -225,7 +226,7 @@ func classify(t *testing.T, err error) string {
 		return "unknown"
 	case errors.As(err, &refused):
 		return "refused"
-	case errors.As(err, &parent), errors.Is(err, ErrIsFolder), errors.Is(err, os.ErrNotExist), errors.Is(err, errStale):
+	case errors.As(err, &parent), errors.As(err, &other), errors.Is(err, ErrIsFolder), errors.Is(err, os.ErrNotExist), errors.Is(err, errStale):
 		return "conflict"
 	}
 	t.Errorf("unexpected error from a write: %v", err)

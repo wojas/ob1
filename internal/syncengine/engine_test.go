@@ -440,10 +440,14 @@ func TestUnicodeFormOfPaths(t *testing.T) {
 	if file, err := h.engine.Read(nfc); err != nil || string(file.Body) != "one" || file.Path != nfd {
 		t.Fatalf("read the other form: %q %q, %v", file.Path, file.Body, err)
 	}
-	if _, err := h.engine.Put(h.ctx, nfc, []byte("two"), ifHash("")); !errors.Is(err, errStale) {
-		t.Fatalf("creating the other form returned %v", err)
+	// Writing needs the exact path.
+	for _, body := range []string{"", "one"} {
+		var other *OtherNameError
+		if _, err := h.engine.Put(h.ctx, nfc, []byte("two"), ifHash(body)); !errors.As(err, &other) || other.Existing != nfd {
+			t.Fatalf("writing to the other form returned %v", err)
+		}
 	}
-	if result, err := h.engine.Put(h.ctx, nfc, []byte("two"), ifHash("one")); err != nil || result.Path != nfd {
+	if result, err := h.engine.Put(h.ctx, nfd, []byte("two"), ifHash("one")); err != nil || result.Path != nfd {
 		t.Fatalf("write to %q, %v", result.Path, err)
 	}
 	// A new file has a composed name, in the folder that exists.
@@ -451,6 +455,38 @@ func TestUnicodeFormOfPaths(t *testing.T) {
 		t.Fatalf("new file at %q, %v", result.Path, err)
 	}
 	h.requireEqual()
+}
+
+// Two notes with the same text and names that look the same: when the one that a
+// client has read disappears, its ETag must not work for the other one.
+func TestWriteNeverHitsANoteWithASimilarName(t *testing.T) {
+	const nfc, nfd = "caf\u00e9.md", "cafe\u0301.md"
+	for _, names := range [][2]string{{nfc, nfd}, {nfd, nfc}, {"note.md", "Note.md"}} {
+		h := newHarness(t, map[string]string{names[0]: "same", names[1]: "same"}, nil)
+		// The daemon learns of it when it checks the write.
+		var once sync.Once
+		h.server.SetHook(on("ping", "", testserver.Fault{Before: func() {
+			once.Do(func() {
+				if err := h.server.DeleteFile(names[0]); err != nil {
+					t.Error(err)
+				}
+			})
+		}}))
+		var other *OtherNameError
+		if _, err := h.engine.Put(h.ctx, names[0], []byte("mine"), ifHash("same")); !errors.As(err, &other) || other.Existing != names[1] {
+			t.Fatalf("%q: PUT returned %v", names[0], err)
+		}
+		if err := h.engine.Delete(h.ctx, names[0], ifHash("same")); !errors.As(err, &other) {
+			t.Fatalf("%q: DELETE returned %v", names[0], err)
+		}
+		// Neither is a second note with that name created.
+		if _, err := h.engine.Put(h.ctx, names[0], []byte("mine"), ifHash("")); !errors.As(err, &other) {
+			t.Fatalf("%q: PUT of a new note returned %v", names[0], err)
+		}
+		if got := h.server.Contents(); len(got) != 1 || got[names[1]] != "same" {
+			t.Fatalf("server has %s", brief(got))
+		}
+	}
 }
 
 func TestMirrorFailureAfterAnUpload(t *testing.T) {

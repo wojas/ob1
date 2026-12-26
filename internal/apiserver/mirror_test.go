@@ -48,8 +48,11 @@ func TestMirrorOutsideOfTheStateDirectory(t *testing.T) {
 	if got := search("beta"); !strings.Contains(got, "dir/b.md") {
 		t.Fatalf("search %s", got)
 	}
-	if resp := h.put("A.md", "collides", nil); resp.status != http.StatusOK {
+	if resp := h.put("A.md", "collides", nil); resp.status != http.StatusConflict || !strings.Contains(resp.body, "/api/notes/a.md") {
 		t.Fatalf("PUT: %d %s", resp.status, resp.body)
+	}
+	if err := h.remote.SetFileBody("A.md", []byte("collides")); err != nil {
+		t.Fatal(err)
 	}
 	h.sync()
 	if h.get("A.md").body != "collides" || h.get("a.md").body != "alpha" {

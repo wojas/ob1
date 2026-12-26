@@ -231,6 +231,19 @@ func (st *state) find(vaultPath string) *entry {
 	return found
 }
 
+// alike returns another existing path that people and many filesystems cannot
+// tell from vaultPath, because only letter case or the Unicode form differ.
+func (st *state) alike(vaultPath string) string {
+	rules := NameRules{FoldsCase: true, FoldsUnicode: true}
+	found, want := "", rules.key(vaultPath)
+	for _, ent := range st.entries {
+		if ent.path != vaultPath && !ent.remote.deleted && (found == "" || ent.path < found) && rules.key(ent.path) == want {
+			found = ent.path
+		}
+	}
+	return found
+}
+
 // place returns the path to use for a request path: that of the existing entry,
 // or for a new one the NFC form in the existing parent folder.
 func (st *state) place(vaultPath string) string {

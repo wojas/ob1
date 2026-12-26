@@ -226,9 +226,16 @@ Reject paths that:
 
 Remote entries with such a path are left out of the mirror and the listing.
 
-A path is looked up exactly as given, and if that does not exist, in any other
-Unicode form with the same NFC form. New files and folders get the NFC form of the
-requested name, inside the folder that exists. Letter case is never ignored.
+Reads look a path up exactly as given, and if that does not exist, in any other
+Unicode form with the same NFC form. Letter case is never ignored. Every successful
+`GET` of a file or folder has the exact path in the header `X-Ob1-Path`, percent-encoded
+as in a URL.
+
+Changes of an existing file need its exact path. If a path does not exist, but one that
+differs only in letter case or Unicode form does, every write returns `409 Conflict`,
+and the hint has the existing path. Otherwise an ETag could match another note with
+the same text, and a new note would be a second one that looks the same. New files and
+folders get the NFC form of the requested name, inside the folder that exists.
 
 Other dot paths, such as `.obsidian/plugins/x/main.js`, can be read and written:
 agents need them to inspect and fix plugins and styles.

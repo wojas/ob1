@@ -157,14 +157,15 @@ func (m *Manager) Searchable() error {
 	return m.engine.Available(true)
 }
 
-// ReadFile returns a mirrored file and its ETag, which is the one the listing
-// shows.
-func (m *Manager) ReadFile(vaultPath string) ([]byte, string, error) {
-	file, err := m.engine.Read(vaultPath)
-	if err != nil {
-		return nil, "", err
-	}
-	return file.Body, quoteETag(file.Hash), nil
+// ReadFile returns a mirrored file. Its hash is the ETag that the listing shows.
+// Its path can be another Unicode form of vaultPath.
+func (m *Manager) ReadFile(vaultPath string) (syncengine.File, error) {
+	return m.engine.Read(vaultPath)
+}
+
+// Resolve returns the exact path in the vault for a path in any Unicode form.
+func (m *Manager) Resolve(vaultPath string) string {
+	return m.engine.Resolve(vaultPath)
 }
 
 func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([]EntryDTO, error) {
