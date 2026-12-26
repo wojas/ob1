@@ -533,7 +533,7 @@ func (c *conn) createFolder(path string) *frame {
 }
 
 // remove deletes a file as the engine does, or a folder as the official client
-// does; ob1 itself never deletes a folder.
+// does.
 func (c *conn) remove(path string, folder bool, ctime int64, mtime int64) *frame {
 	req, err := c.p.codec.DeletePush(path, ctime, mtime)
 	if folder {

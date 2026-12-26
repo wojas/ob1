@@ -274,3 +274,13 @@ documentation and observed traffic.
   `relatedpath` (null unless a rename created it), `size` (null for a delete), `ts` and
   `uid`.
 - Still open: what `last` means, whether it may be left out, and when `more` is true.
+
+14. Deleting a folder that is not empty
+- Context: `DELETE` of the API sends a `push` with `folder` and `deleted` after it has
+  checked that nothing is in the folder. Another device can add a file in that moment.
+- Unclear: whether the server refuses the push then, or deletes only the entry of the folder,
+  or also what is in it.
+- Current client behavior: it relies on the second. The official headless client keeps a
+  local folder that has something in it when it receives the deletion.
+- Why this matters: with the third, a note that is written within about one round trip of the
+  deletion would be gone from the server, except for its version history.

@@ -22,8 +22,8 @@ func (e *FolderNotEmptyError) Error() string {
 }
 
 // DeleteFolder deletes a folder that has nothing in it, as far as the server has
-// told. If another device adds a file in the same moment, only the folder's own
-// entry is deleted, never the file. The other errors are those of Delete.
+// told. If another device adds a file in the same moment, that is not noticed; see
+// spec/open-questions.md, 14. The other errors are those of Delete.
 func (e *Engine) DeleteFolder(ctx context.Context, path string) error {
 	if err := e.beginWrite(ctx, path); err != nil {
 		return err
