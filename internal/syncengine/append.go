@@ -36,6 +36,9 @@ type AppendResult struct {
 	Created bool
 	// Repeated says that an earlier call with the same key has appended the text.
 	Repeated bool
+	// Merged says that another device changed the file in the same moment, and that the
+	// text was appended to its version too, so that both changes are in the file.
+	Merged bool
 }
 
 var (
@@ -52,7 +55,8 @@ var errChanged = errors.New("the file was changed")
 
 // Append adds text at the end of a file as the server has it now, or creates the
 // file. If other devices change the file at the same time, it starts again from
-// their version, at most appendAttempts times. The errors are those of Put, and
+// their version, at most appendAttempts times. The same goes if their version turns out to
+// have been overwritten, see mergeAppend. The errors are those of Put, and
 // ErrNotText, NotMirroredError, ContendedError and those above.
 func (e *Engine) Append(ctx context.Context, path string, text []byte, opts AppendOptions, check Check) (AppendResult, error) {
 	if err := e.beginWrite(ctx, path); err != nil {
@@ -115,11 +119,7 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 			}
 		}
 
-		body := bytes.Clone(old)
-		if len(body) != 0 && body[len(body)-1] != '\n' && !opts.NoNewline {
-			body = append(body, '\n')
-		}
-		body = append(body, text...)
+		body := appended(old, text, opts)
 		result := AppendResult{PutResult: PutResult{Path: target, Hash: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}, Created: !exists}
 		record := KeyRecord{Operation: "append", Request: request, Path: target, Base: base, Before: before, Result: result.Hash, Size: result.Size}
 		if opts.Key != "" {
@@ -130,7 +130,7 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 			}
 		}
 
-		_, err = e.send(ctx, target, version{hash: result.Hash, size: result.Size}, body, func(current *Version) error {
+		_, result.Overwrote, err = e.send(ctx, target, version{hash: result.Hash, size: result.Size}, body, func(current *Version) error {
 			if err := check(current); err != nil {
 				return err
 			}
@@ -148,7 +148,7 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 		switch {
 		case opts.Key == "":
 		case err == nil:
-			record.Done = true
+			record.Done, record.Overwrote = true, result.Overwrote
 			e.endKey(opts.Key, &record)
 		case !errors.As(err, &unknown):
 			e.endKey(opts.Key, earlier) // this attempt has stored nothing
@@ -156,6 +156,13 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 		switch {
 		case err == nil:
 			result.MirrorPending = !e.keep(target, body)
+			if result.Overwrote != nil {
+				result = e.mergeAppend(context.WithoutCancel(ctx), result, text, opts)
+				if opts.Key != "" && result.Merged {
+					record.Result, record.Size, record.Overwrote, record.Merged = result.Hash, result.Size, result.Overwrote, true
+					e.endKey(opts.Key, &record)
+				}
+			}
 			return result, nil
 		case !errors.Is(err, errChanged):
 			return AppendResult{}, err
@@ -165,8 +172,58 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 	return AppendResult{}, &ContendedError{Path: path}
 }
 
+func appended(old []byte, text []byte, opts AppendOptions) []byte {
+	body := bytes.Clone(old)
+	if len(body) != 0 && body[len(body)-1] != '\n' && !opts.NoNewline {
+		body = append(body, '\n')
+	}
+	return append(body, text...)
+}
+
+// mergeAppend repairs an append that has replaced a version of another device: it appends
+// the text to that version and stores the result. The append itself is stored already, so
+// a problem leaves the file as it is and Overwrote in the result.
+func (e *Engine) mergeAppend(ctx context.Context, result AppendResult, text []byte, opts AppendOptions) AppendResult {
+	device := result.Overwrote.Device
+	for range MergeRounds {
+		over := result.Overwrote
+		theirs, err := e.Revision(ctx, over)
+		if err == nil && !utf8.Valid(theirs) {
+			err = ErrNotText
+		}
+		// A version from after the append can be based on it, and then has the text. One of
+		// a third device can miss what was merged before.
+		if err == nil && result.Merged && (over.Device != device || bytes.Contains(theirs, text)) {
+			err = errors.New("it is not known what the version is based on")
+		}
+		var next *Overwritten
+		body := appended(theirs, text, opts)
+		hash := vaultcrypto.PlaintextHash(body)
+		if err == nil {
+			_, next, err = e.send(ctx, result.Path, version{hash: hash, size: int64(len(body))}, body, func(current *Version) error {
+				if current == nil || current.Hash != result.Hash {
+					return errChanged
+				}
+				return nil
+			})
+		}
+		if err != nil {
+			e.logger.Warn("cannot merge the replaced version of another device", "path", result.Path, "uid", over.UID, "error", err)
+			e.action("overwrote_merge_error", "path", result.Path, "uid", over.UID, "error", err.Error())
+			return result
+		}
+		e.NoteMerged(over)
+		result.Merged = true
+		result.PutResult = PutResult{Path: result.Path, Hash: hash, Size: int64(len(body)), MirrorPending: !e.keep(result.Path, body), Overwrote: next}
+		if next == nil {
+			return result
+		}
+	}
+	return result
+}
+
 func repeatedAppend(record *KeyRecord) AppendResult {
-	return AppendResult{PutResult: PutResult{Path: record.Path, Hash: record.Result, Size: record.Size}, Created: record.Base == "", Repeated: true}
+	return AppendResult{PutResult: PutResult{Path: record.Path, Hash: record.Result, Size: record.Size, Overwrote: record.Overwrote}, Created: record.Base == "", Repeated: true, Merged: record.Merged}
 }
 
 // currentBody returns the path that a write to path changes, and the body of the

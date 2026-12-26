@@ -38,6 +38,9 @@ the commands.
   and the folders that are allowed. It is not tried again.
 - After a change, a `WARNING` says if files were changed directly in the mirror folder in the
   last 24 hours. Those changes were undone.
+- If another device changed the note at the same moment and its version was replaced, a
+  `WARNING` says so. That version is in the version history of the note in Obsidian. `append`
+  and `replace` first try to put both changes in the note.
 - After `503`, when nothing was changed, it waits as long as the API says, if that is at most
   20 seconds, and tries again, up to 4 times in all.
 - `append` and `replace` repeat a request with an unknown outcome once, with the same

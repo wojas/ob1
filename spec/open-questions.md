@@ -44,7 +44,9 @@ documentation and observed traffic.
 - Remaining race: a change that the server accepts from another device after the
   `pong`, and that has not reached the API before it sends the last piece, is
   overwritten. That is about one round trip. A delete has no pieces, so the window
-  is the time until the server has the request.
+  is the time until the server has the request. The API sees this afterwards, because the
+  event of the other device comes before the echo of its own change, and reports it. An
+  append or edit is made again on top of the replaced version.
 - Why this matters: local ETag checks prevent stale agent mistakes and
   concurrent local API writes, but cannot prove atomicity against a remote
   client that changes the same path at the same moment.

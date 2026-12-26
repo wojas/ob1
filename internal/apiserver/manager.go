@@ -309,19 +309,21 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 	return result, nil
 }
 
-func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMatch string) error {
+// ConditionalDelete deletes a file, or an empty folder. The result is a version of
+// another device that was deleted unseen, or nil.
+func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMatch string) (*syncengine.Overwritten, error) {
 	if strings.TrimSpace(ifMatch) == "" {
 		if m.isFolder(vaultPath) { // which has no ETag
 			if err := m.deleteFolder(ctx, vaultPath); !errors.Is(err, syncengine.ErrIsFile) {
-				return err
+				return nil, err
 			}
 		}
 		m.logAction("delete_rejected", "path", vaultPath, "reason", "missing_if_match")
-		return errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE", "GET the file first and look at it, then retry the DELETE with the returned ETag or X-Ob1-ETag in If-Match.")
+		return nil, errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE", "GET the file first and look at it, then retry the DELETE with the returned ETag or X-Ob1-ETag in If-Match.")
 	}
 
 	m.logAction("delete_start", "path", vaultPath)
-	err := m.engine.Delete(ctx, vaultPath, func(current *syncengine.Version) error {
+	over, err := m.engine.Delete(ctx, vaultPath, func(current *syncengine.Version) error {
 		if !ifMatchContains(ifMatch, quoteETag(current.Hash)) {
 			return errStale(current, "Refetch the file and only retry the DELETE if you still intend to delete the current version.")
 		}
@@ -333,11 +335,11 @@ func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMat
 	if err != nil {
 		m.logger.Warn("api delete failed", "path", vaultPath, "error", err)
 		m.logAction("delete_error", "path", vaultPath, "error", err.Error())
-		return err
+		return nil, err
 	}
 	m.logger.Info("api delete completed", "path", vaultPath)
 	m.logAction("delete_complete", "path", vaultPath)
-	return nil
+	return over, nil
 }
 
 // deleteFolder deletes an empty folder, see syncengine.Engine.DeleteFolder.

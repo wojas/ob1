@@ -165,7 +165,11 @@ func (e *Engine) Rename(ctx context.Context, from string, to string, resume bool
 			renamedFrom = from
 		}
 
-		if err := e.push(ctx, s, own, renamedFrom, encrypted); err != nil {
+		over, err := e.push(ctx, s, own, renamedFrom, encrypted)
+		if over != nil {
+			result.Overwrote = over // of the source, if there is one for both
+		}
+		if err != nil {
 			var lost *lostError
 			unknown := errors.As(err, &lost)
 			if unknown {

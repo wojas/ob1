@@ -44,6 +44,8 @@ type EditResult struct {
 	syncengine.PutResult
 	// Repeated says that an earlier call with the same key has made the change.
 	Repeated bool
+	// Merged is explained in syncengine.AppendResult.
+	Merged bool
 }
 
 // editor serializes edits, so that a repeated one waits for the first to end.
@@ -98,6 +100,9 @@ func (s *Server) handleEdit(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{"path": result.Path}
 	if result.Repeated {
 		payload["repeated"] = true
+	}
+	if result.Merged {
+		payload["merged_with_concurrent_change"] = true
 	}
 	writeStored(w, result.PutResult, payload)
 }
@@ -293,14 +298,22 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		switch {
 		case !begun:
 		case err == nil:
-			record.Done = true
+			record.Done, record.Overwrote = true, result.Overwrote
 			m.endKey(opts.Key, &record)
 		case !errors.As(err, &unknown):
 			m.endKey(opts.Key, earlier) // this attempt has stored nothing
 		}
 		switch {
 		case err == nil:
-			return EditResult{PutResult: result}, nil
+			edited := EditResult{PutResult: result}
+			if result.Overwrote != nil {
+				edited = m.mergeEdit(context.WithoutCancel(ctx), edited, body, old, new, opts)
+				if begun && edited.Merged {
+					record.Result, record.Size, record.Overwrote, record.Merged = edited.Hash, edited.Size, edited.Overwrote, true
+					m.endKey(opts.Key, &record)
+				}
+			}
+			return edited, nil
 		case errors.Is(err, errEditDone):
 			earlier.Done = true
 			m.endKey(opts.Key, earlier)
@@ -316,8 +329,50 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 	return EditResult{}, &syncengine.ContendedError{Path: vaultPath}
 }
 
+// mergeEdit repairs an edit that has replaced a version of another device: it makes the
+// edit in that version and stores the result. The edit itself is stored already, so a
+// problem leaves the file as it is and Overwrote in the result. body is what was stored.
+func (m *Manager) mergeEdit(ctx context.Context, result EditResult, body []byte, old string, new string, opts EditOptions) EditResult {
+	device := result.Overwrote.Device
+	for range syncengine.MergeRounds {
+		over := result.Overwrote
+		theirs, err := m.engine.Revision(ctx, over)
+		// A version from after the edit can be based on it. If old is still in the text
+		// after the edit, that cannot be told, and the edit could be made twice. A version of
+		// a third device can miss what was merged before.
+		if err == nil && result.Merged && (over.Device != device || occurrences(body, []byte(old)) != 0) {
+			err = errors.New("it is not known what the version is based on")
+		}
+		var merged []byte
+		if err == nil {
+			merged, err = replaceOnce(theirs, old, new, opts.AllowEmpty)
+		}
+		var stored syncengine.PutResult
+		if err == nil {
+			stored, err = m.engine.Put(ctx, result.Path, merged, func(current *syncengine.Version) error {
+				if current == nil || current.Hash != result.Hash {
+					return errEditChanged
+				}
+				return nil
+			})
+		}
+		if err != nil {
+			m.logger.Warn("cannot merge the replaced version of another device", "path", result.Path, "uid", over.UID, "error", err)
+			m.logAction("overwrote_merge_error", "path", result.Path, "uid", over.UID, "error", err.Error())
+			return result
+		}
+		m.engine.NoteMerged(over)
+		body = merged
+		result.PutResult, result.Merged = stored, true
+		if stored.Overwrote == nil {
+			return result
+		}
+	}
+	return result
+}
+
 func repeatedEdit(record *syncengine.KeyRecord) EditResult {
-	return EditResult{PutResult: syncengine.PutResult{Path: record.Path, Hash: record.Result, Size: record.Size}, Repeated: true}
+	return EditResult{PutResult: syncengine.PutResult{Path: record.Path, Hash: record.Result, Size: record.Size, Overwrote: record.Overwrote}, Repeated: true, Merged: record.Merged}
 }
 
 // endKey records the outcome of a change. If that fails, the record of its beginning stays,

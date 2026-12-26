@@ -74,6 +74,7 @@ type Server struct {
 	signOuts   int
 	hook       Hook
 	noEcho     bool
+	other      string          // see SetDevice
 	garbled    map[string]bool // see SetGarbled
 	fullRename bool            // see SetRenameNeedsBody
 	accepted   int
@@ -937,7 +938,7 @@ func (s *Server) replay(c *client, version int64, initial bool) error {
 // the subscribed connections. from is the uploading connection, or nil.
 func (s *Server) commitLocked(from *client, next *entry) error {
 	next.Stored = time.Now().UnixMilli()
-	next.Device = defaultDevice
+	next.Device = withDefault(s.other, defaultDevice)
 	if from != nil {
 		next.Device = from.device
 	}

@@ -146,7 +146,8 @@ func TestEngineChecksTheLimit(t *testing.T) {
 	_, appended := engine.Append(ctx, "a.md", []byte("x"), syncengine.AppendOptions{}, anything)
 	_, out := engine.Rename(ctx, "in/b.md", "b.md", false, anything)
 	_, in := engine.Rename(ctx, "a.md", "in/a.md", false, anything)
-	errs := []error{put, appended, out, in, engine.Delete(ctx, "a.md", anything), engine.DeleteFolder(ctx, "out"), engine.DeleteFolder(ctx, "in")}
+	_, deleted := engine.Delete(ctx, "a.md", anything)
+	errs := []error{put, appended, out, in, deleted, engine.DeleteFolder(ctx, "out"), engine.DeleteFolder(ctx, "in")}
 	for i, err := range errs {
 		if httpErr, ok := err.(httpError); !ok || httpErr.status != http.StatusForbidden {
 			t.Errorf("%d: %v", i, err)

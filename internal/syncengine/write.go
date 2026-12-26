@@ -22,7 +22,8 @@ import (
 //     the last piece is sent.
 //
 // A change that the server accepts from another device after that, and before it
-// has our last piece, is still overwritten. That takes about one round trip.
+// has our last piece, is still overwritten. That takes about one round trip. It is
+// noticed and reported, see Overwritten.
 
 // ownWrite is a change that is being sent. The worker does not download its path.
 type ownWrite struct {
@@ -31,6 +32,8 @@ type ownWrite struct {
 
 	echoed    bool // the server sent it back as an event
 	overtaken bool // the server sent another change of the same path
+	// other is the last such change, and replaced the last one before the echo.
+	other, replaced *Overwritten
 }
 
 func (own *ownWrite) matches(v version) bool {
@@ -48,11 +51,11 @@ func (e *Engine) Put(ctx context.Context, path string, body []byte, check Check)
 	defer e.endWrite()
 
 	hash := vaultcrypto.PlaintextHash(body)
-	target, err := e.send(ctx, path, version{hash: hash, size: int64(len(body))}, body, check)
+	target, over, err := e.send(ctx, path, version{hash: hash, size: int64(len(body))}, body, check)
 	if err != nil {
 		return PutResult{}, err
 	}
-	return PutResult{Path: target, Hash: hash, Size: int64(len(body)), MirrorPending: !e.keep(target, body)}, nil
+	return PutResult{Path: target, Hash: hash, Size: int64(len(body)), MirrorPending: !e.keep(target, body), Overwrote: over}, nil
 }
 
 // keep puts a body that the server has stored in the mirror. If it reports false,
@@ -66,22 +69,23 @@ func (e *Engine) keep(path string, body []byte) bool {
 	return err == nil
 }
 
-// Delete deletes a file. It fails with os.ErrNotExist if there is none.
-func (e *Engine) Delete(ctx context.Context, path string, check Check) error {
+// Delete deletes a file. It fails with os.ErrNotExist if there is none. The result is
+// nil, unless a version was deleted that check has not seen.
+func (e *Engine) Delete(ctx context.Context, path string, check Check) (*Overwritten, error) {
 	if err := e.beginWrite(ctx, path); err != nil {
-		return err
+		return nil, err
 	}
 	defer e.endWrite()
 
-	target, err := e.send(ctx, path, version{deleted: true}, nil, check)
+	target, over, err := e.send(ctx, path, version{deleted: true}, nil, check)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	e.mu.Lock()
 	e.finishLocked()
 	e.mu.Unlock()
 	e.settle(target) // if this fails, the worker tries again
-	return nil
+	return over, nil
 }
 
 // beginWrite checks that the paths may be changed, and waits for the write before this
@@ -130,40 +134,42 @@ func (e *Engine) finishLocked() {
 }
 
 // send makes a change on the server and in the state, and returns the path that
-// it applies to. The caller finishes the write after updating the mirror.
-func (e *Engine) send(ctx context.Context, path string, want version, body []byte, check Check) (string, error) {
+// it applies to, and what it replaced unseen. The caller finishes the write after updating
+// the mirror.
+func (e *Engine) send(ctx context.Context, path string, want version, body []byte, check Check) (string, *Overwritten, error) {
 	e.mu.Lock()
 	s := e.session
 	e.mu.Unlock()
 	if s == nil {
-		return "", e.notReady("")
+		return "", nil, e.notReady("")
 	}
 
 	// Encrypt first, to have nothing slow between the check and the upload.
 	encrypted, err := s.encrypt(path, body)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := e.take(ctx, s); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer s.release()
 	if err := e.barrier(ctx, s); err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	// Each round creates one missing parent folder; the last one does the write.
 	for range len(parents(path)) + 3 {
 		target, own, err := e.admit(path, want, check)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if own == nil {
-			return target, nil // the server has this version already
+			return target, nil, nil // the server has this version already
 		}
-		if err = e.push(ctx, s, own, "", encrypted); err == nil {
+		over, err := e.push(ctx, s, own, "", encrypted)
+		if err == nil {
 			if own.path == target {
-				return target, nil
+				return target, over, nil
 			}
 			continue
 		}
@@ -171,20 +177,20 @@ func (e *Engine) send(ctx context.Context, path string, want version, body []byt
 		switch {
 		case errors.Is(err, errOvertaken):
 			if _, _, err := e.admit(path, want, check); err != nil {
-				return "", err
+				return "", nil, err
 			}
-			return "", e.notReady("another device changed the file at the same time")
+			return "", nil, e.notReady("another device changed the file at the same time")
 		case errors.As(err, &lost) && own.path != target:
-			return "", e.notReady("connection lost before the upload: " + err.Error())
+			return "", nil, e.notReady("connection lost before the upload: " + err.Error())
 		case errors.As(err, &lost):
-			return "", &UnknownOutcomeError{Err: err, Timeout: lost.timeout}
+			return "", nil, &UnknownOutcomeError{Err: err, Timeout: lost.timeout}
 		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
-			return "", err // it was not sent
+			return "", nil, err // it was not sent
 		default:
-			return "", fmt.Errorf("server refused to change %q: %w", own.path, err)
+			return "", nil, fmt.Errorf("server refused to change %q: %w", own.path, err)
 		}
 	}
-	return "", e.notReady("the parent folders keep changing")
+	return "", nil, e.notReady("the parent folders keep changing")
 }
 
 // push sends the registered change, and makes it part of the state when the
@@ -194,7 +200,7 @@ func (e *Engine) send(ctx context.Context, path string, want version, body []byt
 // The error of ctx means that nothing was sent, because nobody waits for the
 // result any more. A push that was sent is not given up, because its outcome would
 // be unknown. See session.push for the other errors.
-func (e *Engine) push(ctx context.Context, s *session, own *ownWrite, renamedFrom string, encrypted []byte) error {
+func (e *Engine) push(ctx context.Context, s *session, own *ownWrite, renamedFrom string, encrypted []byte) (*Overwritten, error) {
 	var req remotelist.PushRequest
 	var payload []byte
 	var err error
@@ -211,18 +217,20 @@ func (e *Engine) push(ctx context.Context, s *session, own *ownWrite, renamedFro
 		req, err = s.codec.FilePush(own.path, own.want.hash, len(encrypted), own.want.ctime, own.want.mtime)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	e.action("push", "path", own.path, "folder", own.want.folder, "deleted", own.want.deleted, "renamed_from", renamedFrom, "bytes", len(payload))
-	if err := s.push(req, payload, func() bool { return e.isOvertaken(own) }); err != nil {
+	err = s.push(req, payload, func() bool { return e.isOvertaken(own) })
+	over := e.noteOverwrite(own)
+	if err != nil {
 		e.action("push_error", "path", own.path, "error", err.Error())
-		return err
+		return nil, err
 	}
 	e.confirm(own)
-	return nil
+	return over, nil
 }
 
 func (s *session) encrypt(path string, body []byte) ([]byte, error) {

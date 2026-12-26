@@ -51,6 +51,9 @@ type PutResult struct {
 	// MirrorPending says that Read does not return it yet, because writing the
 	// local copy failed. The engine repairs that by itself.
 	MirrorPending bool
+	// Overwrote is a version of another device that this one replaced without the caller
+	// knowing it. Nil in almost all cases.
+	Overwrote *Overwritten
 }
 
 var (

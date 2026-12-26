@@ -121,6 +121,14 @@ func (s *Server) SetEcho(echo bool) {
 	s.noEcho = !echo
 }
 
+// SetDevice sets the name of the device that makes the changes that follow through the
+// methods of the server.
+func (s *Server) SetDevice(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.other = name
+}
+
 // SetGarbled makes every push event for a path unreadable, or readable again: its
 // path cannot be decrypted.
 func (s *Server) SetGarbled(filePath string, garbled bool) {

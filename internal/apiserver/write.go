@@ -53,9 +53,28 @@ func writeStored(w http.ResponseWriter, result syncengine.PutResult, payload map
 		payload["mirror"] = "pending"
 		payload["hint"] = "The file is stored in the vault. Do not send it again. GET and search show the previous version until the local copy is repaired, which happens automatically."
 	}
+	if over := result.Overwrote; over != nil {
+		payload["overwrote"] = overwroteReply(over, overwroteHint(over, result.Path))
+	}
 	w.Header().Set("ETag", quoteETag(result.Hash))
 	w.Header().Set("X-Ob1-Path", escapePath(result.Path))
 	writeJSON(w, http.StatusOK, payload)
+}
+
+// overwroteReply describes a version of another device that a change has replaced.
+func overwroteReply(over *syncengine.Overwritten, hint string) map[string]any {
+	return map[string]any{"path": over.Path, "uid": over.UID, "device": over.Device, "time": over.Time, "deleted": over.Deleted, "hint": hint}
+}
+
+func overwroteHint(over *syncengine.Overwritten, stored string) string {
+	const recover = " Their version is still in the version history of the note in Obsidian. Tell the user, who can look there."
+	switch {
+	case over.Path != stored: // the source of a rename
+		return "Another device changed the note at the same moment under its old name, " + over.Path + ". The renamed note does not have that change." + recover
+	case over.Deleted:
+		return "Another device deleted this note at the same moment. Your change was stored after that, so the note exists again. Tell the user."
+	}
+	return "Another device changed this note at the same moment. Your version was stored after theirs and replaced it, so the note does not have their change." + recover
 }
 
 func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
@@ -106,6 +125,9 @@ func (s *Server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{"path": result.Path, "created": result.Created}
 	if result.Repeated {
 		payload["repeated"] = true
+	}
+	if result.Merged {
+		payload["merged_with_concurrent_change"] = true
 	}
 	writeStored(w, result.PutResult, payload)
 }

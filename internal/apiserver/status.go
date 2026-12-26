@@ -36,6 +36,14 @@ type SyncReport struct {
 	Connections       ConnectionReport `json:"connections"`
 	// Undecodable is left out if every entry from the server could be read.
 	Undecodable *UndecodableReport `json:"undecodable,omitempty"`
+	Overwrites  OverwriteReport    `json:"overwrites"`
+}
+
+// OverwriteReport is about versions of other devices that a change of the API replaced,
+// because both came at the same moment. They are in the version history of the notes.
+type OverwriteReport struct {
+	Count  int                    `json:"count"`
+	Recent []syncengine.Overwrite `json:"recent"` // newest last
 }
 
 // SearchReport says whether GET /api/ripgrep works.
@@ -121,6 +129,7 @@ func (m *Manager) Report() StatusReport {
 			LastFullSync:      status.LastFullSync.UTC(),
 			StaleAfterSeconds: int64(status.StaleAfter.Seconds()),
 			LastError:         status.LastError,
+			Overwrites:        OverwriteReport{Count: status.OverwriteCount, Recent: append([]syncengine.Overwrite{}, status.Overwrites...)},
 			Connections: ConnectionReport{
 				Used:          status.Connections.Used,
 				Max:           status.Connections.Max,

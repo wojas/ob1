@@ -44,6 +44,9 @@ type KeyRecord struct {
 	Size      int64     `json:"size"`   // of the same
 	Done      bool      `json:"done"`   // the server has confirmed it
 	At        time.Time `json:"at"`
+	// Overwrote and Merged are for the reply to a repeated request.
+	Overwrote *Overwritten `json:"overwrote,omitempty"`
+	Merged    bool         `json:"merged,omitempty"`
 }
 
 // Snapshot identifies what the server had for a path. As long as it is the same,

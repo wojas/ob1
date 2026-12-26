@@ -391,6 +391,10 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
     "last_full_sync": "2026-12-27T09:59:58Z",
     "stale_after_seconds": 120,
     "last_error": "read websocket message: EOF",
+    "overwrites": {
+      "count": 1,
+      "recent": [{"path": "todo.md", "uid": 12344, "device": "phone", "time": "2026-12-27T09:58:00Z", "at": "2026-12-27T09:58:01Z", "merged": true}]
+    },
     "undecodable": {"count": 1, "uids": [12340], "error": "decode remote path for uid 12340: ..."},
     "connections": {
       "used": 1,
@@ -434,6 +438,10 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
 - `initial_sync` is true until everything was downloaded once. Until then `files` minus
   `pending.count` is the progress.
 - `last_error` and `next_attempt` are there while there is no connection.
+- `overwrites` are versions of other devices that a change of the API replaced, see `overwrote`
+  below. `count` is a total that survives restarts. `recent` has the last 20, newest last.
+  `merged` says that the change was made again on top of that version. Each one is also a
+  warning in the log.
 - `undecodable` is left out if there is none. Such entries do not change the state. `uids`
   has at most 20.
 - `mirror.error` and `mirror.retry_at` are there while the mirror takes no files at all, also
@@ -530,6 +538,20 @@ Writes raw request bytes as a vault file.
 
 The following applies to all requests that change something:
 
+- `overwrote` in the JSON: another device changed the same path at the same moment, after the
+  last check of the API and before its change was stored, so that version was replaced. See
+  "Conflict Guarantees" for when that can happen. For an append or edit, the API first tries to
+  repair it.
+
+  ```json
+  "overwrote": {"path": "todo.md", "uid": 12346, "device": "phone", "time": "2026-12-27T10:00:00Z", "deleted": false, "hint": "Another device changed this note at the same moment. ..."}
+  ```
+
+  `uid`, `device` and `time` are those of the replaced version, which stays in the version
+  history of its path in Obsidian. With `deleted: true`, the other device deleted the note, and
+  the change created it again. For a rename, `path` can be the source: the renamed file then
+  misses that change.
+
 - `503 Service Unavailable` with `Retry-After`, and the same number as
   `retry_after_seconds` in the JSON: not connected, not up to date yet,
   or another write takes too long. The file was not changed. Missing parent
@@ -573,7 +595,8 @@ Deletes a vault file, or an empty folder.
   see `open-questions.md`, 14.
 - Entries that the API left out because of their path, see "Path Rules", or that it cannot
   decode, are not counted.
-- Successful deletes return `204 No Content`.
+- Successful deletes return `204 No Content`. Only if the deletion replaced a version that the
+  API had not seen, the reply is `200` with `overwrote`.
 
 ### `POST /api/append/{path}`
 
@@ -591,6 +614,12 @@ Adds the request body, which must be UTF-8 text and not empty, at the end of a f
 - If another device changes the file at the same time, the append starts again from the
   new version, at most 5 times. After that it returns `503` with `Retry-After`, and
   nothing was written.
+- If it turns out after the upload that it replaced a version of another device, the API
+  downloads that version, appends the text to it, and uploads the result, so that both
+  changes are in the file. The reply then has `"merged_with_concurrent_change": true`. It does
+  that at most twice, and not if the version is a deletion or not text, if the file was
+  changed again since, or if the second version has the text already or is from a third
+  device. Then the reply has `overwrote`.
 - The reply has the `ETag` of the new version and
 
   ```json
@@ -643,6 +672,9 @@ Replaces a piece of text in a file.
 - If another device changes the file at the same time, the edit starts again from the new
   version, at most 5 times. After that it returns `503` with `Retry-After`. So an edit of
   another place is kept, and one of the same place gives `409`.
+- If it turns out after the upload that it replaced a version of another device, the API makes
+  the edit in that version, as for an append. If `old` is not in it exactly once, the edit stays
+  as it was stored, and the reply has `overwrote`.
 - The API reads the current version from the mirror. If that is behind, the edit waits up to
   30 seconds for the download, then returns `503`. Edits are made one after the other, and
   one that has to wait longer than 30 seconds for its turn returns `503`.
@@ -842,7 +874,15 @@ first message of the upload on, the write runs to its end.
 The sync protocol has no compare-and-swap for `push` or delete operations. A change
 that the server accepts from another device after it sent the last message that the
 API has seen, and before it has the last piece of the upload, is overwritten. That
-window is about one round trip. Writes through the API itself are sent one by one
+window is about one round trip, and cannot be closed.
+
+The API notices it, because the server sends all changes in the order in which it stores
+them, and that of the API itself before it acknowledges it. So a write is never silently
+stored over a version that the API did not know, with two exceptions: if the connection
+breaks before the acknowledgement (`502` or `504`), the API cannot know it, and neither can it
+if the server does not send its own change back. The replaced version is reported as
+`overwrote`, and stays in the version history of the note in Obsidian. An append or edit is
+repeated on top of it if possible. Writes through the API itself are sent one by one
 and cannot overwrite each other.
 
 ## Out Of Scope

@@ -266,8 +266,14 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, params.err)
 			return
 		}
-		if err := s.manager.ConditionalDelete(r.Context(), vaultPath, r.Header.Get("If-Match")); err != nil {
+		over, err := s.manager.ConditionalDelete(r.Context(), vaultPath, r.Header.Get("If-Match"))
+		if err != nil {
 			writeHTTPError(w, err)
+			return
+		}
+		if over != nil {
+			const hint = "Another device changed this note at the same moment, just before it was deleted, so you have deleted a version that you have not read. It is still in the version history of the note in Obsidian. Tell the user, who can restore it there."
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": over.Path, "overwrote": overwroteReply(over, hint)})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

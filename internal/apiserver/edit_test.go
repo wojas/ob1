@@ -239,3 +239,100 @@ func TestEditAgainAfterARestart(t *testing.T) {
 		})
 	}
 }
+
+// atTheEnd runs what another device does right before the server stores a change of a
+// path: after the check, and after the last piece was sent. change gets the number of the
+// attempt, starting at 1.
+func (h *apiHarness) atTheEnd(path string, change func(n int)) {
+	var mu sync.Mutex
+	n := 0
+	h.remote.SetHook(func(ev testserver.Event) testserver.Fault {
+		if ev.Path != path || ev.Op != "chunk" && !(ev.Op == "push" && ev.Deleted) {
+			return testserver.Fault{}
+		}
+		return testserver.Fault{Before: func() {
+			mu.Lock()
+			defer mu.Unlock()
+			n++
+			change(n)
+		}}
+	})
+}
+
+func TestEditMergesAnOverwrittenVersion(t *testing.T) {
+	const merged, over = `"merged_with_concurrent_change": true`, `"overwrote"`
+	for _, tc := range []struct {
+		name     string
+		old, new string
+		theirs   []string // one for each attempt
+		want     string
+		parts    []string
+		without  string
+	}{
+		{"another place", "second", "mine", []string{"their first\nsecond\n"}, "their first\nmine\n", []string{merged}, over},
+		{"another place, twice", "second", "mine", []string{"their first\nsecond\n", "their 1st\nsecond\n"}, "their 1st\nmine\n", []string{merged}, over},
+		{"without end", "second", "mine", []string{"1\nsecond\n", "2\nsecond\n", "3\nsecond\n"}, "2\nmine\n", []string{merged, over}, ""},
+		{"the same place", "second", "mine", []string{"first\ntheir 2nd\n"}, "first\nmine\n", []string{over, "version history", `"device": "phone"`}, merged},
+		{"twice in their text", "second", "mine", []string{"second\nsecond\n"}, "first\nmine\n", []string{over}, merged},
+		// The second one is based on the edit, which must not be made again.
+		{"the new text has the old", "second", "second!", []string{"1\nsecond\n", "1\nsecond!\nmore\n"}, "1\nsecond!\n", []string{merged, over}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAPIHarness(t, map[string][]byte{"a.md": []byte("first\nsecond\n")})
+			h.remote.SetDevice("phone")
+			h.atTheEnd("a.md", func(n int) {
+				if n <= len(tc.theirs) {
+					requireNoError(t, h.remote.SetFileBody("a.md", []byte(tc.theirs[n-1])))
+				}
+			})
+			for _, repeated := range []bool{false, true} {
+				resp := h.edit("a.md", tc.old, tc.new, "Idempotency-Key", "k")
+				resp.require(t, http.StatusOK, append(tc.parts, etagOf(tc.want))...)
+				if tc.without != "" && strings.Contains(resp.body, tc.without) || strings.Contains(resp.body, `"repeated": true`) != repeated {
+					t.Fatalf("reply %s", resp.body)
+				}
+			}
+			h.remote.SetHook(nil)
+			h.requireContents(map[string]string{"a.md": tc.want})
+			if report := h.status().Sync.Overwrites; report.Count != len(tc.theirs) || report.Recent[0].Path != "a.md" || report.Recent[0].Merged != (tc.parts[0] == merged) {
+				t.Fatalf("status %+v", report)
+			}
+		})
+	}
+}
+
+func TestRepliesOfAWriteThatReplacedAVersion(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("a"), "b.md": []byte("b"), "c.md": []byte("c"), "d.md": []byte("d")})
+	theirs := func(path string) {
+		h.atTheEnd(path, func(n int) {
+			if n == 1 {
+				requireNoError(t, h.remote.SetFileBody(path, []byte("theirs")))
+			}
+		})
+	}
+	history := []string{`"overwrote"`, "at the same moment", "version history", `"device": "test-server"`, `"uid": 1`}
+	theirs("a.md")
+	h.put("a.md", "mine", map[string]string{"If-Match": etagOf("a")}).require(t, http.StatusOK, append(history, `"path": "a.md"`)...)
+	theirs("b.md")
+	resp := h.delete("b.md", etagOf("b"))
+	resp.require(t, http.StatusOK, append(history, `"path": "b.md"`, "deleted a version that you have not read")...)
+	theirs("c.md")
+	h.rename("c.md", "c2.md", etagOf("c")).require(t, http.StatusOK, append(history, `"path": "c.md"`, "old name")...)
+	theirs("d.md")
+	resp = h.post("/api/append/d.md", "mine")
+	resp.require(t, http.StatusOK, `"merged_with_concurrent_change": true`)
+	h.atTheEnd("d.md", func(int) { requireNoError(t, h.remote.DeleteFile("d.md")) })
+	h.post("/api/append/d.md", "more").require(t, http.StatusOK, `"overwrote"`, "exists again", `"deleted": true`)
+	h.remote.SetHook(nil)
+	h.requireContents(map[string]string{"a.md": "mine", "c2.md": "c", "d.md": "theirs\nmine\nmore"})
+	if report := h.status().Sync.Overwrites; report.Count != 5 || len(report.Recent) != 5 || !report.Recent[3].Merged {
+		t.Fatalf("status %+v", report)
+	}
+	// Without a concurrent change, nothing is different.
+	if resp := h.delete("a.md", etagOf("mine")); resp.status != http.StatusNoContent || resp.body != "" {
+		t.Fatalf("DELETE: %d %s", resp.status, resp.body)
+	}
+	if resp := h.put("a.md", "x", nil); resp.status != http.StatusOK || strings.Contains(resp.body, "overwrote") {
+		t.Fatalf("PUT: %d %s", resp.status, resp.body)
+	}
+}

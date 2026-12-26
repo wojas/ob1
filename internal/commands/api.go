@@ -91,6 +91,15 @@ Requests, with paths as in the vault; GET /api explains them for agents:
   GET    /api/status          state of the synchronization
 Folders cannot be created or renamed by themselves.
 
+Append and edit keep what other devices have changed elsewhere in the note, and PUT, rename
+and DELETE are refused if the note is not the version of the ETag. The sync server has no
+conditional write, so this does not cover a change that another device stores within about
+one round trip of the write. The API notices that afterwards: it makes an append or edit
+again on top of that change ("merged_with_concurrent_change": true), and if that is not
+possible, and for the others, the reply says in "overwrote" which version was replaced. That
+one stays in the version history in Obsidian. GET /api/status lists the last 20 cases.
+A DELETE has no reply body otherwise.
+
 The API answers as soon as it has checked the files of an earlier run, without
 waiting for the network. Before the first sync has delivered the list of files,
 reads return 503 instead of 404, and searches do so until every file has been

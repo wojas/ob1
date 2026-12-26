@@ -50,7 +50,7 @@ func TestRemoteEditDuringAWriteIsNotOverwritten(t *testing.T) {
 
 				var err error
 				if del && tc.op == "ping" {
-					err = h.engine.Delete(h.ctx, tc.path, ifHash("old"))
+					_, err = h.engine.Delete(h.ctx, tc.path, ifHash("old"))
 				} else {
 					_, err = h.engine.Put(h.ctx, tc.path, []byte(tc.body), ifHash(h.readOr(tc.path, "")))
 				}
@@ -707,7 +707,7 @@ func TestWriteNeverHitsANoteWithASimilarName(t *testing.T) {
 		if _, err := h.engine.Put(h.ctx, names[0], []byte("mine"), ifHash("same")); !errors.As(err, &other) || other.Existing != names[1] {
 			t.Fatalf("%q: PUT returned %v", names[0], err)
 		}
-		if err := h.engine.Delete(h.ctx, names[0], ifHash("same")); !errors.As(err, &other) {
+		if _, err := h.engine.Delete(h.ctx, names[0], ifHash("same")); !errors.As(err, &other) {
 			t.Fatalf("%q: DELETE returned %v", names[0], err)
 		}
 		// Neither is a second note with that name created.
@@ -1345,7 +1345,7 @@ func (h *harness) put(path string, body string) {
 
 func (h *harness) delete(path string) {
 	h.t.Helper()
-	if err := h.engine.Delete(h.ctx, path, anything); err != nil {
+	if _, err := h.engine.Delete(h.ctx, path, anything); err != nil {
 		h.t.Fatalf("delete %s: %v", path, err)
 	}
 }

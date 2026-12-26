@@ -27,6 +27,8 @@ that refuses to overwrite what somebody else has just written.
   do not look for another way. Tell the user, or use a folder that the hint names.
 - If `note save` says that somebody changed the note, read the merged file, resolve conflict
   markers without dropping their text, and save again.
+- A `WARNING` that another device changed the note at the same moment means that its version
+  was replaced. Tell the user, who finds it in the version history of the note in Obsidian.
 - Move or delete notes only when the user asks. Links to a moved note are not updated: find
   them with `note grep`.
 - `INCOMPLETE` after a search means that there is more. Search for something narrower.

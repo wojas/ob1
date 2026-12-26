@@ -69,6 +69,9 @@ type Engine struct {
 	keys    Keys
 	renames interruptedRenames // only used by the holder of writing
 
+	overwrites     []Overwrite // the last ones
+	overwriteCount int
+
 	own     *ownWrite
 	changes []Change // not yet passed to the observer
 
@@ -588,9 +591,11 @@ func (e *Engine) applyLocked(push remotelist.Push) {
 		switch {
 		case own.matches(v):
 			own.echoed = true
+			own.replaced = own.other
 			source = SourceAPI
 		case known == nil || !known.remote.sameContent(v):
 			own.overtaken = true
+			own.other = overwrittenBy(push, v)
 		}
 	}
 	e.action("remote_change", "path", push.Path, "uid", v.uid, "deleted", v.deleted, "folder", v.folder, "source", string(source))

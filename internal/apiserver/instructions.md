@@ -43,8 +43,7 @@ command succeeded, so never send it back after a failure.
 
 `GET /api/notes/<folder>` returns the direct children of a folder as JSON, `GET /api/notes`
 those of the root, and `GET /api/list?path=<folder>` everything in a folder. `regexp` of
-`/api/list` has Go syntax; without parameters, it returns the whole vault. `PUT`, `DELETE` and
-`POST /api/rename` are explained below.
+`/api/list` has Go syntax; without parameters, it returns the whole vault.
 
 Not possible: creating or renaming folders (a file creates its folders), paths with `.ob1`,
 ripgrep flags. Do not work around that.
@@ -90,9 +89,10 @@ api -G "$base/ripgrep" -d multiline=true -d files_only=true --data-urlencode 'q=
   note again, for more include more of the text around it. `"new": ""` deletes the text.
 - Append: `?newline=none` adds no line break before the text, `?must_exist=true` never creates
   the note.
-- Both work on the newest version, so they need no ETag. Text files only.
-- Keys are remembered for a day, also when the API restarts. After a `409` for a repeated key, look for your
-  text first: the note was changed, deleted or renamed in the meantime.
+- Both work on the newest version and keep changes of others, so they need no ETag. The reply
+  reports the rare exception as `overwrote`. Text files only.
+- Keys are remembered for a day, also across restarts. After a `409` for a repeated key, look for your
+  text first: the note was changed, deleted or renamed.
 
 ## Replace, rename, delete
 
@@ -114,8 +114,9 @@ the new ETag. If that `GET` returns `404`, the note was deleted or renamed: look
 not create it again. For a delete or rename, check that you still want it.
 
 - An empty body is refused for a file that is not empty; `?empty=true` empties it.
-- Another device can change a note in the same moment. After replacing one that somebody is
-  editing, `GET` it again and check.
+- `overwrote` in the reply to any change: another device changed the note at the same moment,
+  and your change replaced that version. Tell the user: it is in the version history of the
+  note in Obsidian. A `DELETE` returns JSON only then.
 
 ```sh
 # Only after reading the note:
@@ -153,12 +154,10 @@ directly, but never change them.
   downloaded, so a search there would miss notes. Files in `mirror.collisions` are never there.
 - The folder is read-only. After "permission denied", do not change the modes: send the change
   through the API.
-- The header `X-Ob1-Rejected-Changes`, or `rejected_changes` in the JSON, says that files were
-  changed there directly in the last 24 hours. Those changes were undone and are not in the
-  vault. `mirror.foreign_changes` in the status lists them. If they were yours, make them
-  again through the API.
-- Do not use `ob1 put`, `rm`, `mv`, `get` or `pull` in the directory of a running API. They are
-  refused there.
+- `X-Ob1-Rejected-Changes` in the headers, or `rejected_changes` in the JSON: files were changed
+  there directly in the last 24 hours. `mirror.foreign_changes` in the status lists them. If
+  they were yours, make them again through the API.
+- `ob1 put`, `rm`, `mv`, `get` and `pull` are refused in the directory of a running API.
 
 ## Other replies
 

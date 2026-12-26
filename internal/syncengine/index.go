@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 )
@@ -28,10 +29,12 @@ type indexFile struct {
 	Complete bool `json:"complete"`
 	// Clean says that this describes the mirror exactly, because the engine was
 	// closed after it.
-	Clean        bool            `json:"clean"`
-	Foreign      []ForeignChange `json:"foreign,omitempty"`
-	ForeignCount int             `json:"foreign_count,omitempty"`
-	Entries      []indexEntry    `json:"entries"`
+	Clean          bool            `json:"clean"`
+	Foreign        []ForeignChange `json:"foreign,omitempty"`
+	ForeignCount   int             `json:"foreign_count,omitempty"`
+	Overwrites     []Overwrite     `json:"overwrites,omitempty"`
+	OverwriteCount int             `json:"overwrite_count,omitempty"`
+	Entries        []indexEntry    `json:"entries"`
 }
 
 type indexEntry struct {
@@ -103,6 +106,7 @@ func (e *Engine) loadIndex(index indexFile) error {
 	e.lastSync, e.savedSync, e.lastFull = index.LastSync, index.LastSync, index.LastFullSync
 	e.unclean = !index.Clean
 	e.foreign, e.foreignCount = index.Foreign, index.ForeignCount
+	e.overwrites, e.overwriteCount = index.Overwrites, index.OverwriteCount
 
 	side := make(map[string]bool)
 	for _, ent := range e.state.entries {
@@ -155,16 +159,18 @@ func (e *Engine) saveIndex(clean bool) error {
 	}
 	e.dirty = false
 	index := indexFile{
-		SchemaVersion: indexSchema,
-		Version:       e.state.cursor,
-		SavedAt:       time.Now().UTC(),
-		LastSync:      e.lastSync.UTC(),
-		LastFullSync:  e.lastFull.UTC(),
-		Complete:      e.complete,
-		Clean:         clean,
-		Foreign:       e.foreign,
-		ForeignCount:  e.foreignCount,
-		Entries:       make([]indexEntry, 0, len(e.state.entries)),
+		SchemaVersion:  indexSchema,
+		Version:        e.state.cursor,
+		SavedAt:        time.Now().UTC(),
+		LastSync:       e.lastSync.UTC(),
+		LastFullSync:   e.lastFull.UTC(),
+		Complete:       e.complete,
+		Clean:          clean,
+		Foreign:        e.foreign,
+		ForeignCount:   e.foreignCount,
+		Overwrites:     slices.Clone(e.overwrites),
+		OverwriteCount: e.overwriteCount,
+		Entries:        make([]indexEntry, 0, len(e.state.entries)),
 	}
 	e.savedSync = e.lastSync
 	for _, ent := range e.state.entries {

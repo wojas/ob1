@@ -39,7 +39,7 @@ header() { tr -d '\r' <"$tmp/headers" | awk -v k="$1:" 'tolower($1) == k { print
 # try CURL-ARGS...: sends a request. The reply is in $tmp/body and its status in $code.
 # After 503 nothing was changed, so it waits and sends the request again.
 try() {
-  local n wait state rejected
+  local n wait state rejected type
   for n in 1 2 3 4; do
     # The token goes through a pipe, so that it is not in the list of processes.
     code=$(curl -sS -K <(printf 'header = "Authorization: Bearer %s"\n' "$OB1_SAFE_NOTES_TOKEN") \
@@ -54,9 +54,13 @@ try() {
     live | "") ;;
     *) echo "WARNING: the notes are '$state', last sync $(header x-ob1-last-sync)" >&2 ;;
   esac
+  type=$(header content-type)
+  case $type in # a version of another device that this change has replaced
+    *application/json*) jq -r '.overwrote? // empty | "WARNING: \(.hint)"' "$tmp/body" >&2 || true ;;
+  esac
   # Only the replies to changes have the hint. After a DELETE there is no JSON.
   rejected=$(header x-ob1-rejected-changes)
-  case ${rejected:+$code $(header content-type)} in
+  case ${rejected:+$code $type} in
     "") ;;
     204*) echo "WARNING: files were changed directly in the mirror folder ($rejected in the last 24 hours). That was undone and is not in the vault." >&2 ;;
     *application/json*) jq -r '.rejected_changes // empty | "WARNING: \(.count) in the last 24 hours: \(.hint)"' "$tmp/body" >&2 || true ;;

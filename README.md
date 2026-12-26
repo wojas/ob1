@@ -155,7 +155,9 @@ full remote listing.
 - Before each write, the API waits until it has every change that the sync server
   sent earlier, and then checks the ETag. The sync protocol has no conditional
   upload, so a change that another device makes during the last round trip of a
-  write can still be overwritten. It stays in the version history of Obsidian Sync.
+  write can still be overwritten. It stays in the version history of Obsidian Sync. The API
+  notices this: an append or edit is made again on top of that change, and otherwise the reply
+  has `overwrote`. `GET /api/status` lists the last cases.
 - If the connection breaks during an upload, the API returns `502` or `504`, because
   the file may or may not be stored. `GET` shows which after the reconnect.
 - When two file names differ only in letter case or Unicode form and the local

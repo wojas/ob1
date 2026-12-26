@@ -183,7 +183,7 @@ func soak(t *testing.T, duration time.Duration, seed uint64, echo bool, probe fu
 				var err error
 				switch r.IntN(8) {
 				case 0, 1:
-					err = h.engine.Delete(h.ctx, path, check)
+					_, err = h.engine.Delete(h.ctx, path, check)
 				case 2:
 					_, err = h.engine.Rename(h.ctx, path, random(r), false, check)
 				case 3:

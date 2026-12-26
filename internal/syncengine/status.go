@@ -69,6 +69,11 @@ type Status struct {
 	LastScan     time.Time // when the mirror was last checked for them
 	ScanError    string    // why that was not possible, or not completely
 
+	// Overwrites are versions of other devices that writes have replaced, see
+	// Overwritten. The count is of all time, the list has the last ones, oldest first.
+	OverwriteCount int
+	Overwrites     []Overwrite
+
 	// MirrorError says why the mirror takes no files at all. Nothing is downloaded
 	// until a local test succeeds, the next one at MirrorRetryAt.
 	MirrorError   string
@@ -148,22 +153,24 @@ func (e *Engine) Status() Status {
 	now := time.Now()
 	e.budget.expire(now)
 	status := Status{
-		State:        e.stateLocked(),
-		InitialSync:  !e.complete,
-		Filled:       e.filled,
-		Connected:    e.connected,
-		CaughtUp:     e.session != nil,
-		LastSync:     e.lastSync,
-		LastFullSync: e.lastFull,
-		StaleAfter:   e.cfg.StaleAfter,
-		AuthRejected: e.refused,
-		LastError:    e.lastErr,
-		ForeignCount: e.foreignCount,
-		ForeignDay:   e.recentForeignLocked(),
-		Foreign:      slices.Clone(e.foreign[max(len(e.foreign)-maxForeign, 0):]),
-		RejectedDir:  filepath.Join(e.cfg.Dir, rejectedDirName),
-		LastScan:     e.lastScan,
-		ScanError:    e.scanErr,
+		State:          e.stateLocked(),
+		InitialSync:    !e.complete,
+		Filled:         e.filled,
+		Connected:      e.connected,
+		CaughtUp:       e.session != nil,
+		LastSync:       e.lastSync,
+		LastFullSync:   e.lastFull,
+		StaleAfter:     e.cfg.StaleAfter,
+		AuthRejected:   e.refused,
+		LastError:      e.lastErr,
+		ForeignCount:   e.foreignCount,
+		ForeignDay:     e.recentForeignLocked(),
+		Foreign:        slices.Clone(e.foreign[max(len(e.foreign)-maxForeign, 0):]),
+		OverwriteCount: e.overwriteCount,
+		Overwrites:     slices.Clone(e.overwrites),
+		RejectedDir:    filepath.Join(e.cfg.Dir, rejectedDirName),
+		LastScan:       e.lastScan,
+		ScanError:      e.scanErr,
 		Connections: ConnectionStatus{
 			Used:        len(e.budget.opened),
 			Max:         e.budget.max,

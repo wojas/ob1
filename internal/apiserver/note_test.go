@@ -208,3 +208,14 @@ func TestNoteRepeatsAfterALostReply(t *testing.T) {
 	n.h.remote.SetHook(nil)
 	n.h.requireContents(map[string]string{"a.md": "aa\nb\n"})
 }
+
+func TestNoteWarnsOfAReplacedVersion(t *testing.T) {
+	n := newNoteCommand(t, map[string][]byte{"a.md": []byte("a\n")})
+	n.h.atTheEnd("a.md", func(int) { requireNoError(t, n.h.remote.SetFileBody("a.md", []byte("theirs\n"))) })
+	for _, args := range [][]string{{"replace", "a.md", "a", "b"}, {"rm", "a.md"}} {
+		stdout, stderr, err := n.run("", args...)
+		if err != nil || stdout == "" || !strings.Contains(stderr, "WARNING: Another device changed this note at the same moment") {
+			t.Fatalf("note %q: %v\n%s%s", args, err, stdout, stderr)
+		}
+	}
+}

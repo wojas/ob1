@@ -190,7 +190,9 @@ curl -s -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" $OB1_SAFE_NOTES_URL/api
 | `auth_rejected` | The sync server refuses the account token. | Read `sync.last_error`, run `ob1 login`, restart the service. |
 
 Also look at `mirror.unavailable` (files that cannot be downloaded),
-`mirror.foreign_changes` (see below) and `sync.connections.exhausted` (too many
+`mirror.foreign_changes` (see below), `sync.overwrites` (versions of other devices that a
+change of the API replaced, because both came at the same moment; restore them from the
+version history in Obsidian unless `merged` is true) and `sync.connections.exhausted` (too many
 connections; ob1 waits by itself).
 
 The files in `.ob1/api-cache/logs/` have a line for everything that the API does. They
