@@ -581,6 +581,91 @@ func TestPeriodicFullListing(t *testing.T) {
 	h.requireEqual()
 }
 
+// An entry that cannot be decoded can be about any note. It must not make one
+// look deleted, and the change must not be skipped for good.
+func TestUndecodableEntries(t *testing.T) {
+	files := map[string]string{"a.md": "a", "b.md": "b", "c.md": "c"}
+	saved := func(h *harness) int64 {
+		h.engine.mu.Lock()
+		defer h.engine.mu.Unlock()
+		return h.engine.state.cursor
+	}
+
+	t.Run("full listing", func(t *testing.T) {
+		h := newHarness(t, files, nil)
+		before := saved(h)
+		h.stop()
+		h.server.SetGarbled("b.md", true)
+		h.setRemote("b.md", "b2")
+		h.setRemote("c.md", "c2")
+		if err := h.server.DeleteFile("a.md"); err != nil {
+			t.Fatal(err)
+		}
+		h.start()
+		h.sync()
+		if a, b, c := h.readOr("a.md", ""), h.readOr("b.md", ""), h.readOr("c.md", ""); a != "a" || b != "b" || c != "c2" {
+			t.Fatalf("a.md=%q b.md=%q c.md=%q", a, b, c)
+		}
+		if _, err := os.Stat(filepath.Join(h.engine.FilesDir(), "b.md")); err != nil {
+			t.Fatal(err)
+		}
+		status := h.engine.Status()
+		if saved(h) != before || status.Undecodable.Count != 1 || len(status.Undecodable.UIDs) != 1 || status.Undecodable.Error == "" {
+			t.Fatalf("cursor %d, was %d; status %+v", saved(h), before, status)
+		}
+
+		// A resume starts before the entry, and has the deletion of a.md.
+		h.server.DropConnections()
+		h.eventually("a.md is deleted", func() bool { return h.readOr("a.md", "") == "" })
+		h.sync()
+		if h.read("b.md") != "b" || saved(h) != before || h.engine.Status().Undecodable.Count != 1 {
+			t.Fatalf("b.md=%q cursor=%d", h.read("b.md"), saved(h))
+		}
+		if want := []string{"full=true", "full=true", "full=false"}; !slices.Equal(h.connects(), want) {
+			t.Fatalf("connections %v, want %v", h.connects(), want)
+		}
+
+		// The next full listing is a normal one.
+		h.server.SetGarbled("b.md", false)
+		h.restart()
+		h.requireEqual()
+		if status := h.engine.Status(); status.Undecodable.Count != 0 || saved(h) != h.server.Version() {
+			t.Fatalf("cursor %d, status %+v", saved(h), status)
+		}
+	})
+
+	t.Run("live event", func(t *testing.T) {
+		h := newHarness(t, files, nil)
+		before := saved(h)
+		h.server.SetGarbled("b.md", true)
+		h.setRemote("b.md", "b2")
+		h.setRemote("c.md", "c2")
+		h.eventually("c.md is updated", func() bool { return h.readOr("c.md", "") == "c2" })
+		if status := h.engine.Status(); saved(h) != before || status.Undecodable.Count != 1 {
+			t.Fatalf("cursor %d, was %d; status %+v", saved(h), before, status)
+		}
+		h.put("d.md", "d") // writing goes on
+		h.server.SetGarbled("b.md", false)
+		h.server.DropConnections()
+		h.eventually("b.md is updated", func() bool { return h.readOr("b.md", "") == "b2" })
+		h.sync()
+		h.requireEqual()
+	})
+
+	t.Run("again at the interval for full listings", func(t *testing.T) {
+		server := newServer(t, files)
+		server.SetGarbled("b.md", true)
+		h := startHarness(t, server, func(cfg *Config) { cfg.FullSyncInterval = 300 * time.Millisecond })
+		h.sync()
+		if h.connections() != 1 || h.engine.Status().Undecodable.Count != 1 {
+			t.Fatalf("%d connections, status %+v", h.connections(), h.engine.Status())
+		}
+		server.SetGarbled("b.md", false)
+		h.eventually("b.md is there", func() bool { return h.readOr("b.md", "") == "b" })
+		h.eventually("the problem is over", func() bool { return h.engine.Status().Undecodable.Count == 0 })
+	})
+}
+
 func TestAllTrafficUsesOneConnection(t *testing.T) {
 	h := newHarness(t, map[string]string{"a.md": "a", "b.md": "b"}, nil)
 	for i := range 20 {

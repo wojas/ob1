@@ -50,7 +50,7 @@ type session struct {
 
 	// The replay after connecting. Only used by the reader, with Engine.mu held.
 	listing    map[string]remotelist.Push // full listing by path; nil for a resume
-	unreadable int                        // entries of the listing that cannot be decoded
+	unreadable map[int64]string           // errors of entries that cannot be decoded, by uid
 	replayed   int64                      // highest cursor seen
 }
 

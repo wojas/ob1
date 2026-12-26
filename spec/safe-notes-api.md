@@ -173,6 +173,12 @@ downloads, uploads and deletes.
   when the order of two changes is in doubt, it asks for the full listing instead
   and removes what is not in it. That listing is the newest information there is,
   so it also wins over a version with a higher `uid`.
+- An entry whose path cannot be decoded can be about any file. A full listing with such
+  an entry updates and adds files, but removes none. The saved cursor stays before the
+  first such entry, also for a live event, so that every resume gets it again. That ends
+  with the next full listing without one, which is asked for at the usual time.
+  `sync.undecodable` in the status counts them. If no entry of a listing can be decoded,
+  the connection fails. An entry of which only the hash cannot be decoded is downloaded.
 
 Connections are limited to spare the server:
 
@@ -284,6 +290,7 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
     "last_full_sync": "2026-12-27T09:59:58Z",
     "stale_after_seconds": 120,
     "last_error": "read websocket message: EOF",
+    "undecodable": {"count": 1, "uids": [12340], "error": "decode remote path for uid 12340: ..."},
     "connections": {
       "used": 1,
       "max": 12,
@@ -322,6 +329,8 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
 - `initial_sync` is true until everything was downloaded once. Until then `files` minus
   `pending.count` is the progress.
 - `last_error` and `next_attempt` are there while there is no connection.
+- `undecodable` is left out if there is none. Such entries do not change the state. `uids`
+  has at most 20.
 - `readable` is true with `--mirror`. Agents must not touch `path` otherwise.
 - `foreign_changes.count` is a total that survives restarts. `recent` has the last 20,
   newest last. `kind` is `changed`, `added` or `removed`; the last has no `kept_as`.

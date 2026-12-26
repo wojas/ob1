@@ -1,6 +1,7 @@
 package syncengine
 
 import (
+	"maps"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -42,6 +43,9 @@ type Status struct {
 	StaleAfter   time.Duration // see Config
 	// InitialSync is set until everything has been downloaded once.
 	InitialSync bool
+	// Undecodable are entries from the server whose path cannot be read. What they
+	// change is not in the mirror.
+	Undecodable Undecodable
 
 	Files       int
 	Folders     int
@@ -63,6 +67,13 @@ type Status struct {
 	// LastError says why there is no connection, or why the last one ended.
 	LastError   string
 	Connections ConnectionStatus
+}
+
+// Undecodable counts entries and has the uids of the first ones.
+type Undecodable struct {
+	Count int
+	UIDs  []int64
+	Error string // of the first one
 }
 
 // Problems counts entries and lists the first ones by path.
@@ -143,6 +154,11 @@ func (e *Engine) Status() Status {
 			NextAttempt: e.nextAttempt,
 			Exhausted:   e.exhausted,
 		},
+	}
+	status.Undecodable.Count = len(e.undecoded)
+	if uids := slices.Sorted(maps.Keys(e.undecoded)); len(uids) != 0 {
+		status.Undecodable.Error = e.undecoded[uids[0]]
+		status.Undecodable.UIDs = uids[:min(len(uids), maxProblems)]
 	}
 	if e.state == nil {
 		return status

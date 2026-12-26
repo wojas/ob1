@@ -68,6 +68,7 @@ type Server struct {
 	signOuts   int
 	hook       Hook
 	noEcho     bool
+	garbled    map[string]bool // see SetGarbled
 	accepted   int
 	clients    map[*client]bool // open connections; true once subscribed to live events
 
@@ -177,6 +178,7 @@ func New(opts Options) (*Server, error) {
 		vaultPassword: withDefault(opts.VaultPassword, defaultVaultPassword),
 		perFileMax:    opts.PerFileMax,
 		clients:       make(map[*client]bool),
+		garbled:       make(map[string]bool),
 		lastUID:       100,
 		entriesByID:   make(map[int64]*entry),
 		latest:        make(map[string]*entry),
@@ -870,6 +872,10 @@ func (s *Server) encodePush(current *entry) (pushEnvelope, error) {
 	encodedPath, err := vaultcrypto.EncodeMetadata(s.rawKey, s.vault.Salt, s.vault.EncryptionVersion, current.Path)
 	if err != nil {
 		return pushEnvelope{}, err
+	}
+
+	if s.garbled[current.Path] {
+		encodedPath = "00" + encodedPath
 	}
 
 	payload := pushEnvelope{

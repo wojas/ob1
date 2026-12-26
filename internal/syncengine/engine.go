@@ -67,6 +67,11 @@ type Engine struct {
 	own     *ownWrite
 	changes []Change // not yet passed to the observer
 
+	// undecoded has the errors of entries whose path could not be read, by uid. No
+	// one knows which file they are about, so the cursor stays before them until a
+	// full listing has none.
+	undecoded map[int64]string
+
 	session     *session // nil unless connected and caught up
 	connected   bool
 	needFull    bool // the next connection asks for the full listing
@@ -101,6 +106,7 @@ func New(cfg Config) *Engine {
 		budget:     budget{max: cfg.MaxConnections, window: cfg.ConnectionWindow, file: filepath.Join(cfg.Dir, "connections.json")},
 		needFull:   true,
 		failing:    make(map[string]bool),
+		undecoded:  make(map[int64]string),
 		stopping:   make(chan struct{}),
 		notified:   make(chan struct{}),
 		writing:    make(chan struct{}, 1),
@@ -365,6 +371,7 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 	if full {
 		s.listing = make(map[string]remotelist.Push)
 	}
+	s.unreadable = make(map[int64]string)
 	e.mu.Lock()
 	e.connected = true
 	e.offline = false
@@ -453,9 +460,13 @@ func (e *Engine) onPush(s *session, payload []byte) {
 		e.logger.Warn("cannot decode a remote entry", "uid", push.UID, "path", push.Path, "error", err)
 		e.action("undecodable_entry", "uid", push.UID, "path", push.Path, "error", err.Error())
 		if push.Path == "" {
-			s.unreadable++
+			s.unreadable[push.UID] = err.Error()
+			if s.listing == nil {
+				e.undecoded[push.UID] = err.Error()
+			}
 			return
 		}
+		// Without its hash, the file is downloaded to find out.
 	}
 	if push.Path == "" && push.Deleted && push.UID != 0 {
 		// A delete that only names the uid.
@@ -494,12 +505,20 @@ func (e *Engine) onReady(s *session, version int64) error {
 	full := s.listing != nil
 	cursor := max(version, s.replayed)
 	if full {
-		if len(s.listing) == 0 && s.unreadable != 0 {
-			return fmt.Errorf("none of the %d entries in the listing can be decoded", s.unreadable)
+		if len(s.listing) == 0 && len(s.unreadable) != 0 {
+			return fmt.Errorf("none of the %d entries in the listing can be decoded", len(s.unreadable))
 		}
-		e.applyListingLocked(s.listing)
+		// An entry that cannot be read may be about any file that seems to be
+		// missing, so such a listing proves no deletion.
+		e.applyListingLocked(s.listing, len(s.unreadable) == 0)
 		s.listing = nil
-		e.state.cursor = cursor
+		e.undecoded = s.unreadable
+		if len(e.undecoded) == 0 {
+			e.state.cursor = cursor
+		} else {
+			e.logger.Warn("the listing has entries that cannot be decoded; keeping everything that seems to be missing", "count", len(e.undecoded))
+			e.action("incomplete_listing", "undecodable", len(e.undecoded), "version", e.state.cursor)
+		}
 		e.lastFull = time.Now()
 		e.needFull = false
 		e.listed = true
@@ -528,7 +547,7 @@ func (e *Engine) onPong(s *session) {
 }
 
 func (e *Engine) advanceLocked(cursor int64) {
-	if cursor > e.state.cursor {
+	if cursor > e.state.cursor && len(e.undecoded) == 0 {
 		e.state.cursor = cursor
 		e.dirty = true
 	}
@@ -556,10 +575,11 @@ func (e *Engine) applyLocked(push remotelist.Push) {
 	e.setLocked(push.Path, v, source)
 }
 
-// applyListingLocked makes the state equal to a complete listing. The listing
-// was read on the only connection there is, so it is newer than anything known
-// from before, even in the unexpected case that it has a lower uid.
-func (e *Engine) applyListingLocked(listing map[string]remotelist.Push) {
+// applyListingLocked makes the state equal to a full listing. The listing was
+// read on the only connection there is, so it is newer than anything known from
+// before, even in the unexpected case that it has a lower uid. What is not in it
+// was deleted, but only if the listing is complete.
+func (e *Engine) applyListingLocked(listing map[string]remotelist.Push, complete bool) {
 	paths := make([]string, 0, len(listing))
 	for path, push := range listing {
 		if !push.Deleted {
@@ -578,6 +598,9 @@ func (e *Engine) applyListingLocked(listing map[string]remotelist.Push) {
 		if known == nil || known.remote != v {
 			e.setLocked(path, v, SourceSync)
 		}
+	}
+	if !complete {
+		return
 	}
 	for path, ent := range e.state.entries {
 		if listed[path] {

@@ -90,6 +90,14 @@ func (s *Server) SetEcho(echo bool) {
 	s.noEcho = !echo
 }
 
+// SetGarbled makes every push event for a path unreadable, or readable again: its
+// path cannot be decrypted.
+func (s *Server) SetGarbled(filePath string, garbled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.garbled[normalizePath(filePath)] = garbled
+}
+
 // Connections returns how many websocket connections were accepted so far, and
 // how many are subscribed to live events now.
 func (s *Server) Connections() (accepted int, live int) {

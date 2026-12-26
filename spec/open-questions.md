@@ -159,3 +159,15 @@ documentation and observed traffic.
   changes the file during the upload, and reports that nothing was stored.
 - Why this matters: if the server stored it anyway, the change of the other device
   would be overwritten. The mirror would show that after the reconnect.
+
+10. Entries that cannot be decoded
+- Context: a push event has a path that is encrypted with the vault key. The official
+  client is not known to handle one that cannot be decrypted.
+- Unclear: whether real vaults have such entries, for example from another key or
+  encryption version, and whether they ever become readable.
+- Current client behavior: the API removes no file because of a listing with such an
+  entry, and does not move its cursor past one, live or in a replay. It asks for
+  everything after that cursor again at each reconnect, and for the full listing once a
+  day. `pull`, `get`, `list` and the like fail.
+- Why this matters: with one permanently unreadable entry, deletions that a resume does
+  not deliver stay invisible, and each reconnect replays a bit more. The status shows it.

@@ -31,6 +31,16 @@ type SyncReport struct {
 	StaleAfterSeconds int64            `json:"stale_after_seconds"`
 	LastError         string           `json:"last_error,omitempty"`
 	Connections       ConnectionReport `json:"connections"`
+	// Undecodable is left out if every entry from the server could be read.
+	Undecodable *UndecodableReport `json:"undecodable,omitempty"`
+}
+
+// UndecodableReport is about entries from the server that do not tell which file
+// they are about.
+type UndecodableReport struct {
+	Count int     `json:"count"`
+	UIDs  []int64 `json:"uids"` // the first ones
+	Error string  `json:"error"`
 }
 
 // ConnectionReport describes the limit on new connections to the sync server.
@@ -119,6 +129,9 @@ func (m *Manager) Report() StatusReport {
 			LastScan:  status.LastScan.UTC(),
 			ScanError: status.ScanError,
 		},
+	}
+	if undecodable := status.Undecodable; undecodable.Count != 0 {
+		report.Sync.Undecodable = &UndecodableReport{Count: undecodable.Count, UIDs: undecodable.UIDs, Error: undecodable.Error}
 	}
 	if m.journalStatus != nil {
 		report.Journal = m.journalStatus()
