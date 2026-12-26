@@ -42,8 +42,13 @@ func (e *Engine) workLoop(ctx context.Context) {
 				ent.waiting = false
 			}
 		}
-		e.busy = local != "" || download != ""
+		e.downloading = download != ""
+		e.busy = local != "" || e.downloading
 		if !e.busy {
+			if s != nil && !e.complete && e.idleLocked() {
+				e.complete, e.dirty = true, true
+				e.action("initial_sync_complete", "entries", len(e.state.entries))
+			}
 			e.broadcastLocked()
 		}
 		e.mu.Unlock()

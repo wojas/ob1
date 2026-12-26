@@ -42,10 +42,12 @@ type Engine struct {
 	dirty   bool // the index file is out of date
 	closing bool
 
-	settling  []string        // paths to pass to settle
-	downloads []string        // paths to download
-	busy      bool            // the worker is handling a path
-	failing   map[string]bool // paths with a problem that wait for a retry
+	settling  []string // paths to pass to settle
+	downloads []string // paths to download
+	busy      bool     // the worker is handling a path
+	// downloading is set while busy with a download.
+	downloading bool
+	failing     map[string]bool // paths with a problem that wait for a retry
 
 	diskProblem  error // why the filesystem takes no files at all
 	diskFailures int
@@ -58,12 +60,17 @@ type Engine struct {
 	connected   bool
 	needFull    bool // the next connection asks for the full listing
 	everSynced  bool
-	refused     bool
+	listed      bool // the vault contents are known, now or from an earlier run
+	complete    bool // the mirror has had everything at least once
+	offline     bool // the last attempt to connect, or the last connection, failed
+	refused     bool // the server did not accept the account token
 	exhausted   bool
 	lastErr     string
 	firstErr    error // set if the first connection failed
+	started     time.Time
 	lastSync    time.Time
 	lastFull    time.Time
+	savedSync   time.Time // lastSync in the index file
 	nextAttempt time.Time
 
 	changed    chan struct{} // closed and replaced when waiters should look again
@@ -108,6 +115,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		return err
 	}
 	e.mirror = m
+	e.started = time.Now()
 	e.state = newState(m.rules)
 	if err := e.loadIndex(); err != nil {
 		_ = m.close()
@@ -161,6 +169,9 @@ func (e *Engine) Close() error {
 		idle = false
 	}
 
+	e.mu.Lock()
+	e.dirty = true // for the time of the last sync
+	e.mu.Unlock()
 	err := e.saveIndex()
 	if !idle {
 		return errors.Join(err, errors.New("sync engine did not stop in time"))
@@ -185,7 +196,7 @@ func (e *Engine) WaitSynced(ctx context.Context) error {
 	for {
 		e.mu.Lock()
 		s, changed := e.session, e.changed
-		idle := len(e.settling) == 0 && len(e.downloads) == 0 && !e.busy && e.own == nil
+		idle := e.idleLocked()
 		closing, firstErr := e.closing, e.firstErr
 		e.mu.Unlock()
 
@@ -216,6 +227,12 @@ func (e *Engine) WaitSynced(ctx context.Context) error {
 	}
 }
 
+// idleLocked reports whether there is nothing to do for the mirror, except to
+// retry what failed.
+func (e *Engine) idleLocked() bool {
+	return len(e.settling) == 0 && len(e.downloads) == 0 && !e.busy && e.own == nil
+}
+
 // connectLoop keeps one connection open.
 func (e *Engine) connectLoop(ctx context.Context) {
 	attempt, refusals := 0, 0
@@ -231,11 +248,12 @@ func (e *Engine) connectLoop(ctx context.Context) {
 
 		var refused *refusedError
 		var delay time.Duration
+		planned := errors.Is(err, errResync) || errors.Is(err, errOvertaken)
 		switch {
 		case errors.As(err, &refused):
 			refusals++
 			delay = retryDelay(refusals, e.cfg.RetryMax, e.cfg.RefusedRetryMax)
-		case errors.Is(err, errResync), errors.Is(err, errOvertaken):
+		case planned:
 			delay = e.cfg.RetryMin
 		default:
 			refusals = 0
@@ -254,7 +272,8 @@ func (e *Engine) connectLoop(ctx context.Context) {
 
 		e.mu.Lock()
 		e.lastErr = err.Error()
-		e.refused = refused != nil
+		e.refused = refused != nil && refused.auth
+		e.offline = !planned
 		if !e.everSynced {
 			e.firstErr = err
 		}
@@ -317,6 +336,7 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 	}
 	e.mu.Lock()
 	e.connected = true
+	e.offline = false
 	e.refused = false
 	e.mu.Unlock()
 	reading := make(chan struct{})
@@ -451,6 +471,7 @@ func (e *Engine) onReady(s *session, version int64) error {
 		e.state.cursor = cursor
 		e.lastFull = time.Now()
 		e.needFull = false
+		e.listed = true
 	} else {
 		e.advanceLocked(cursor)
 	}
@@ -552,6 +573,11 @@ func (e *Engine) setLocked(path string, v version, source Source) *entry {
 
 func (e *Engine) indexLoop(ctx context.Context) {
 	for sleep(ctx, e.cfg.IndexInterval) {
+		e.mu.Lock()
+		if e.lastSync.Sub(e.savedSync) >= time.Hour {
+			e.dirty = true
+		}
+		e.mu.Unlock()
 		if err := e.saveIndex(); err != nil {
 			e.logger.Warn("cannot save the index; trying again later", "error", err)
 		}

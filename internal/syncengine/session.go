@@ -88,6 +88,9 @@ func (e *lostError) Unwrap() error { return e.err }
 // because of the token.
 type refusedError struct {
 	text string
+	// auth is false for a refusal that a new token would not change, such as a
+	// limit on connections.
+	auth bool
 }
 
 func (e *refusedError) Error() string { return "server refused the connection: " + e.text }
@@ -114,7 +117,8 @@ func connect(ctx context.Context, cfg *Config, logger *slog.Logger, version int6
 	ws, resp, err := dialer.DialContext(ctx, url, http.Header{"User-Agent": {clientmeta.UserAgent()}})
 	if err != nil {
 		if resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			return nil, &refusedError{text: resp.Status}
+			auth := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+			return nil, &refusedError{text: resp.Status, auth: auth}
 		}
 		return nil, fmt.Errorf("connect websocket: %w", err)
 	}
@@ -168,7 +172,8 @@ func (s *session) init(version int64, initial bool) error {
 		}
 		if reply.Res != "ok" {
 			if text := remotelist.ErrorText(data); text != "" {
-				return &refusedError{text: text}
+				// The official client takes every error here for a failed login.
+				return &refusedError{text: text, auth: true}
 			}
 			return fmt.Errorf("unexpected init reply: %.200s", strings.TrimSpace(string(data)))
 		}

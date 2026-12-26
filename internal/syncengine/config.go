@@ -39,6 +39,7 @@ type Config struct {
 	MaxConnections    int           // budget of new connections per ConnectionWindow (12)
 	ConnectionWindow  time.Duration // (10 min)
 
+	StaleAfter       time.Duration // the mirror is stale this long after the last sync (2 min)
 	FullSyncInterval time.Duration // compare with the full listing this often (24 h)
 	FileRetryMin     time.Duration // first wait after a failed download (1 min)
 	FileRetryMax     time.Duration // the wait doubles up to this (1 h)
@@ -65,6 +66,7 @@ func (c Config) withDefaults() Config {
 		{&c.RefusedRetryMax, time.Hour},
 		{&c.StableAfter, 5 * time.Minute},
 		{&c.ConnectionWindow, 10 * time.Minute},
+		{&c.StaleAfter, 2 * time.Minute},
 		{&c.FullSyncInterval, 24 * time.Hour},
 		{&c.FileRetryMin, time.Minute},
 		{&c.FileRetryMax, time.Hour},

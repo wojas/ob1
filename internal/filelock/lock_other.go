@@ -13,7 +13,7 @@ import (
 func lockFile(name string) (*Lock, error) {
 	file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
-		return nil, fmt.Errorf("%w; if there is none, delete %s; it was", ErrLocked, name)
+		return nil, fmt.Errorf("%w (delete %s if it is not running)", ErrLocked, name)
 	}
 	if err != nil {
 		return nil, err

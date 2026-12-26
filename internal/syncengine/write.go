@@ -298,7 +298,7 @@ func (e *Engine) confirm(own *ownWrite) {
 
 // notReady describes why no write is possible. An empty reason means that there
 // is no connection.
-func (e *Engine) notReady(reason string) error {
+func (e *Engine) notReady(reason string) *NotReadyError {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	retry := 5 * time.Second
@@ -319,5 +319,5 @@ func (e *Engine) notReady(reason string) error {
 			reason = "connecting"
 		}
 	}
-	return &NotReadyError{Reason: reason, RetryAfter: retry}
+	return &NotReadyError{Reason: reason, RetryAfter: retry, AuthRejected: e.refused}
 }

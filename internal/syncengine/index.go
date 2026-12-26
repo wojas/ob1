@@ -19,10 +19,14 @@ const (
 )
 
 type indexFile struct {
-	SchemaVersion int          `json:"schema_version"`
-	Version       int64        `json:"version"`
-	SavedAt       time.Time    `json:"saved_at"`
-	Entries       []indexEntry `json:"entries"`
+	SchemaVersion int       `json:"schema_version"`
+	Version       int64     `json:"version"`
+	SavedAt       time.Time `json:"saved_at"`
+	LastSync      time.Time `json:"last_sync"`
+	LastFullSync  time.Time `json:"last_full_sync"`
+	// Complete says that the first sync has come to its end.
+	Complete bool         `json:"complete"`
+	Entries  []indexEntry `json:"entries"`
 }
 
 type indexEntry struct {
@@ -91,6 +95,9 @@ func (e *Engine) loadIndex() error {
 		}
 	}
 	e.state.cursor = index.Version
+	e.complete = index.Complete || index.SchemaVersion == 1
+	e.listed = e.complete || index.Version != 0 || len(index.Entries) != 0
+	e.lastSync, e.savedSync, e.lastFull = index.LastSync, index.LastSync, index.LastFullSync
 
 	side := make(map[string]bool)
 	for _, ent := range e.state.entries {
@@ -150,8 +157,12 @@ func (e *Engine) saveIndex() error {
 		SchemaVersion: indexSchema,
 		Version:       e.state.cursor,
 		SavedAt:       time.Now().UTC(),
+		LastSync:      e.lastSync.UTC(),
+		LastFullSync:  e.lastFull.UTC(),
+		Complete:      e.complete,
 		Entries:       make([]indexEntry, 0, len(e.state.entries)),
 	}
+	e.savedSync = e.lastSync
 	for _, ent := range e.state.entries {
 		if ent.remote.deleted {
 			continue

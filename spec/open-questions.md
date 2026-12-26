@@ -131,10 +131,14 @@ documentation and observed traffic.
   a limit; whether the server or a proxy answers with an HTTP status instead; and
   how many connections per account are acceptable.
 - Current client behavior: every error reply to `init`, and an HTTP 4xx status,
-  counts as refused. The API waits 1 minute, doubling to 1 hour, and shows this in
-  its status. It opens at most 12 connections in 10 minutes in any case.
-- Why this matters: a temporary error delays the API more than needed; the reverse
-  could get the account blocked.
+  counts as refused. The API waits 1 minute, doubling to 1 hour. It opens at most
+  12 connections in 10 minutes in any case. Every error reply to `init`, in any of
+  the shapes in `spec/api-full.md`, and HTTP 401 and 403, are shown as
+  `auth_rejected`, together with the text of the server; other HTTP 4xx are not.
+- Why this matters: a temporary error delays the API more than needed, and
+  `auth_rejected` then sends the operator to `ob1 login` for nothing; the reverse
+  could get the account blocked. A real token rejection has not been observed, so
+  the text and shape of one are still to be recorded.
 
 8. Upload limit
 - Context: the official client compares `perFileMax` with the size of the plain

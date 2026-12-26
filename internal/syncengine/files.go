@@ -81,10 +81,22 @@ func (e *TooLargeError) Error() string {
 type NotReadyError struct {
 	Reason     string
 	RetryAfter time.Duration
+	// AuthRejected says that this lasts until the program gets another token.
+	AuthRejected bool
 }
 
 func (e *NotReadyError) Error() string {
 	return "not connected to the sync server: " + e.Reason
+}
+
+// InitialSyncError means that the mirror cannot answer, because it has not had
+// the contents of the vault yet.
+type InitialSyncError struct {
+	NotReadyError
+}
+
+func (e *InitialSyncError) Error() string {
+	return "initial sync in progress: " + e.Reason
 }
 
 // UnknownOutcomeError means that the connection broke during a write. The server
@@ -112,6 +124,23 @@ func (e *NotMirroredError) Error() string {
 		return "file cannot be downloaded: " + e.Problem
 	}
 	return "file is not downloaded yet"
+}
+
+// Available returns an InitialSyncError as long as the files of the vault are not
+// known. With bodies set, it also does so until all of them have been downloaded
+// once, or were found to be unavailable.
+func (e *Engine) Available(bodies bool) error {
+	e.mu.Lock()
+	missing := !e.listed || bodies && !e.complete
+	downloading := e.session != nil
+	e.mu.Unlock()
+	if !missing {
+		return nil
+	}
+	if downloading {
+		return &InitialSyncError{NotReadyError{Reason: "downloading files", RetryAfter: 5 * time.Second}}
+	}
+	return &InitialSyncError{*e.notReady("")}
 }
 
 // Entries returns all files and folders by path.
@@ -146,14 +175,17 @@ func (e *Engine) Resolve(path string) string {
 }
 
 // Read returns a mirrored file. While a newer version is being downloaded it
-// returns the one before. It fails with os.ErrNotExist, NotMirroredError or
-// ErrDamaged.
+// returns the one before. It fails with os.ErrNotExist, InitialSyncError,
+// NotMirroredError or ErrDamaged.
 func (e *Engine) Read(path string) (File, error) {
 	for attempt := 1; ; attempt++ {
 		e.mu.Lock()
 		ent := e.state.find(path)
 		if ent == nil || !ent.remote.isFile() {
 			e.mu.Unlock()
+			if err := e.Available(false); err != nil {
+				return File{}, err
+			}
 			return File{}, os.ErrNotExist
 		}
 		has := ent.copy

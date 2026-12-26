@@ -8,8 +8,27 @@ import (
 // maxProblems limits the paths listed per kind of problem in a Status.
 const maxProblems = 20
 
+// State says in one word how far the mirror can be trusted.
+type State string
+
+const (
+	// StateLive: every change up to now is known and in the mirror, except for
+	// files that cannot be downloaded.
+	StateLive State = "live"
+	// StateSyncing: connecting, catching up, or downloading files.
+	StateSyncing State = "syncing"
+	// StateOffline: there is no connection, but there was one not long ago.
+	StateOffline State = "offline"
+	// StateStale: the last sync is longer ago than Config.StaleAfter.
+	StateStale State = "stale"
+	// StateAuthRejected: the server does not accept the account token. Only a new
+	// token helps.
+	StateAuthRejected State = "auth_rejected"
+)
+
 // Status is a snapshot of the engine, meant for people and monitoring.
 type Status struct {
+	State     State
 	Connected bool // a connection is open and authenticated
 	CaughtUp  bool // every change up to now is known; writes are possible
 
@@ -18,6 +37,8 @@ type Status struct {
 	LastSync time.Time
 	// LastFullSync is when the state was last compared with the full listing.
 	LastFullSync time.Time
+	// InitialSync is set until everything has been downloaded once.
+	InitialSync bool
 
 	Files       int
 	Folders     int
@@ -56,12 +77,42 @@ type ConnectionStatus struct {
 	Exhausted bool
 }
 
+// State returns the state and the time of the last sync, which is zero if there
+// never was one.
+func (e *Engine) State() (State, time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stateLocked(), e.lastSync
+}
+
+func (e *Engine) stateLocked() State {
+	since := e.lastSync
+	if since.IsZero() {
+		since = e.started
+	}
+	switch {
+	case e.refused:
+		return StateAuthRejected
+	case e.session != nil && e.complete && len(e.downloads) == 0 && !e.downloading:
+		return StateLive
+	case e.session != nil:
+		return StateSyncing
+	case time.Since(since) > e.cfg.StaleAfter:
+		return StateStale
+	case e.offline:
+		return StateOffline
+	}
+	return StateSyncing
+}
+
 func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := time.Now()
 	e.budget.expire(now)
 	status := Status{
+		State:        e.stateLocked(),
+		InitialSync:  !e.complete,
 		Connected:    e.connected,
 		CaughtUp:     e.session != nil,
 		LastSync:     e.lastSync,

@@ -24,7 +24,7 @@ func File(name string) (*Lock, error) {
 	lock, err := lockFile(name)
 	if errors.Is(err, ErrLocked) {
 		if body, readErr := os.ReadFile(name); readErr == nil && len(body) != 0 {
-			return nil, fmt.Errorf("%w with id %.20s", err, strings.TrimSpace(string(body)))
+			return nil, fmt.Errorf("%w, id %.20s", err, strings.TrimSpace(string(body)))
 		}
 	}
 	if err != nil {
