@@ -192,8 +192,6 @@ func (m *Manager) Append(ctx context.Context, vaultPath string, text []byte, opt
 		err = errHTTP(http.StatusConflict, "path is a folder", "Choose a file path, for example "+vaultPath+"/note.md.")
 	case errors.Is(err, syncengine.ErrNotText):
 		err = errHTTP(http.StatusConflict, "file is not UTF-8 text", "Nothing was changed. Text can only be appended to a text file. To replace the file, use PUT with If-Match.")
-	case errors.Is(err, syncengine.ErrKeyReused):
-		err = errHTTP(http.StatusConflict, "the Idempotency-Key was used for another request", "Nothing was changed. Use a new key for each text, and the same key only to repeat exactly the same request.")
 	case errors.Is(err, syncengine.ErrUnresolvedMissing):
 		err = errHTTP(http.StatusConflict, err.Error(), "Nothing was changed now, and the note was not created again. Look for the note under another path with GET /api/list, and for your text with GET /api/ripgrep. If your text is in no note, append it to the note that you find, or to this path if you mean to create it again, with a new Idempotency-Key.")
 	case errors.Is(err, syncengine.ErrUnresolved):

@@ -98,6 +98,11 @@ contents under
   reconciliation so files deleted upstream are deleted locally. A file that is
   missing or does not match its hash is downloaded again. After a crash this and
   the replay of changes since the saved cursor cover what the index misses.
+- `.ob1/api-cache/keys.json` has the last appends and edits with an `Idempotency-Key`:
+  hashes of the key, of the request, and of the file before and after it, the path, and
+  the time, but no text. It is written before the upload and again after it, with mode
+  `0600`. A corrupt one is renamed to `keys.json.corrupt-<timestamp>`, with a warning in
+  the log, and its keys are forgotten.
 - An index of an earlier version (`schema_version` 1) is read as a mirror in which
   every file has the listed version.
 - An empty or corrupt `index.json` is renamed to
@@ -607,9 +612,13 @@ request can be sent again after `502`, `504` or a lost reply, and the text appea
   back, or the text would be in a renamed note and in a new one. The same goes for a file
   that did not exist before if a full listing came in between, because that does not show
   deleted files.
-- The same key with another path or text returns `409`.
-- The last 256 keys are kept in memory only. After a restart, a repeated request appends
-  the text again.
+- The same key with another path or text, or for an edit, returns `409`, and nothing is done.
+- A key is remembered for 24 hours after its last use, also across restarts, but only the
+  last 256 of appends and edits together. After that, a repeated request appends the text
+  again. After a restart, a file that did not exist before the first request and does not
+  exist now returns `409` too.
+- If the key cannot be recorded, because `.ob1/api-cache/` cannot be written, the reply is
+  `503` and nothing is sent.
 
 ### `POST /api/edit/{path}`
 
@@ -644,16 +653,15 @@ Replaces a piece of text in a file.
   ```
 
 `Idempotency-Key` works as for an append, with the same rules for `"repeated": true` and
-`409`, and also only for the last 256 keys since the start. After an unknown outcome:
+`409`, and is remembered as long. After an unknown outcome:
 
 - The file has the result of the edit: it was stored.
-- The file has the contents and the modification time of before: it was not, and the edit is
-  made now.
+- The file is still the version from before: it was not, and the edit is made now. The same
+  contents in a newer version do not count, because somebody can have undone the edit.
 - Anything else: the reply is `409` and nothing is changed, also if `new` is in the file.
   Another device could have written it, at another place.
 
-The keys of appends and edits are kept apart, so a key that was used for an append is not
-recognized for an edit.
+A key that was used for an append is refused for an edit, and the reverse.
 
 ### `POST /api/rename`
 

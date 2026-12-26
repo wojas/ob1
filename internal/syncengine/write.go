@@ -279,7 +279,7 @@ func (e *Engine) admit(path string, want version, check Check) (target string, o
 		if known.remote.folder {
 			return "", nil, ErrIsFolder
 		}
-		current = &Version{Path: target, Hash: known.remote.hash, Mirrored: !known.outdated()}
+		current = &Version{Path: target, Hash: known.remote.hash, Mirrored: !known.outdated(), Snapshot: e.snapshotLocked(target)}
 		want.ctime = known.remote.ctime
 		if want.deleted {
 			want.mtime = known.remote.mtime

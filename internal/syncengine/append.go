@@ -14,13 +14,9 @@ import (
 	"github.com/wojas/ob1/internal/vaultcrypto"
 )
 
-const (
-	// appendAttempts limits how often an append starts again because another device
-	// changed the file.
-	appendAttempts = 5
-	// maxAppendRecords is how many keys are remembered.
-	maxAppendRecords = 256
-)
+// appendAttempts limits how often an append starts again because another device
+// changed the file.
+const appendAttempts = 5
 
 // AppendOptions says how Append works.
 type AppendOptions struct {
@@ -29,8 +25,8 @@ type AppendOptions struct {
 	NoNewline bool
 	MustExist bool // do not create the file
 	// Key makes a repeated call with the same key and arguments safe: the text is
-	// not appended twice, also if the outcome of the first call was unknown. The
-	// last maxAppendRecords keys are remembered, until the engine is closed.
+	// not appended twice, also if the outcome of the first call was unknown, and after a
+	// restart. See Keys for how long it is remembered.
 	Key string
 }
 
@@ -43,9 +39,6 @@ type AppendResult struct {
 }
 
 var (
-	// ErrKeyReused is returned by Append for a key that was used for other text or
-	// another path.
-	ErrKeyReused = errors.New("the key was used for another append")
 	// ErrUnresolved is returned by Append if an earlier call with the key had an
 	// unknown outcome, and the file has changed since then.
 	ErrUnresolved = errors.New("it cannot be determined whether the earlier append was stored, because the file was changed since")
@@ -56,62 +49,6 @@ var (
 
 // errChanged says that the file is not what the new text was made from.
 var errChanged = errors.New("the file was changed")
-
-// appendRecord is what an append with a key has done, or may have done.
-type appendRecord struct {
-	request string // hash of the arguments
-	target  string
-	done    bool
-	result  AppendResult // what it is, or would be
-	base    string       // hash of the file before; empty if there was none
-	before  snapshot
-}
-
-// snapshot identifies what the server had for a path. As long as it is the same,
-// nobody has changed the file, or created and deleted one.
-type snapshot struct {
-	known       bool // the path is in the state, maybe as a deleted one
-	exists      bool
-	uid         int64
-	unconfirmed bool // the uid is not known, see version
-	// listed is when the state was last compared with the full listing, which has no
-	// deleted files. Only used for a file that does not exist.
-	listed time.Time
-}
-
-func (e *Engine) snapshotLocked(path string) snapshot {
-	ent := e.state.entries[path]
-	if ent == nil {
-		return snapshot{listed: e.lastFull}
-	}
-	if ent.remote.deleted {
-		return snapshot{known: true, uid: ent.remote.uid, listed: e.lastFull}
-	}
-	return snapshot{known: true, exists: true, uid: ent.remote.uid, unconfirmed: ent.remote.unconfirmed}
-}
-
-func (s snapshot) same(now snapshot) bool {
-	if s.exists && now.exists && s.unconfirmed {
-		return true // the uid can only have become known; the caller compares the contents
-	}
-	return s == now
-}
-
-type appendRecords struct {
-	byKey map[string]*appendRecord
-	order []string // oldest first
-}
-
-func (r *appendRecords) add(key string, record *appendRecord) {
-	if r.byKey[key] == nil {
-		r.order = append(r.order, key)
-	}
-	r.byKey[key] = record
-	if len(r.order) > maxAppendRecords {
-		delete(r.byKey, r.order[0])
-		r.order = r.order[1:]
-	}
-}
 
 // Append adds text at the end of a file as the server has it now, or creates the
 // file. If other devices change the file at the same time, it starts again from
@@ -124,16 +61,17 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 	defer e.endWrite()
 
 	request := vaultcrypto.PlaintextHash([]byte(strconv.Quote(path) + fmt.Sprint(opts.NoNewline, opts.MustExist) + string(text)))
-	var earlier *appendRecord
+	var earlier *KeyRecord
 	if opts.Key != "" {
-		if earlier = e.appends.byKey[opts.Key]; earlier != nil {
-			if earlier.request != request {
-				return AppendResult{}, ErrKeyReused
+		var err error
+		if earlier, err = e.keys.Find(opts.Key, "append", request); err != nil {
+			return AppendResult{}, err
+		}
+		if earlier != nil {
+			if earlier.Done {
+				return repeatedAppend(earlier), nil
 			}
-			if earlier.done {
-				return earlier.repeat(), nil
-			}
-			path = earlier.target
+			path = earlier.Path
 		}
 	}
 
@@ -149,6 +87,7 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 		if err != nil {
 			return AppendResult{}, err
 		}
+		before := e.Snapshot(target)
 		if !utf8.Valid(old) {
 			return AppendResult{}, ErrNotText
 		}
@@ -159,19 +98,17 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 		// This is done for each attempt, because the state can be from before a
 		// reconnect. Only the check in send makes sure that it is current.
 		if earlier != nil {
-			e.mu.Lock()
-			untouched := earlier.before.same(e.snapshotLocked(target))
-			e.mu.Unlock()
 			switch {
-			case base == earlier.base && untouched:
+			case base == earlier.Base && earlier.Before.Same(before):
 				// It was not stored, as far as known here.
 			case !exists:
 				// Either it was stored before the file went away, or not. Creating the file
 				// would bring back a deleted note, or add the text to a second one.
 				return AppendResult{}, ErrUnresolvedMissing
-			case base == earlier.result.Hash:
-				earlier.done = true
-				return earlier.repeat(), nil
+			case base == earlier.Result:
+				earlier.Done = true
+				e.endKey(opts.Key, earlier)
+				return repeatedAppend(earlier), nil
 			default:
 				// Also if the text is in the file: another device can have written it.
 				return AppendResult{}, ErrUnresolved
@@ -184,7 +121,14 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 		}
 		body = append(body, text...)
 		result := AppendResult{PutResult: PutResult{Path: target, Hash: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}, Created: !exists}
-		record := &appendRecord{request: request, target: target, result: result, base: base}
+		record := KeyRecord{Operation: "append", Request: request, Path: target, Base: base, Before: before, Result: result.Hash, Size: result.Size}
+		if opts.Key != "" {
+			// Before the check, so that writing the file does not come between that and the
+			// upload.
+			if err := e.keys.Begin(opts.Key, record); err != nil {
+				return AppendResult{}, err
+			}
+		}
 
 		_, err = e.send(ctx, target, version{hash: result.Hash, size: result.Size}, body, func(current *Version) error {
 			if err := check(current); err != nil {
@@ -195,18 +139,19 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 				return os.ErrNotExist
 			case (current != nil) != exists, exists && current.Hash != base:
 				return errChanged
-			}
-			before := e.snapshotLocked(target)
-			if earlier != nil && !earlier.before.same(before) {
+			case opts.Key != "" && !before.Same(e.snapshotLocked(target)):
 				return errChanged
 			}
-			record.before = before
 			return nil
 		})
 		var unknown *UnknownOutcomeError
-		if opts.Key != "" && (err == nil || errors.As(err, &unknown)) {
-			record.done = err == nil
-			e.appends.add(opts.Key, record)
+		switch {
+		case opts.Key == "":
+		case err == nil:
+			record.Done = true
+			e.endKey(opts.Key, &record)
+		case !errors.As(err, &unknown):
+			e.endKey(opts.Key, earlier) // this attempt has stored nothing
 		}
 		switch {
 		case err == nil:
@@ -220,10 +165,8 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 	return AppendResult{}, &ContendedError{Path: path}
 }
 
-func (r *appendRecord) repeat() AppendResult {
-	result := r.result
-	result.Repeated = true
-	return result
+func repeatedAppend(record *KeyRecord) AppendResult {
+	return AppendResult{PutResult: PutResult{Path: record.Path, Hash: record.Result, Size: record.Size}, Created: record.Base == "", Repeated: true}
 }
 
 // currentBody returns the path that a write to path changes, and the body of the

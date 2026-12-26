@@ -534,6 +534,15 @@ func fromEngine(err error) error {
 		return out
 	case errors.As(err, &gone):
 		return errMirrorGone(gone)
+	case errors.Is(err, syncengine.ErrKeyReused):
+		return errHTTP(http.StatusConflict, "the Idempotency-Key was used for another request", "Nothing was changed. Use a new key for each change, and the same key only to repeat exactly the same request.")
+	case errors.Is(err, syncengine.ErrKeyNotSaved):
+		return httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    err.Error(),
+			hint:       "Nothing was changed. The API cannot write to its own directory, so after a restart it could not tell that this request was repeated. Tell the operator. Without an Idempotency-Key the change is possible, but then look whether it was stored before you repeat it.",
+			retryAfter: time.Minute,
+		}
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return httpError{
 			status:     http.StatusServiceUnavailable,

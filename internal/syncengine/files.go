@@ -35,6 +35,7 @@ type Version struct {
 	Hash string // empty if the server did not tell, and it was not downloaded yet
 	// Mirrored says that Read returns this version already.
 	Mirrored bool
+	Snapshot Snapshot
 }
 
 // Check decides whether a write may go ahead. current is nil if the file does

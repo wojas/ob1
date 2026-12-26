@@ -314,17 +314,6 @@ func TestAppendWithAKey(t *testing.T) {
 		calls.Wait()
 		h.requireRemote("a.md", "a\n"+text)
 	})
-
-	t.Run("only the last keys are kept", func(t *testing.T) {
-		records := appendRecords{byKey: make(map[string]*appendRecord)}
-		for i := range maxAppendRecords + 10 {
-			records.add(fmt.Sprint(i), &appendRecord{})
-			records.add(fmt.Sprint(i), &appendRecord{done: true})
-		}
-		if len(records.byKey) != maxAppendRecords || len(records.order) != maxAppendRecords || records.byKey["9"] != nil || records.byKey["10"] == nil {
-			t.Fatalf("%d records, %d in order", len(records.byKey), len(records.order))
-		}
-	})
 }
 
 func must(t *testing.T, err error) {

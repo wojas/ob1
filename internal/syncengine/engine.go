@@ -66,8 +66,8 @@ type Engine struct {
 	lastScan     time.Time
 	scanErr      string
 
-	appends appendRecords      // only used by the holder of writing
-	renames interruptedRenames // the same
+	keys    Keys
+	renames interruptedRenames // only used by the holder of writing
 
 	own     *ownWrite
 	changes []Change // not yet passed to the observer
@@ -119,7 +119,6 @@ func New(cfg Config) *Engine {
 		failing:    make(map[string]bool),
 		blocked:    make(map[string]bool),
 		undecoded:  make(map[int64]string),
-		appends:    appendRecords{byKey: make(map[string]*appendRecord)},
 		stopping:   make(chan struct{}),
 		notified:   make(chan struct{}),
 		writing:    make(chan struct{}, 1),
@@ -161,6 +160,10 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.mirror = m
 	e.started = time.Now()
 	e.state = newState(m.rules)
+	if err := e.loadKeys(); err != nil {
+		_ = m.close()
+		return err
+	}
 	if err := e.loadIndex(index); err != nil {
 		_ = m.close()
 		return err

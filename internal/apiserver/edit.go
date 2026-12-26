@@ -25,8 +25,6 @@ const (
 	// editWait is how long an edit waits for the one before it, and for the newest
 	// version of the file to be downloaded.
 	editWait = 30 * time.Second
-	// maxEditRecords is how many keys are remembered.
-	maxEditRecords = 256
 	// maxOccurrences ends the counting, which could take long in a file of one
 	// repeated letter.
 	maxOccurrences = 100
@@ -48,37 +46,13 @@ type EditResult struct {
 	Repeated bool
 }
 
-// editRecord is what an edit with a key has done, or may have done.
-type editRecord struct {
-	request string // hash of the arguments
-	done    bool
-	result  syncengine.PutResult // what it is, or would be
-	base    string               // hash of the file before
-	// mtime is that of the file before. If somebody else wrote the same contents
-	// again after the edit, it is another one.
-	mtime int64
-}
-
 // editor serializes edits, so that a repeated one waits for the first to end.
 type editor struct {
-	turn    chan struct{}
-	records map[string]*editRecord
-	order   []string // keys, oldest first
+	turn chan struct{}
 }
 
 func newEditor() *editor {
-	return &editor{turn: make(chan struct{}, 1), records: make(map[string]*editRecord)}
-}
-
-func (e *editor) add(key string, record *editRecord) {
-	if e.records[key] == nil {
-		e.order = append(e.order, key)
-	}
-	e.records[key] = record
-	if len(e.order) > maxEditRecords {
-		delete(e.records, e.order[0])
-		e.order = e.order[1:]
-	}
+	return &editor{turn: make(chan struct{}, 1)}
 }
 
 var (
@@ -250,15 +224,15 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 	}
 
 	request := vaultcrypto.PlaintextHash(fmt.Appendf(nil, "%q %q %q %v", vaultPath, old, new, opts.AllowEmpty))
-	var earlier *editRecord
+	keys := m.engine.Keys()
+	var earlier *syncengine.KeyRecord
 	if opts.Key != "" {
-		if earlier = m.edits.records[opts.Key]; earlier != nil {
-			if earlier.request != request {
-				return EditResult{}, errHTTP(http.StatusConflict, "the Idempotency-Key was used for another request", "Nothing was changed. Use a new key for each change, and the same key only to repeat exactly the same request.")
-			}
-			if earlier.done {
-				return EditResult{PutResult: earlier.result, Repeated: true}, nil
-			}
+		var err error
+		if earlier, err = keys.Find(opts.Key, "edit", request); err != nil {
+			return EditResult{}, err
+		}
+		if earlier != nil && earlier.Done {
+			return repeatedEdit(earlier), nil
 		}
 	}
 
@@ -270,15 +244,22 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syncengine.ErrDamaged) && !errors.As(err, &notMirrored) {
 			return EditResult{}, err
 		}
-		record := &editRecord{request: request, base: file.Hash}
-		if opts.Key != "" {
-			record.mtime = m.mtimeOf(file.Path)
-		}
+		before := m.engine.Snapshot(vaultPath)
 		// What to answer if this is the current version.
 		var body []byte
-		verdict := earlier.resolve(file, record.mtime)
+		verdict := resolveEdit(earlier, file, before)
 		if verdict == nil {
 			body, verdict = replaceOnce(file.Body, old, new, opts.AllowEmpty)
+		}
+
+		record := syncengine.KeyRecord{Operation: "edit", Request: request, Path: vaultPath, Base: file.Hash, Before: before, Result: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}
+		begun := opts.Key != "" && verdict == nil && file.Hash != ""
+		if begun {
+			// Before the check, so that writing the file does not come between that and the
+			// upload.
+			if err := keys.Begin(opts.Key, record); err != nil {
+				return EditResult{}, err
+			}
 		}
 
 		var newest *syncengine.Version
@@ -298,7 +279,7 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 					return err
 				}
 			}
-			if file.Hash == "" || current.Hash != file.Hash {
+			if file.Hash == "" || current.Hash != file.Hash || opts.Key != "" && !before.Same(current.Snapshot) {
 				copied := *current
 				newest = &copied
 				return errEditChanged
@@ -309,18 +290,21 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 			return checkEditMatch(current, opts.IfMatch)
 		})
 		var unknown *syncengine.UnknownOutcomeError
-		if opts.Key != "" && (err == nil || errors.As(err, &unknown)) {
-			record.done = err == nil
-			record.result = syncengine.PutResult{Path: vaultPath, Hash: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}
-			m.edits.add(opts.Key, record)
+		switch {
+		case !begun:
+		case err == nil:
+			record.Done = true
+			m.endKey(opts.Key, &record)
+		case !errors.As(err, &unknown):
+			m.endKey(opts.Key, earlier) // this attempt has stored nothing
 		}
 		switch {
 		case err == nil:
 			return EditResult{PutResult: result}, nil
 		case errors.Is(err, errEditDone):
-			earlier.done = true
-			earlier.result = syncengine.PutResult{Path: file.Path, Hash: file.Hash, Size: int64(len(file.Body))}
-			return EditResult{PutResult: earlier.result, Repeated: true}, nil
+			earlier.Done = true
+			m.endKey(opts.Key, earlier)
+			return repeatedEdit(earlier), nil
 		case !errors.Is(err, errEditChanged):
 			return EditResult{}, err
 		}
@@ -332,6 +316,18 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 	return EditResult{}, &syncengine.ContendedError{Path: vaultPath}
 }
 
+func repeatedEdit(record *syncengine.KeyRecord) EditResult {
+	return EditResult{PutResult: syncengine.PutResult{Path: record.Path, Hash: record.Result, Size: record.Size}, Repeated: true}
+}
+
+// endKey records the outcome of a change. If that fails, the record of its beginning stays,
+// which is enough for a repeated request.
+func (m *Manager) endKey(key string, record *syncengine.KeyRecord) {
+	if err := m.engine.Keys().End(key, record); err != nil {
+		m.logger.Warn("cannot update the record of an idempotency key", "error", err)
+	}
+}
+
 func checkEditMatch(current *syncengine.Version, ifMatch string) error {
 	if strings.TrimSpace(ifMatch) != "" && !ifMatchContains(ifMatch, quoteETag(current.Hash)) {
 		return errStale(current, "Refetch the file and decide whether your change still fits, then retry with the new ETag. An edit does not need If-Match if the rest of the file does not matter.")
@@ -339,29 +335,20 @@ func checkEditMatch(current *syncengine.Version, ifMatch string) error {
 	return nil
 }
 
-// resolve finds out whether an earlier edit with an unknown outcome was stored,
+// resolveEdit finds out whether an earlier edit with an unknown outcome was stored,
 // from the current version of the file. It returns nil if it was not, or if there
 // was none, errEditDone if it was, and another error if that cannot be known. That the
 // new text is in the file proves nothing: another device can have written it elsewhere.
-func (r *editRecord) resolve(file syncengine.File, mtime int64) error {
+func resolveEdit(earlier *syncengine.KeyRecord, file syncengine.File, now syncengine.Snapshot) error {
 	switch {
-	case r == nil:
+	case earlier == nil:
 		return nil
-	case file.Hash == r.result.Hash:
+	case file.Hash == earlier.Result:
 		return errEditDone
-	case file.Hash == r.base && mtime == r.mtime:
+	case file.Hash == earlier.Base && earlier.Before.Same(now):
 		return nil
 	}
 	return errHTTP(http.StatusConflict, "it cannot be determined whether the earlier edit was stored, because the note was changed since", "Nothing was changed now. GET the note and look for your change at the place where you wanted it. If it is not there and still fits, send it again with a new Idempotency-Key.")
-}
-
-func (m *Manager) mtimeOf(vaultPath string) int64 {
-	for _, entry := range m.engine.Entries() {
-		if entry.Path == vaultPath {
-			return entry.MTime
-		}
-	}
-	return 0
 }
 
 // waitForVersion returns when the mirror has another version of a file than have,

@@ -170,8 +170,9 @@ full remote listing.
   same request with `"resume": true` completes it. Without that, a target that exists is
   refused, also if it has the same contents. Obsidian Sync records the rename, but keeps the
   earlier versions under the old name. Links in other notes are not changed.
-- An append with an `Idempotency-Key` can be repeated after an unknown outcome without
-  adding the text twice. The keys are lost when the API restarts.
+- An append or edit with an `Idempotency-Key` can be repeated after an unknown outcome
+  without making the change twice. The last 256 keys are remembered for 24 hours, also when
+  the API restarts.
 - Search needs [ripgrep](https://github.com/BurntSushi/ripgrep) in the `PATH` of the API.
   Command-line flags are never passed on.
 

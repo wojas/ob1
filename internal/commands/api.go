@@ -72,7 +72,7 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               needed. Text files only. ?newline=none adds no line
                               break before the text, ?must_exist=true creates nothing.
                               A repeated Idempotency-Key does not add the text again,
-                              until the API restarts.
+                              for 24 hours, also after a restart (the last 256 keys).
   POST   /api/edit/<path>     {"old": "text", "new": "other text"}: replace old by new,
                               if the current text has old exactly once; otherwise 409
                               and nothing changes. No ETag needed, If-Match is

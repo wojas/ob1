@@ -200,3 +200,42 @@ func TestEditAgainWithAKey(t *testing.T) {
 		})
 	}
 }
+
+// The API restarts before the request is repeated.
+func TestEditAgainAfterARestart(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		fault        testserver.Fault
+		theirs, want string
+		status       int
+	}{
+		{"stored", testserver.Fault{LoseReply: true}, "", "one two!", http.StatusOK},
+		{"not stored", testserver.Fault{Drop: true}, "", "one two!", http.StatusOK},
+		{"stored, and changed since", testserver.Fault{LoseReply: true}, "1 two!", "1 two!", http.StatusConflict},
+		{"not stored, and changed since", testserver.Fault{Drop: true}, "two! one two", "two! one two", http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAPIHarness(t, map[string][]byte{"a.md": []byte("one two")})
+			var once sync.Once
+			h.remote.SetHook(func(ev testserver.Event) (fault testserver.Fault) {
+				if ev.Op == "chunk" {
+					once.Do(func() { fault = tc.fault })
+				}
+				return fault
+			})
+			h.edit("a.md", "two", "two!", "Idempotency-Key", "k").require(t, http.StatusBadGateway)
+			h.stop()
+			if tc.theirs != "" {
+				requireNoError(t, h.remote.SetFileBody("a.md", []byte(tc.theirs)))
+			}
+			requireNoError(t, h.start())
+			for range 2 {
+				h.edit("a.md", "two", "two!", "Idempotency-Key", "k").require(t, tc.status)
+			}
+			h.edit("a.md", "two", "2", "Idempotency-Key", "k").require(t, http.StatusConflict, "another request")
+			h.edit("b.md", "two", "two!", "Idempotency-Key", "k").require(t, http.StatusConflict, "another request")
+			h.post("/api/append/a.md", "two!", "Idempotency-Key", "k").require(t, http.StatusConflict, "another request")
+			h.requireContents(map[string]string{"a.md": tc.want})
+		})
+	}
+}

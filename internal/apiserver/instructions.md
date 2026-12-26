@@ -91,7 +91,7 @@ api -G "$base/ripgrep" -d multiline=true -d files_only=true --data-urlencode 'q=
 - Append: `?newline=none` adds no line break before the text, `?must_exist=true` never creates
   the note.
 - Both work on the newest version, so they need no ETag. Text files only.
-- Keys are forgotten when the API restarts. After a `409` for a repeated key, look for your
+- Keys are remembered for a day, also when the API restarts. After a `409` for a repeated key, look for your
   text first: the note was changed, deleted or renamed in the meantime.
 
 ## Replace, rename, delete
