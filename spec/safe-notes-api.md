@@ -963,6 +963,12 @@ them. It is a second front of the same functions, not of the REST API:
   completes it. After a restart, the hint says to delete the source if both have the same version.
 - Text with half of a surrogate pair, or that is not UTF-8, is refused, because decoding would
   replace it.
+- No tool, error or instruction says where files are on the disk, and none mentions the mirror
+  folder: agents with these tools have no reason to go there. Paths of the API in the texts of
+  errors are replaced. The REST API still has them, for operators and scripts.
+- `read_note` returns a PNG, JPEG, GIF or WebP file of up to 2 MiB as image content, recognized
+  by its first bytes. For a larger one, and any other file that is not UTF-8, it returns the type
+  and size, and says that the content is not available.
 - Results are smaller than those of REST, because they fill the context of an agent: 200 paths,
   48 KiB of matches, 2000 lines or 64 KiB of a note. Each says when it is not complete.
 - The list of tools and the instructions together stay below 6 KiB. A test checks that.

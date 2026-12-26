@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -24,6 +23,7 @@ const (
 	maxSearchBytes = 48 << 10 // of text from search_notes
 	maxReadLines   = 2000     // from read_note, without limit
 	maxReadBytes   = 64 << 10 // from read_note
+	maxImageBytes  = 2 << 20  // from read_note
 )
 
 type findInput struct {
@@ -86,7 +86,7 @@ func (s *Server) addTools(server *mcp.Server) {
 	m := s.manager
 	addTool(s, server, reads("find_notes", "Find notes, other files and folders by name. Without regexp, lists everything in folder. Folders end with a slash."), m.toolFind)
 	addTool(s, server, reads("search_notes", "Search in the text of Markdown notes, line by line. query is a Rust regular expression, unless fixed is set. Letter case matters: start query with (?i) to ignore it."), m.toolSearch)
-	addTool(s, server, reads("read_note", "Read a note. Also returns its version, which other tools need, and says if there is more to read with offset. For a file that is not text: only its size, version, and place on disk if there is one."), m.toolRead)
+	addTool(s, server, reads("read_note", "Read a note. Also returns its version, which other tools need, and says if there is more to read with offset. Shows PNG, JPEG, GIF and WebP images of up to 2 MiB. For other files that are not text: only type, size and version."), m.toolRead)
 	addTool(s, server, changes("append_to_note", "Add text at the end of a note, on a new line. Creates the note if needed. A repeated call adds the text again, unless both have the same idempotency_key (any unique text).", false, false, ""), m.toolAppend)
 	addTool(s, server, changes("edit_note", "Replace old by new in a note. old must be in the note exactly once, with the same spaces and line breaks: include text around it if needed. An empty new deletes old. idempotency_key (any unique text) makes it safe to repeat the call.", true, false, ""), m.toolEdit)
 	addTool(s, server, changes("create_note", "Create a note, and its folders. Never replaces an existing note.", false, true,
@@ -96,7 +96,7 @@ func (s *Server) addTools(server *mcp.Server) {
 	addTool(s, server, changes("rename_note", "Rename or move one file. version is from read_note. An existing target is refused. Links in other notes are NOT updated: find them with search_notes.", true, true, ""), m.toolRename)
 	addTool(s, server, changes("delete_note", "Delete a file. version is from read_note: look at the text first. Without version, deletes an empty folder.", true, true,
 		"Wait about ten seconds, then look for it with find_notes. If it is gone, it was deleted. If it is still there, delete it again only if it has the same version."), m.toolDelete)
-	addTool(s, server, reads("notes_status", "Show whether the notes are up to date, what may be changed, and files whose direct changes were undone."), m.toolStatus)
+	addTool(s, server, reads("notes_status", "Show whether the notes are up to date, what may be changed, and files that were edited without these tools."), m.toolStatus)
 }
 
 func (m *Manager) toolFind(_ context.Context, in findInput) (answer, error) {
@@ -138,7 +138,11 @@ func (m *Manager) toolSearch(ctx context.Context, in searchInput) (answer, error
 		lines = append(lines, "INCOMPLETE: there is more than this. Search for something more specific, or in one folder, or set a higher limit.")
 	}
 	for _, warning := range result.Warnings {
-		lines = append(lines, "Warning: "+warning)
+		if strings.HasPrefix(warning, notDownloaded) {
+			_, paths, _ := strings.Cut(warning, ": ")
+			warning = notDownloaded + " (notes_status says why): " + paths
+		}
+		lines = append(lines, "Warning: "+m.withoutPlaces(warning))
 	}
 	if len(result.Matches) == 0 {
 		lines = append(lines, "No matches.")
@@ -175,13 +179,19 @@ func (m *Manager) toolRead(_ context.Context, in readInput) (answer, error) {
 		return answer{}, err
 	}
 	head := []string{"path: " + file.Path, "version: " + file.Hash}
-	onDisk := m.mirrorFile(file.Path)
-	if !utf8.Valid(file.Body) {
-		head = append(head, fmt.Sprintf("This file is not text. It has %d bytes.", len(file.Body)))
-		if onDisk != "" {
-			head = append(head, "It can be read, but not changed, at: "+onDisk)
+	if kind, image := fileType(file.Body); kind != "" {
+		head = append(head, "type: "+kind, fmt.Sprintf("size: %d bytes", len(file.Body)))
+		out := answer{}
+		switch {
+		case !image:
+			head = append(head, "This file is not text. Its content is not available through these tools.")
+		case len(file.Body) > maxImageBytes:
+			head = append(head, "This image is larger than 2 MiB. Its content is not available through these tools.")
+		default:
+			out.image = &mcp.ImageContent{Data: file.Body, MIMEType: kind}
 		}
-		return answer{text: strings.Join(head, "\n")}, nil
+		out.text = strings.Join(head, "\n")
+		return out, nil
 	}
 
 	part, err := cutLines(file.Body, in.Offset, in.Limit)
@@ -194,10 +204,7 @@ func (m *Manager) toolRead(_ context.Context, in readInput) (answer, error) {
 			note += fmt.Sprintf(" Go on with offset %d.", part.last+1)
 		}
 		if part.lineCut {
-			note += fmt.Sprintf(" Line %d is too long and was cut.", part.last)
-			if onDisk != "" {
-				note += " All of it can be read, but not changed, at: " + onDisk
-			}
+			note += fmt.Sprintf(" Line %d is too long and was cut. The rest of it is not available through these tools.", part.last)
 		}
 		head = append(head, note+" Never use a part as the text for replace_note.")
 	}
@@ -208,6 +215,26 @@ func (m *Manager) toolRead(_ context.Context, in readInput) (answer, error) {
 		return answer{text: strings.Join(append(head, "The note is empty."), "\n")}, nil
 	}
 	return answer{text: strings.Join(append(head, "text:", string(part.text)), "\n")}, nil
+}
+
+// fileType returns the media type of a file that is not text, or "", and whether it is an
+// image that can be shown. An image can be valid UTF-8, but then it has a NUL byte.
+func fileType(body []byte) (kind string, image bool) {
+	if utf8.Valid(body) && bytes.IndexByte(body, 0) < 0 {
+		return "", false
+	}
+	kind = http.DetectContentType(body)
+	switch kind {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return kind, true
+	}
+	if utf8.Valid(body) {
+		return "", false
+	}
+	if strings.HasPrefix(kind, "text/") { // a guess, from the first bytes only
+		kind = "application/octet-stream"
+	}
+	return kind, false
 }
 
 // textPart is a part of a text. first and last are line numbers from 1.
@@ -257,18 +284,6 @@ func cutLines(body []byte, offset *int, limit *int) (textPart, error) {
 	}
 	out.text = body[:size]
 	return out, nil
-}
-
-// mirrorFile returns where agents can read a file directly, or "".
-func (m *Manager) mirrorFile(vaultPath string) string {
-	if !m.readable(m.engine.Status()) {
-		return ""
-	}
-	// Another file can have the name, if the filesystem ignores letter case.
-	if owner, ok := m.engine.MirrorPath(vaultPath); !ok || owner != vaultPath {
-		return ""
-	}
-	return filepath.Join(m.engine.FilesDir(), filepath.FromSlash(vaultPath))
 }
 
 const mergedToolHint = "Another device changed this note at the same moment. Your change was made again on top of that version. Use read_note if you need the text as it is now."
@@ -383,16 +398,13 @@ func (m *Manager) toolStatus(context.Context, struct{}) (answer, error) {
 	}
 	mirror := report.Mirror
 	lines = append(lines, m.writes.Sentence(), fmt.Sprintf("The vault has %d files and %d folders.", mirror.Files, mirror.Folders))
-	if mirror.Readable {
-		lines = append(lines, "mirror folder, for reading only: "+mirror.Path)
-	}
 	if mirror.Error != "" {
-		lines = append(lines, "The local copy cannot be updated: "+mirror.Error)
+		lines = append(lines, "The server cannot update its copy of the notes. The operator can see why in the status of the API.")
 	}
 	for _, group := range []struct {
 		what     string
 		problems ProblemReport
-	}{{"still being downloaded", mirror.Pending}, {"cannot be downloaded", mirror.Unavailable}, {"not searched and not in the mirror folder, because of their names", mirror.Collisions}} {
+	}{{"still being downloaded", mirror.Pending}, {"cannot be downloaded", mirror.Unavailable}, {"not searched, because of their names", mirror.Collisions}} {
 		if group.problems.Count == 0 {
 			continue
 		}
@@ -416,8 +428,5 @@ func (m *Manager) toolStatus(context.Context, struct{}) (answer, error) {
 	if last := report.Sync.LastSync; !last.IsZero() {
 		fields["last_sync"] = last
 	}
-	if mirror.Readable {
-		fields["mirror_folder"] = mirror.Path
-	}
-	return answer{text: strings.Join(lines, "\n"), fields: fields}, nil
+	return answer{text: m.withoutPlaces(strings.Join(lines, "\n")), fields: fields}, nil
 }

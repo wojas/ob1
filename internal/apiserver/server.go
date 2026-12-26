@@ -581,10 +581,12 @@ func fromEngine(err error) error {
 
 func errMirrorGone(gone *syncengine.MirrorGoneError) error {
 	return httpError{
-		status:     http.StatusServiceUnavailable,
-		message:    gone.Error(),
-		hint:       "Tell the operator, who has to put the folder with the local copy back. Do not conclude that something is missing, and do not write until this is solved. Retrying helps only after that.",
-		retryAfter: time.Minute,
+		status:      http.StatusServiceUnavailable,
+		message:     gone.Error(),
+		hint:        "Tell the operator, who has to put the folder with the local copy back. Do not conclude that something is missing, and do not write until this is solved. Retrying helps only after that.",
+		retryAfter:  time.Minute,
+		toolMessage: "the server has lost its copy of the notes",
+		toolHint:    "Tell the user, who has to repair that on the server. Do not conclude that something is missing, and change nothing until this is solved. Retrying helps only after that.",
 	}
 }
 
@@ -676,7 +678,7 @@ type writeReply struct {
 	rejected func() int // the number of changes in the last 24 hours
 }
 
-const rejectedToolHint = "Files that were changed directly in the mirror folder were put back as they are in the vault; make changes with the tools only. notes_status lists them, and the operator has the rejected versions."
+const rejectedToolHint = "Somebody edited files of the server without these tools. That was undone and is not in the notes: make every change with these tools. notes_status lists the files, and the operator has the rejected versions."
 
 const rejectedHint = "Files that were changed directly in the mirror folder were put back as they are in the vault; send changes through this API only. GET /api/status lists them in mirror.foreign_changes, and the operator has the rejected versions."
 

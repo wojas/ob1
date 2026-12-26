@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -29,18 +30,20 @@ const mcpPath = "/mcp"
 
 const mcpInstructions = `These tools read and change the real notes of a person: an Obsidian vault that syncs to all their devices.
 - Change only what was asked. Read a note before you change it, and keep its style.
+- Reach the notes only with these tools, never through files or a shell.
 - Paths are as the tools return them, such as "projects/My plan.md". Letter case matters. Do not encode them.
 - An error means that nothing was changed, unless it says otherwise. Do what its hint says. Only say that something is saved if a tool has confirmed it.
 - If a change is not allowed, do not retry it or look for another way. Tell the user.
-- "Sync state" in a result means that the local copy can be old. Say so if that matters. Changes can be refused until it is up to date.
-- "rejected_changes" in a result means that files were edited directly in the mirror folder. That was undone. Files there are for reading only: make every change with these tools.
-- Never open a .ob1 folder: it holds credentials.`
+- "Sync state" in a result means that the notes can be out of date. Say so if that matters. Changes can be refused until it is up to date.
+- "overwrote" in a result means that your change replaced one of another device. Tell the user: that version is in the history of the note in Obsidian.
+- "rejected_changes" in a result means that somebody edited files of the server without these tools. That was undone.`
 
 // answer is what a tool returns. text is for the agent. fields has the same in a
 // structured form, if that is not mostly the text of notes again.
 type answer struct {
 	text   string
 	fields map[string]any
+	image  *mcp.ImageContent // after the text
 }
 
 // mcpTool is a tool and what it needs to know apart from its input.
@@ -130,7 +133,7 @@ func addTool[In any](s *Server, server *mcp.Server, tool mcpTool, run func(conte
 				}
 			}
 			s.logger.Info("mcp tool completed", "tool", tool.name, "refused", err != nil, "duration", time.Since(started))
-			result = toolResult(tool, out, err, notices)
+			result = s.manager.toolResult(tool, out, err, notices)
 		}()
 		if err = checkInput(req.Params.Arguments, in); err == nil {
 			out, err = run(ctx, in)
@@ -166,14 +169,30 @@ func checkInput(arguments json.RawMessage, in any) error {
 	return checkEscapes(arguments, string(decoded))
 }
 
-func toolResult(tool mcpTool, out answer, err error, notices []string) *mcp.CallToolResult {
+// withoutPlaces takes the folders of the API out of a text. An agent with these tools does
+// not need to know where the files are, and must not go there.
+func (m *Manager) withoutPlaces(text string) string {
+	places := []string{m.engine.FilesDir(), m.config.Dir}
+	if dir, err := filepath.Abs(m.config.Dir); err == nil {
+		places = slices.Insert(places, 1, dir) // which can contain the relative one
+	}
+	for _, place := range places {
+		text = strings.ReplaceAll(text, place, "(server)")
+	}
+	return text
+}
+
+func (m *Manager) toolResult(tool mcpTool, out answer, err error, notices []string) *mcp.CallToolResult {
 	if err != nil {
 		lines := append(errorLines(tool, err), notices...)
-		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: strings.Join(lines, "\n")}}}
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: m.withoutPlaces(strings.Join(lines, "\n"))}}}
 	}
 	// The notices come first, because the end of a long result can be cut off.
 	text := strings.Join(append(notices, out.text), "\n")
 	result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
+	if out.image != nil {
+		result.Content = append(result.Content, out.image)
+	}
 	if out.fields != nil {
 		if len(notices) != 0 {
 			out.fields["notices"] = notices // some clients show only the fields
@@ -231,7 +250,7 @@ func (m *Manager) stateNotice() []string {
 	}
 	switch state {
 	case syncengine.StateMirrorError:
-		notice += " The local copy cannot be updated. Tell the user, and change nothing until that is solved."
+		notice += " The server cannot update its copy of the notes. Tell the user, and change nothing until that is solved."
 	case syncengine.StateAuthRejected:
 		notice += " Changes are not possible until the operator runs `ob1 login` and restarts `ob1 api`. Tell the user."
 	}

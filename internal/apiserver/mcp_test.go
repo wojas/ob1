@@ -78,7 +78,9 @@ func (c *mcpClient) call(tool string, in args) *mcp.CallToolResult {
 func resultText(result *mcp.CallToolResult) string {
 	var parts []string
 	for _, content := range result.Content {
-		parts = append(parts, content.(*mcp.TextContent).Text)
+		if text, ok := content.(*mcp.TextContent); ok {
+			parts = append(parts, text.Text)
+		}
 	}
 	return strings.Join(parts, "\n")
 }
@@ -159,7 +161,7 @@ func TestMCPTools(t *testing.T) {
 			c.refused("read_note", args{"path": "inbox"}, "path is a folder")
 			c.refused("read_note", args{"path": ".ob1/vault.json"}, ".ob1")
 			c.refused("read_note", args{"path": "../x"}, "invalid path")
-			if text := c.ok("read_note", args{"path": "pic.png"}, "not text", "3 bytes", etagOf("\xff\xfe\x00")); strings.Contains(text, "text:") || strings.Contains(text, h.root) {
+			if text := c.ok("read_note", args{"path": "pic.png"}, "not text", "size: 3 bytes", etagOf("\xff\xfe\x00"), "not available through these tools"); strings.Contains(text, "text:") || strings.Contains(text, h.root) {
 				t.Fatalf("binary file: %s", text)
 			}
 
@@ -652,6 +654,60 @@ func TestReadNoteInParts(t *testing.T) {
 	c.ok("read_note", args{"path": "crlf.md"}, `end with \r\n`, "a\r\nb\r\n")
 }
 
+func TestReadNoteThatIsNotText(t *testing.T) {
+	png := "\x89PNG\r\n\x1a\n\x00\x00"
+	files := map[string][]byte{
+		"a.png": []byte(png), "a.jpg": []byte("\xff\xd8\xff\xe0"), "a.gif": []byte("GIF89a\x01\x00\x01\x00"), "a.webp": []byte("RIFF\x01\x00\x00\x00WEBPVP8 "),
+		"most.png": []byte(png + strings.Repeat("x", maxImageBytes-len(png))), "big.png": []byte(png + strings.Repeat("x", maxImageBytes-len(png)+1)),
+		"a.pdf": []byte("%PDF-1.4\n\xff"), "a.bin": {0xff, 1}, "gif.md": []byte("GIF89a is a format"), "nul.md": []byte("a\x00b"),
+	}
+	h := newAPIHarness(t, files)
+	c := h.mcp()
+	for path, kind := range map[string]string{"a.png": "image/png", "a.jpg": "image/jpeg", "a.gif": "image/gif", "a.webp": "image/webp", "most.png": "image/png"} {
+		result := c.call("read_note", args{"path": path})
+		if result.IsError || len(result.Content) != 2 {
+			t.Fatalf("%s: %d parts: %.300s", path, len(result.Content), resultText(result))
+		}
+		image, ok := result.Content[1].(*mcp.ImageContent)
+		if !ok || image.MIMEType != kind || !bytes.Equal(image.Data, files[path]) {
+			t.Errorf("%s is not the image", path)
+		}
+		c.ok("read_note", args{"path": path}, "version: "+etagOf(string(files[path])), "type: "+kind, fmt.Sprintf("size: %d bytes", len(files[path])))
+	}
+	for path, want := range map[string]string{"big.png": "type: image/png", "a.pdf": "type: application/pdf", "a.bin": "type: application/octet-stream"} {
+		c.ok("read_note", args{"path": path}, want, "size: ", "not available through these tools", "version: ")
+		if result := c.call("read_note", args{"path": path}); len(result.Content) != 1 {
+			t.Errorf("%s has %d parts", path, len(result.Content))
+		}
+	}
+	c.ok("read_note", args{"path": "gif.md"}, "text:\nGIF89a is a format")
+	c.ok("read_note", args{"path": "nul.md"}, "text:\na\x00b")
+}
+
+// Errors of the filesystem have the names of folders in them.
+func TestMCPNamesNoPlaceOnDisk(t *testing.T) {
+	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
+	dir := h.manager.engine.FilesDir()
+	tool := reads("x", "x")
+	gone := &syncengine.MirrorGoneError{Dir: dir, Reason: "does not exist any more"}
+	for _, err := range []error{gone, &os.PathError{Op: "open", Path: filepath.Join(dir, "a.md"), Err: os.ErrPermission}, &os.PathError{Op: "open", Path: filepath.Join(h.manager.config.Dir, "x"), Err: os.ErrPermission}} {
+		result := h.manager.toolResult(tool, answer{}, err, nil)
+		if text := resultText(result); !result.IsError || strings.Contains(text, h.root) || strings.Contains(text, "api-cache") || strings.Contains(text, "mirror") {
+			t.Errorf("%v: %s", err, text)
+		}
+	}
+	c := h.mcp()
+	list, err := json.Marshal(c.tools())
+	requireNoError(t, err)
+	for _, text := range []string{string(list), c.session.InitializeResult().Instructions} {
+		for _, place := range []string{"mirror", ".ob1", "disk", h.root} {
+			if strings.Contains(strings.ToLower(text), strings.ToLower(place)) {
+				t.Errorf("%q in %s", place, text)
+			}
+		}
+	}
+}
+
 func TestLongResultsAreCut(t *testing.T) {
 	requireRipgrep(t)
 	files := map[string][]byte{"big.md": []byte(strings.Repeat("needle "+strings.Repeat("x", 1000)+"\n", 90))}
@@ -738,8 +794,6 @@ func TestMCPNotices(t *testing.T) {
 	requireNoError(t, h.start())
 	c := h.mcp()
 	waitFor(t, testTimeout, func() bool { return h.status().Mirror.Readable })
-	c.ok("read_note", args{"path": "pic.png"}, "at: "+filepath.Join(h.manager.engine.FilesDir(), "pic.png"))
-	c.ok("notes_status", nil, "for reading only: "+h.manager.engine.FilesDir())
 
 	file := filepath.Join(h.manager.engine.FilesDir(), "a.md")
 	requireNoError(t, os.Chmod(file, 0o600))
@@ -752,6 +806,18 @@ func TestMCPNotices(t *testing.T) {
 	}
 	c.refused("create_note", args{"path": "a.md", "text": "x"}, notice)
 	c.ok("notes_status", nil, "rejected changes in the last 24 hours: 1", "a.md (changed)")
+	for _, tool := range []string{"read_note", "notes_status"} {
+		result := c.call(tool, map[string]args{"read_note": {"path": "pic.png"}}[tool])
+		all, _ := json.Marshal(result)
+		for _, place := range []string{"mirror", "files", ".ob1", filepath.Base(filepath.Dir(dir))} {
+			if place == "files" && tool == "notes_status" {
+				continue // it says how many there are
+			}
+			if strings.Contains(string(all), place) {
+				t.Errorf("%s has %q: %s", tool, place, all)
+			}
+		}
+	}
 	if text := c.ok("read_note", args{"path": "a.md"}); strings.Contains(text, "rejected") || strings.Contains(text, "Sync state") {
 		t.Fatalf("%s", text)
 	}

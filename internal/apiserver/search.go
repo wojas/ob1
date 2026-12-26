@@ -279,6 +279,8 @@ func findRipgrep() (string, error) {
 	return exec.LookPath("rg")
 }
 
+const notDownloaded = "not searched, because they are not downloaded"
+
 // warnUnsearched names the files that ripgrep cannot find. absent is what
 // syncengine.Engine.Absent returned.
 func (m *Manager) warnUnsearched(query *search, absent []string, result *SearchResult) {
@@ -288,7 +290,7 @@ func (m *Manager) warnUnsearched(query *search, absent []string, result *SearchR
 		why   string
 	}{
 		{collisions, "not searched, because the filesystem of the API cannot keep their names next to similar ones; reading them works"},
-		{missing, "not searched, because they are not downloaded; see mirror.pending and mirror.unavailable in the status"},
+		{missing, notDownloaded + "; see mirror.pending and mirror.unavailable in the status"},
 		{absent, "not searched, because something removed their local copies; the API restores them now, so search again in a few seconds"},
 	} {
 		var paths []string
