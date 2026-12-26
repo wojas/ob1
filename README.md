@@ -64,7 +64,7 @@ Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that
 | `experimental mv <source> <destination>` | Move or rename a remote file and its local copy. Destination must include a filename (directory paths like `archive/` are rejected). If the local destination exists, it is backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
 | `rm <file> [...]` | Remove remote files from the vault and remove local copies. Local files are backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
 
-All commands support `--debug` for request and protocol logging, `--no-cache` to bypass the local snapshot cache, and `--dry-run` to show what would change without making local changes. `status` also supports `-v` for human-readable explanations.
+All commands support `--debug` for request and protocol logging (tokens, passwords and key hashes are redacted; account metadata such as your email address is not), `--no-cache` to bypass the local snapshot cache, and `--dry-run` to show what would change without making local changes. `status` also supports `-v` for human-readable explanations.
 
 Paths with a `.ob1` segment, in any letter case, are never uploaded, written locally,
 moved or removed, even if the remote vault contains them: that directory holds

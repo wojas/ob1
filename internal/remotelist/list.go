@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/wojas/ob1/internal/clientmeta"
+	"github.com/wojas/ob1/internal/logutil"
 	"github.com/wojas/ob1/internal/vaultcrypto"
 	"github.com/wojas/ob1/internal/vaultstore"
 )
@@ -399,7 +400,7 @@ func pullFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state va
 		case websocket.BinaryMessage:
 			encrypted = append(encrypted, chunk...)
 		case websocket.TextMessage:
-			logger.Debug("websocket recv", "payload", prettyJSON(chunk))
+			logger.Debug("websocket recv", "payload", logutil.RedactJSON(chunk))
 
 			var msg serverMessage
 			if err := json.Unmarshal(chunk, &msg); err != nil {
@@ -669,7 +670,7 @@ func writeJSONMessage(logger *slog.Logger, conn *websocket.Conn, message any) er
 		return fmt.Errorf("encode websocket message: %w", err)
 	}
 
-	logger.Debug("websocket send", "payload", string(body))
+	logger.Debug("websocket send", "payload", logutil.RedactJSON(body))
 	if err := conn.WriteMessage(websocket.TextMessage, body); err != nil {
 		return fmt.Errorf("send websocket message: %w", err)
 	}
@@ -687,7 +688,7 @@ func readJSONMessage(logger *slog.Logger, conn *websocket.Conn) ([]byte, error) 
 		return nil, fmt.Errorf("unexpected websocket message type %d", messageType)
 	}
 
-	logger.Debug("websocket recv", "payload", prettyJSON(body))
+	logger.Debug("websocket recv", "payload", logutil.RedactJSON(body))
 
 	return body, nil
 }
@@ -745,20 +746,6 @@ func websocketURL(host string) (string, error) {
 	}
 
 	return u.String(), nil
-}
-
-func prettyJSON(body []byte) string {
-	var value any
-	if err := json.Unmarshal(body, &value); err != nil {
-		return string(body)
-	}
-
-	encoded, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return string(body)
-	}
-
-	return string(encoded)
 }
 
 func PutFiles(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, uploads []Upload, cached *CacheState, useCache bool) (CacheState, error) {

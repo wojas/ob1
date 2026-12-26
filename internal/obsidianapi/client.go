@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wojas/ob1/internal/clientmeta"
+	"github.com/wojas/ob1/internal/logutil"
 )
 
 const DefaultBaseURL = "https://api.obsidian.md"
@@ -519,7 +520,7 @@ func headerString(header http.Header) string {
 		return "{}"
 	}
 
-	return indentJSON(header)
+	return indentJSON(logutil.RedactHeader(header))
 }
 
 func payloadString(url string, body []byte) string {
@@ -531,12 +532,7 @@ func payloadString(url string, body []byte) string {
 		return "[omitted payload]"
 	}
 
-	var decoded any
-	if err := json.Unmarshal(body, &decoded); err == nil {
-		return indentJSON(decoded)
-	}
-
-	return string(body)
+	return logutil.RedactJSON(body)
 }
 
 func shouldOmitPayload(url string) bool {

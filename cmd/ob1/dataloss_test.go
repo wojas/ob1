@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/wojas/ob1/internal/testserver"
@@ -132,5 +133,41 @@ func TestStatePathsAreNeverSynchronized(t *testing.T) {
 	cli.run("rm", plugin).requireSuccess(t)
 	if _, exists := server.FileBody(plugin); exists {
 		t.Fatal("plugin was not removed")
+	}
+}
+
+func TestLogsContainNoCredentials(t *testing.T) {
+	server, err := testserver.New(testserver.Options{
+		Token: "secret-account-token", Password: "secret-account-password", VaultPassword: "secret-vault-password",
+		InitialFiles: map[string][]byte{"a.md": []byte("a")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	cli := newCLIHarness(t, server.APIBaseURL())
+
+	logs := ""
+	run := func(args ...string) cliResult {
+		result := cli.run(args...)
+		logs += result.stderr
+		return result
+	}
+	run("--debug", "login", "--email", server.Email(), "--password", server.AccountPassword(), "--mfa", "secret-mfa").requireSuccess(t)
+	run("--debug", "vault", "list").requireSuccess(t)
+	run("--debug", "vault", "setup", server.VaultID(), "--vault-password", server.VaultPassword(), "--device-name", "d").requireSuccess(t)
+	run("--debug", "pull").requireSuccess(t)
+	// Failed requests are logged as errors, also without --debug.
+	run("login", "--email", server.Email(), "--password", "secret-mistyped").requireFailure(t)
+
+	for _, want := range []string{`"op": "init"`, `"keyhash": "[redacted]"`, "api request returned", "Authorization"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("logs do not contain %q, so this test checks nothing:\n%s", want, logs)
+		}
+	}
+	for line := range strings.Lines(logs) {
+		if strings.Contains(line, "secret-") {
+			t.Errorf("credential in log line: %s", line)
+		}
 	}
 }
