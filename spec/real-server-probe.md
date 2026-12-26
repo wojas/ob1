@@ -98,3 +98,23 @@ sent, 112 received, 7.3 MB uploaded, 186 seconds. Details are in `spec/open-ques
   earlier versions stay in the history of the old path, also after it is deleted.
 - The server closes a connection about 120 seconds after the last message of the client.
 - Inconclusive: whether an event can come between two pieces of a pull.
+
+## `ob1 api` against the test vault, 2026-12-26
+
+After the fix of the upload replies, `ob1 api` ran against the test vault for a few
+minutes, with a second folder as another device. It used two connections; the other
+device used three.
+
+- Through the API: create, a second create refused with 412, read, replace, a stale
+  replace refused with 412, three appends of which one repeated its key, a 3 MiB file
+  (two pieces), an empty file, a rename into a new folder with a non-ASCII name, a
+  search, and deletes. All behaved as documented.
+- A fresh `ob1 pull` in the second folder was identical to the mirror.
+- A change uploaded with `ob1 put` from the second folder was in the mirror within two
+  seconds, and a write with the ETag from before it got 412.
+- Folders deleted by the other device disappeared from the mirror.
+- Not done: the hour with edits from the Obsidian app. A restart asks for the full
+  listing by design, so a resume from the stored cursor after a lost connection was not
+  seen with the real server; the probe covered what the server replays.
+- The API cannot delete folders, so the two folders of this run stayed behind empty
+  until `ob1-probe cleanup` removed them.
