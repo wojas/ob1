@@ -54,3 +54,25 @@ documentation and observed traffic.
 - Why this matters: if the real server acknowledges in another form, `put` and
   API writes report a failure although the file was stored. The reverse, a
   rejected upload reported as stored, would lose the new text.
+
+2. Replies to a failed `pull`
+- Context: the official client treats only a reply with `err` as an error.
+- Unclear: the reply when a body is missing, purged or belongs to a superseded
+  or deleted revision, and whether `size` always equals the bytes sent.
+- Current client behavior: a download fails on `err`, `res:"err"`,
+  `status:"err"`, `deleted:true`, a size that differs from the bytes received,
+  or a body that does not match the hash in the listing. Nothing is written.
+- Why this matters: one file that the server cannot deliver correctly makes
+  `pull` and an API sync fail as a whole, and prevents the API from starting.
+
+3. Empty files and files without a hash
+- Context: for an empty file the official client sends `size` 0, `pieces` 0 and
+  the SHA-256 of the empty string as `hash`.
+- Unclear: whether the server or older clients ever deliver a file with an empty
+  `hash` field, and whether `size` 0 in a listing always means an empty file.
+- Current client behavior: a file with no hash and `size` 0 is treated as an
+  empty file and gets the hash of one. A file with no hash and another size is
+  accepted if it decrypts to a non-empty body. The API then lists it without
+  `etag` and refuses to change or delete it.
+- Why this matters: without a hash a download cannot be verified, and an ETag
+  check has nothing to compare with.

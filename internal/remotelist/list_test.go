@@ -186,3 +186,58 @@ func TestReadWatchJSONMessageTimesOutIdleConnection(t *testing.T) {
 		t.Fatalf("expected timeout error, got %v", err)
 	}
 }
+
+func TestVerifyBody(t *testing.T) {
+	hash := vaultcrypto.PlaintextHash([]byte("body"))
+	tests := []struct {
+		name  string
+		entry Entry
+		body  string
+		ok    bool
+	}{
+		{"match", Entry{Hash: hash, Size: 4}, "body", true},
+		{"other body", Entry{Hash: hash, Size: 4}, "other", false},
+		{"empty body for a hash", Entry{Hash: hash, Size: 4}, "", false},
+		{"empty file", Entry{Hash: vaultcrypto.PlaintextHash(nil)}, "", true},
+		{"no hash", Entry{Size: 4}, "body", true},
+		{"no hash, body missing", Entry{Size: 4}, "", false},
+		{"no hash, unexpected body", Entry{}, "body", false},
+	}
+	for _, tc := range tests {
+		if err := verifyBody(tc.entry, []byte(tc.body)); (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v", tc.name, err)
+		}
+	}
+}
+
+func TestApplySnapshotMessageGivesEmptyFilesAHash(t *testing.T) {
+	rawKey, err := vaultcrypto.DeriveKey("password", "salt")
+	if err != nil {
+		t.Fatalf("derive key: %v", err)
+	}
+	state := vaultstore.VaultState{Salt: "salt", EncryptionVersion: obsidianapi.SupportedEncryptionVersion}
+	encodedPath, err := vaultcrypto.EncodeMetadata(rawKey, state.Salt, state.EncryptionVersion, "note.md")
+	if err != nil {
+		t.Fatalf("encode path: %v", err)
+	}
+	for _, tc := range []struct {
+		push pushMessage
+		want string
+	}{
+		{pushMessage{Op: "push", UID: 1, Path: encodedPath}, vaultcrypto.PlaintextHash(nil)},
+		{pushMessage{Op: "push", UID: 1, Path: encodedPath, Size: 9}, ""},
+		{pushMessage{Op: "push", UID: 1, Path: encodedPath, Folder: true}, ""},
+	} {
+		payload, err := json.Marshal(tc.push)
+		if err != nil {
+			t.Fatalf("encode push: %v", err)
+		}
+		entries := map[int64]Entry{}
+		if _, _, err := applySnapshotMessage(rawKey, state, entries, payload); err != nil {
+			t.Fatalf("apply push: %v", err)
+		}
+		if got := entries[1].Hash; got != tc.want {
+			t.Errorf("push %+v: hash %q want %q", tc.push, got, tc.want)
+		}
+	}
+}

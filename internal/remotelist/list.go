@@ -334,7 +334,10 @@ func ReadFilesStreaming(ctx context.Context, logger *slog.Logger, token string, 
 
 		body, err := pullFile(logger, conn, rawKey, state, targetPath, entry.UID)
 		if err != nil {
-			return CacheState{}, err
+			return CacheState{}, fmt.Errorf("download %q: %w", targetPath, err)
+		}
+		if err := verifyBody(entry, body); err != nil {
+			return CacheState{}, fmt.Errorf("download %q: %w", targetPath, err)
 		}
 
 		file := File{
@@ -366,6 +369,13 @@ func pullFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state va
 		return nil, err
 	}
 
+	var status serverMessage
+	if err := json.Unmarshal(responseBody, &status); err != nil {
+		return nil, fmt.Errorf("decode pull response: %w", err)
+	}
+	if text := websocketErrorText(responseBody, status); text != "" {
+		return nil, fmt.Errorf("server refused: %s", text)
+	}
 	var response pullResponse
 	if err := json.Unmarshal(responseBody, &response); err != nil {
 		return nil, fmt.Errorf("decode pull response: %w", err)
@@ -399,8 +409,8 @@ func pullFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state va
 				i--
 				continue
 			}
-			if msg.Status == "err" || msg.Res == "err" {
-				return nil, errors.New(strings.TrimSpace(msg.Msg))
+			if text := websocketErrorText(chunk, msg); text != "" {
+				return nil, fmt.Errorf("server refused: %s", text)
 			}
 			return nil, fmt.Errorf("unexpected text frame during pull: %s", strings.TrimSpace(string(chunk)))
 		default:
@@ -408,11 +418,26 @@ func pullFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state va
 		}
 	}
 
-	if response.Size > 0 && int64(len(encrypted)) != response.Size {
-		logger.Warn("pull size mismatch", "expected", response.Size, "actual", len(encrypted))
+	if int64(len(encrypted)) != response.Size {
+		return nil, fmt.Errorf("received %d bytes, server announced %d", len(encrypted), response.Size)
 	}
 
 	return vaultcrypto.DecodeFileBody(rawKey, state.EncryptionVersion, encrypted)
+}
+
+// verifyBody checks a downloaded plaintext body against its listing entry.
+func verifyBody(entry Entry, body []byte) error {
+	if entry.Hash == "" {
+		// Nothing to compare with, but an empty body must be meant to be empty.
+		if (len(body) == 0) != (entry.Size == 0) {
+			return fmt.Errorf("received %d bytes for a file listed with size %d and no hash", len(body), entry.Size)
+		}
+		return nil
+	}
+	if hash := vaultcrypto.PlaintextHash(body); hash != entry.Hash {
+		return fmt.Errorf("body has hash %s, listing says %s", hash, entry.Hash)
+	}
+	return nil
 }
 
 func dialAndInit(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, version int64, initial bool) ([]byte, *websocket.Conn, error) {
@@ -567,6 +592,10 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 			if err != nil {
 				return 0, false, fmt.Errorf("decode remote hash for uid %d: %w", push.UID, err)
 			}
+		} else if !push.Folder && push.Size == 0 {
+			// The official client sends the hash of an empty body for an empty
+			// file. Treat a missing hash the same, so the file has an ETag.
+			hash = vaultcrypto.PlaintextHash(nil)
 		}
 
 		previous := entriesByUID[push.UID]
@@ -1203,7 +1232,7 @@ func websocketErrorText(body []byte, response serverMessage) string {
 		if text := strings.TrimSpace(response.Msg); text != "" {
 			return text
 		}
-		return "push failed"
+		return "request failed"
 	}
 
 	var raw map[string]json.RawMessage
