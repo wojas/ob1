@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"path"
 	"sort"
 	"strings"
@@ -38,54 +37,6 @@ type File struct {
 	Body  []byte
 }
 
-type initMessage struct {
-	Op                string `json:"op"`
-	Token             string `json:"token"`
-	ID                string `json:"id"`
-	KeyHash           string `json:"keyhash"`
-	Version           int64  `json:"version"`
-	Initial           bool   `json:"initial"`
-	Device            string `json:"device"`
-	EncryptionVersion int    `json:"encryption_version"`
-}
-
-type serverMessage struct {
-	Op     string `json:"op"`
-	Res    string `json:"res"`
-	Status string `json:"status"`
-	Msg    string `json:"msg"`
-	Err    string `json:"err"`
-}
-
-type pushMessage struct {
-	Op      string `json:"op"`
-	Version int64  `json:"version"`
-	UID     int64  `json:"uid"`
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	Pieces  int    `json:"pieces"`
-	Hash    string `json:"hash"`
-	CTime   int64  `json:"ctime"`
-	MTime   int64  `json:"mtime"`
-	Device  string `json:"device"`
-	Folder  bool   `json:"folder"`
-	Deleted bool   `json:"deleted"`
-}
-
-type pushRequest struct {
-	Op          string  `json:"op"`
-	Path        string  `json:"path"`
-	RelatedPath *string `json:"relatedpath"`
-	Extension   string  `json:"extension"`
-	Hash        string  `json:"hash"`
-	CTime       int64   `json:"ctime"`
-	MTime       int64   `json:"mtime"`
-	Folder      bool    `json:"folder"`
-	Deleted     bool    `json:"deleted"`
-	Size        *int64  `json:"size,omitempty"`
-	Pieces      *int    `json:"pieces,omitempty"`
-}
-
 type Upload struct {
 	Path  string
 	Body  []byte
@@ -97,19 +48,8 @@ const (
 	watchIdleTimeout       = 2 * time.Minute
 )
 
-type pullRequest struct {
-	Op  string `json:"op"`
-	UID int64  `json:"uid"`
-}
-
 type pingRequest struct {
 	Op string `json:"op"`
-}
-
-type pullResponse struct {
-	Deleted bool  `json:"deleted"`
-	Size    int64 `json:"size"`
-	Pieces  int   `json:"pieces"`
 }
 
 func Snapshot(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState) ([]Entry, error) {
@@ -337,7 +277,7 @@ func ReadFilesStreaming(ctx context.Context, logger *slog.Logger, token string, 
 		if err != nil {
 			return CacheState{}, fmt.Errorf("download %q: %w", targetPath, err)
 		}
-		if err := verifyBody(entry, body); err != nil {
+		if err := VerifyBody(entry, body); err != nil {
 			return CacheState{}, fmt.Errorf("download %q: %w", targetPath, err)
 		}
 
@@ -370,16 +310,9 @@ func pullFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state va
 		return nil, err
 	}
 
-	var status serverMessage
-	if err := json.Unmarshal(responseBody, &status); err != nil {
-		return nil, fmt.Errorf("decode pull response: %w", err)
-	}
-	if text := websocketErrorText(responseBody, status); text != "" {
-		return nil, fmt.Errorf("server refused: %s", text)
-	}
-	var response pullResponse
-	if err := json.Unmarshal(responseBody, &response); err != nil {
-		return nil, fmt.Errorf("decode pull response: %w", err)
+	response, err := DecodePullReply(responseBody)
+	if err != nil {
+		return nil, err
 	}
 	if response.Deleted {
 		return nil, fmt.Errorf("remote file %q was deleted", targetPath)
@@ -426,28 +359,13 @@ func pullFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state va
 	return vaultcrypto.DecodeFileBody(rawKey, state.EncryptionVersion, encrypted)
 }
 
-// verifyBody checks a downloaded plaintext body against its listing entry.
-func verifyBody(entry Entry, body []byte) error {
-	if entry.Hash == "" {
-		// Nothing to compare with, but an empty body must be meant to be empty.
-		if (len(body) == 0) != (entry.Size == 0) {
-			return fmt.Errorf("received %d bytes for a file listed with size %d and no hash", len(body), entry.Size)
-		}
-		return nil
-	}
-	if hash := vaultcrypto.PlaintextHash(body); hash != entry.Hash {
-		return fmt.Errorf("body has hash %s, listing says %s", hash, entry.Hash)
-	}
-	return nil
-}
-
 func dialAndInit(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, version int64, initial bool) ([]byte, *websocket.Conn, error) {
-	rawKey, err := vaultcrypto.DecodeKey(state.EncryptionKey)
+	codec, err := NewCodec(state)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	wsURL, err := websocketURL(state.Host)
+	wsURL, err := WebsocketURL(state.Host)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -461,17 +379,7 @@ func dialAndInit(ctx context.Context, logger *slog.Logger, token string, state v
 		return nil, nil, fmt.Errorf("connect websocket: %w", err)
 	}
 
-	req := initMessage{
-		Op:                "init",
-		Token:             token,
-		ID:                state.VaultID,
-		KeyHash:           state.KeyHash,
-		Version:           version,
-		Initial:           initial,
-		Device:            state.DeviceName,
-		EncryptionVersion: state.EncryptionVersion,
-	}
-	if err := writeJSONMessage(logger, conn, req); err != nil {
+	if err := writeJSONMessage(logger, conn, codec.Init(token, version, initial)); err != nil {
 		conn.Close()
 		return nil, nil, err
 	}
@@ -481,7 +389,7 @@ func dialAndInit(ctx context.Context, logger *slog.Logger, token string, state v
 		return nil, nil, err
 	}
 
-	return rawKey, conn, nil
+	return codec.rawKey, conn, nil
 }
 
 func snapshotEntries(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, state vaultstore.VaultState, baseline []Entry) ([]Entry, int64, error) {
@@ -553,11 +461,10 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 		}
 		return ready.Version, true, nil
 	case "push":
-		var push pushMessage
-		if err := json.Unmarshal(payload, &push); err != nil {
-			return 0, false, fmt.Errorf("decode push message: %w", err)
+		push, err := Codec{rawKey: rawKey, state: state}.DecodePush(payload)
+		if err != nil {
+			return 0, false, err
 		}
-		nextVersion := pushCursorVersion(push)
 
 		if push.Deleted {
 			changed := false
@@ -567,70 +474,29 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 					changed = true
 				}
 			}
-			if strings.TrimSpace(push.Path) != "" {
-				deletedPath, err := vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Path)
-				if err != nil {
-					return 0, false, fmt.Errorf("decode deleted remote path: %w", err)
-				}
-				for uid, entry := range entriesByUID {
-					if entry.Path == deletedPath {
-						delete(entriesByUID, uid)
-						changed = true
-					}
+			for uid, entry := range entriesByUID {
+				if push.Path != "" && entry.Path == push.Path {
+					delete(entriesByUID, uid)
+					changed = true
 				}
 			}
-			return nextVersion, changed, nil
+			return push.Cursor, changed, nil
 		}
 
-		path, err := vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Path)
-		if err != nil {
-			return 0, false, fmt.Errorf("decode remote path for uid %d: %w", push.UID, err)
-		}
-
-		hash := ""
-		if strings.TrimSpace(push.Hash) != "" {
-			hash, err = vaultcrypto.DecodeMetadata(rawKey, state.Salt, state.EncryptionVersion, push.Hash)
-			if err != nil {
-				return 0, false, fmt.Errorf("decode remote hash for uid %d: %w", push.UID, err)
-			}
-		} else if !push.Folder && push.Size == 0 {
-			// The official client sends the hash of an empty body for an empty
-			// file. Treat a missing hash the same, so the file has an ETag.
-			hash = vaultcrypto.PlaintextHash(nil)
-		}
-
-		previous := entriesByUID[push.UID]
+		push.Extra = entriesByUID[push.UID].Extra
 		for uid, entry := range entriesByUID {
-			if uid != push.UID && entry.Path == path {
+			if uid != push.UID && entry.Path == push.Path {
 				delete(entriesByUID, uid)
 			}
 		}
-		entriesByUID[push.UID] = Entry{
-			Path:   path,
-			UID:    push.UID,
-			Size:   push.Size,
-			Pieces: push.Pieces,
-			Hash:   hash,
-			CTime:  push.CTime,
-			MTime:  push.MTime,
-			Device: push.Device,
-			Folder: push.Folder,
-			Extra:  previous.Extra,
-		}
-		return nextVersion, true, nil
+		entriesByUID[push.UID] = push.Entry
+		return push.Cursor, true, nil
 	default:
 		if msg.Status == "err" || msg.Res == "err" {
 			return 0, false, errors.New(strings.TrimSpace(msg.Msg))
 		}
 		return 0, false, nil
 	}
-}
-
-func pushCursorVersion(push pushMessage) int64 {
-	if push.Version > 0 {
-		return push.Version
-	}
-	return push.UID
 }
 
 func awaitInitOK(logger *slog.Logger, conn *websocket.Conn) error {
@@ -724,28 +590,6 @@ func readCommandResponse(logger *slog.Logger, conn *websocket.Conn) ([]byte, err
 			return body, nil
 		}
 	}
-}
-
-func websocketURL(host string) (string, error) {
-	trimmed := strings.TrimSpace(host)
-	if trimmed == "" {
-		return "", errors.New("missing vault host")
-	}
-
-	if strings.HasPrefix(trimmed, "ws://") || strings.HasPrefix(trimmed, "wss://") {
-		return trimmed, nil
-	}
-
-	u := url.URL{Host: trimmed}
-	lower := strings.ToLower(trimmed)
-	switch {
-	case strings.HasPrefix(lower, "localhost"), strings.HasPrefix(lower, "127.0.0.1"):
-		u.Scheme = "ws"
-	default:
-		u.Scheme = "wss"
-	}
-
-	return u.String(), nil
 }
 
 func PutFiles(ctx context.Context, logger *slog.Logger, token string, state vaultstore.VaultState, uploads []Upload, cached *CacheState, useCache bool) (CacheState, error) {
@@ -843,22 +687,11 @@ func RemoveFiles(ctx context.Context, logger *slog.Logger, token string, state v
 	for _, targetPath := range paths {
 		entry := entriesByPath[targetPath]
 
-		encodedPath, err := vaultcrypto.EncodeMetadata(rawKey, state.Salt, state.EncryptionVersion, targetPath)
+		req, err := Codec{rawKey: rawKey, state: state}.DeletePush(targetPath, entry.CTime, entry.MTime)
 		if err != nil {
-			return CacheState{}, fmt.Errorf("encode file path %q: %w", targetPath, err)
+			return CacheState{}, err
 		}
-
-		extension := strings.TrimPrefix(path.Ext(targetPath), ".")
-		if err := sendPush(logger, conn, pushRequest{
-			Op:        "push",
-			Path:      encodedPath,
-			Extension: extension,
-			Hash:      "",
-			CTime:     entry.CTime,
-			MTime:     entry.MTime,
-			Folder:    false,
-			Deleted:   true,
-		}, nil); err != nil {
+		if err := sendPush(logger, conn, req, nil); err != nil {
 			return CacheState{}, fmt.Errorf("remove %q: %w", targetPath, err)
 		}
 
@@ -954,12 +787,11 @@ func MoveFile(ctx context.Context, logger *slog.Logger, token string, state vaul
 	}
 	pieces := source.Pieces
 	if pieces <= 0 && size > 0 {
-		const pieceSize = 2 * 1024 * 1024
-		pieces = int((size + pieceSize - 1) / pieceSize)
+		pieces = int((size + PieceSize - 1) / PieceSize)
 	}
 
 	extension := strings.TrimPrefix(path.Ext(targetPath), ".")
-	if err := sendPush(logger, conn, pushRequest{
+	if err := sendPush(logger, conn, PushRequest{
 		Op:          "push",
 		Path:        encodedPath,
 		RelatedPath: &encodedRelatedPath,
@@ -974,7 +806,7 @@ func MoveFile(ctx context.Context, logger *slog.Logger, token string, state vaul
 	}, nil); err != nil {
 		return CacheState{}, fmt.Errorf("move %q to %q: %w", sourcePath, targetPath, err)
 	}
-	if err := sendPush(logger, conn, pushRequest{
+	if err := sendPush(logger, conn, PushRequest{
 		Op:        "push",
 		Path:      encodedRelatedPath,
 		Extension: strings.TrimPrefix(path.Ext(sourcePath), "."),
@@ -1044,21 +876,11 @@ func ensureRemoteDirectories(logger *slog.Logger, conn *websocket.Conn, rawKey [
 			continue
 		}
 
-		encodedPath, err := vaultcrypto.EncodeMetadata(rawKey, state.Salt, state.EncryptionVersion, dir)
+		req, err := Codec{rawKey: rawKey, state: state}.FolderPush(dir)
 		if err != nil {
-			return fmt.Errorf("encode folder path %q: %w", dir, err)
+			return err
 		}
-
-		if err := sendPush(logger, conn, pushRequest{
-			Op:        "push",
-			Path:      encodedPath,
-			Extension: "",
-			Hash:      "",
-			CTime:     0,
-			MTime:     0,
-			Folder:    true,
-			Deleted:   false,
-		}, nil); err != nil {
+		if err := sendPush(logger, conn, req, nil); err != nil {
 			return fmt.Errorf("create remote folder %q: %w", dir, err)
 		}
 
@@ -1080,17 +902,8 @@ func putSingleFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, sta
 		return nil
 	}
 
-	encodedPath, err := vaultcrypto.EncodeMetadata(rawKey, state.Salt, state.EncryptionVersion, upload.Path)
-	if err != nil {
-		return fmt.Errorf("encode file path %q: %w", upload.Path, err)
-	}
-
-	encodedHash, err := vaultcrypto.EncodeMetadata(rawKey, state.Salt, state.EncryptionVersion, hashHex)
-	if err != nil {
-		return fmt.Errorf("encode file hash %q: %w", upload.Path, err)
-	}
-
-	encryptedBody, err := vaultcrypto.EncodeFileBody(rawKey, state.EncryptionVersion, upload.Body)
+	codec := Codec{rawKey: rawKey, state: state}
+	encryptedBody, err := codec.EncryptBody(upload.Body)
 	if err != nil {
 		return fmt.Errorf("encrypt file body %q: %w", upload.Path, err)
 	}
@@ -1100,32 +913,18 @@ func putSingleFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, sta
 		ctime = existing.CTime
 	}
 
-	extension := strings.TrimPrefix(path.Ext(upload.Path), ".")
-	const pieceSize = 2 * 1024 * 1024
-	pieces := 0
-	if len(encryptedBody) > 0 {
-		pieces = (len(encryptedBody) + pieceSize - 1) / pieceSize
+	req, err := codec.FilePush(upload.Path, hashHex, len(encryptedBody), ctime, upload.MTime)
+	if err != nil {
+		return err
 	}
-
-	if err := sendPush(logger, conn, pushRequest{
-		Op:        "push",
-		Path:      encodedPath,
-		Extension: extension,
-		Hash:      encodedHash,
-		CTime:     ctime,
-		MTime:     upload.MTime,
-		Folder:    false,
-		Deleted:   false,
-		Size:      ptrInt64(int64(len(encryptedBody))),
-		Pieces:    ptrInt(pieces),
-	}, encryptedBody); err != nil {
+	if err := sendPush(logger, conn, req, encryptedBody); err != nil {
 		return fmt.Errorf("upload %q: %w", upload.Path, err)
 	}
 
 	entriesByPath[upload.Path] = Entry{
 		Path:   upload.Path,
 		Size:   int64(len(upload.Body)),
-		Pieces: pieces,
+		Pieces: *req.Pieces,
 		Hash:   hashHex,
 		CTime:  ctime,
 		MTime:  upload.MTime,
@@ -1136,7 +935,7 @@ func putSingleFile(logger *slog.Logger, conn *websocket.Conn, rawKey []byte, sta
 	return nil
 }
 
-func sendPush(logger *slog.Logger, conn *websocket.Conn, req pushRequest, encryptedBody []byte) error {
+func sendPush(logger *slog.Logger, conn *websocket.Conn, req PushRequest, encryptedBody []byte) error {
 	if err := writeJSONMessage(logger, conn, req); err != nil {
 		return err
 	}
@@ -1146,23 +945,16 @@ func sendPush(logger *slog.Logger, conn *websocket.Conn, req pushRequest, encryp
 		return err
 	}
 
-	var response serverMessage
-	if err := json.Unmarshal(responseBody, &response); err != nil {
-		return fmt.Errorf("decode push response: %w", err)
-	}
-	if response.Res == "ok" {
-		return nil
-	}
-	if text := websocketErrorText(responseBody, response); text != "" {
-		return errors.New(text)
+	done, err := CheckPushReply(responseBody)
+	if done || err != nil {
+		return err
 	}
 	if len(encryptedBody) == 0 {
-		return fmt.Errorf("unexpected push response %q for metadata-only operation", strings.TrimSpace(response.Res))
+		return fmt.Errorf("unexpected push response %.200s for metadata-only operation", strings.TrimSpace(string(responseBody)))
 	}
 
-	const pieceSize = 2 * 1024 * 1024
-	for start := 0; start < len(encryptedBody); start += pieceSize {
-		end := start + pieceSize
+	for start := 0; start < len(encryptedBody); start += PieceSize {
+		end := start + PieceSize
 		if end > len(encryptedBody) {
 			end = len(encryptedBody)
 		}
@@ -1178,67 +970,12 @@ func sendPush(logger *slog.Logger, conn *websocket.Conn, req pushRequest, encryp
 			return err
 		}
 
-		if err := checkChunkAck(ackBody); err != nil {
+		if err := CheckPieceReply(ackBody); err != nil {
 			return err
 		}
 	}
 
 	return nil
-}
-
-// checkChunkAck accepts only the one reply known to mean that the server took
-// an upload piece. Anything else counts as a failed upload: reporting a stored
-// file as failed is recoverable, reporting a rejected one as stored is not.
-func checkChunkAck(body []byte) error {
-	var ack serverMessage
-	if err := json.Unmarshal(body, &ack); err != nil {
-		return fmt.Errorf("decode push chunk response: %w", err)
-	}
-	if ack.Res == "ok" && ack.Err == "" && ack.Status != "err" {
-		return nil
-	}
-	if text := websocketErrorText(body, ack); text != "" {
-		return errors.New(text)
-	}
-	return fmt.Errorf("unexpected reply to an upload piece, the upload may not be stored: %.200s", strings.TrimSpace(string(body)))
-}
-
-func ptrInt(value int) *int {
-	return &value
-}
-
-func ptrInt64(value int64) *int64 {
-	return &value
-}
-
-func websocketErrorText(body []byte, response serverMessage) string {
-	if text := strings.TrimSpace(response.Err); text != "" {
-		return text
-	}
-	if response.Status == "err" || response.Res == "err" {
-		if text := strings.TrimSpace(response.Msg); text != "" {
-			return text
-		}
-		return "request failed"
-	}
-
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return ""
-	}
-
-	for _, key := range []string{"err", "error", "message", "msg"} {
-		value, ok := raw[key]
-		if !ok {
-			continue
-		}
-		var text string
-		if err := json.Unmarshal(value, &text); err == nil && strings.TrimSpace(text) != "" {
-			return strings.TrimSpace(text)
-		}
-	}
-
-	return ""
 }
 
 func isRemoteNotFoundError(err error) bool {

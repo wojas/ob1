@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
 	"github.com/wojas/ob1/internal/obsidianapi"
 	"github.com/wojas/ob1/internal/vaultcrypto"
 	"github.com/wojas/ob1/internal/vaultstore"
@@ -204,7 +205,7 @@ func TestVerifyBody(t *testing.T) {
 		{"no hash, unexpected body", Entry{}, "body", false},
 	}
 	for _, tc := range tests {
-		if err := verifyBody(tc.entry, []byte(tc.body)); (err == nil) != tc.ok {
+		if err := VerifyBody(tc.entry, []byte(tc.body)); (err == nil) != tc.ok {
 			t.Errorf("%s: err=%v", tc.name, err)
 		}
 	}
