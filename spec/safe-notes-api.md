@@ -1004,6 +1004,8 @@ them. It is a second front of the same functions, not of the REST API:
   first byte (`409` or `503`). If one is wrong later, the archive ends within a file, because GNU tar takes one
   that ends between two files for complete. The command does not use a pipe, whose status
   is that of `tar`: some versions accept an empty archive.
+- An archive is refused with the names of one pair if two paths, or a file and a folder of another
+  file, are equal after Unicode normalization and case folding. `separate` gives them different local names.
 - A file that the index has without a copy in the mirror gets `503`, from the tool and from the URL.
   The error names up to ten of these files, and `retry_after_seconds` is when the last of them is tried again.
 - An upload is a `PUT` that goes through the same function as `PUT /api/notes`. The write

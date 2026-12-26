@@ -150,6 +150,8 @@ shell. An agent in a sandbox without network can use all other tools, but not th
   unpacks it to `notes-copy`. The list of files stays as it was in the call, and each has the version of
   the moment of the download. At most 1000 files and 256 MiB: for more, the tool says how much it is.
   With `separate`, there is a URL and a command for each file instead, for at most 20.
+  Two files whose paths only differ in letter case or in the Unicode form of a letter cannot be in one
+  archive, because one would replace the other on many systems. `separate` stores each under a name of its own.
 - **Upload**: one file for each URL, of at most 64 MiB, and not empty. The checks are those of all other
   changes. The URL works for one upload that was stored, or whose outcome is not known. After a
   refusal, which changes nothing, it can be used again.

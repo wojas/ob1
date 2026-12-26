@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"golang.org/x/text/unicode/norm"
 
 	"github.com/wojas/ob1/internal/syncengine"
 )
@@ -275,7 +274,7 @@ func localNames(files []EntryDTO) []string {
 		seen := map[string]bool{}
 		for i := range files {
 			names[i] = name(i)
-			seen[strings.ToLower(norm.NFC.String(names[i]))] = true
+			seen[syncengine.NameKey(names[i])] = true
 		}
 		if len(seen) == len(files) {
 			return names
@@ -288,6 +287,31 @@ func localNames(files []EntryDTO) []string {
 	return names
 }
 
+// checkNames refuses files that would replace each other when an archive with all of them is
+// unpacked on a system that ignores letter case or the Unicode form of names.
+func checkNames(files []EntryDTO) error {
+	seen := make(map[string]string, len(files))
+	refuse := func(first string, second string) error {
+		return errHTTP(http.StatusConflict, fmt.Sprintf("one archive cannot have both %q and %q", first, second), "No URL was made. Their names only differ in letter case or in the Unicode form of a letter, so on many systems one would replace the other when the archive is unpacked. Use separate, for at most "+fmt.Sprint(maxSeparate)+" files, which stores each under a name of its own. Or select fewer files, so that these two are not in the same archive.")
+	}
+	for _, file := range files {
+		key := syncengine.NameKey(file.Path)
+		if other, there := seen[key]; there {
+			return refuse(other, file.Path)
+		}
+		seen[key] = file.Path
+	}
+	// A file can also be in the way of a folder.
+	for _, file := range files {
+		for folder := path.Dir(file.Path); folder != "."; folder = path.Dir(folder) {
+			if other, there := seen[syncengine.NameKey(folder)]; there {
+				return refuse(other, file.Path)
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) archiveURL(ctx context.Context, files []EntryDTO) (answer, error) {
 	var size int64
 	paths := make([]string, len(files))
@@ -297,6 +321,9 @@ func (s *Server) archiveURL(ctx context.Context, files []EntryDTO) (answer, erro
 	}
 	if len(files) > s.transfers.maxFiles || size > s.transfers.maxBytes {
 		return answer{}, errHTTP(http.StatusRequestEntityTooLarge, fmt.Sprintf("too much for one archive: %d files with %d bytes match, and at most %d files with %d bytes are possible", len(files), size, s.transfers.maxFiles, s.transfers.maxBytes), "No URL was made. Choose less with folder, glob or paths, and make several calls if you need all of it.")
+	}
+	if err := checkNames(files); err != nil {
+		return answer{}, err
 	}
 	urls, err := s.issueURLs(ctx, &ticket{paths: paths, name: "notes-copy.tar"})
 	if err != nil {

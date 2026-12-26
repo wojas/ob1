@@ -1096,6 +1096,54 @@ func TestSeparateDownloads(t *testing.T) {
 	}
 }
 
+// Whatever the system of the test does with such names, an archive with both is refused.
+func TestArchiveWithNamesThatAreEqualElsewhere(t *testing.T) {
+	const nfc, nfd = "u/caf\u00e9.pdf", "u/cafe\u0301.pdf"
+	files := map[string][]byte{"c/Note.pdf": []byte("1"), "c/note.pdf": []byte("2"), "c/x.pdf": []byte("3"), nfc: []byte("4"), nfd: []byte("5"),
+		"d/A/x.pdf": []byte("6"), "d/a/y.pdf": []byte("7"), "e/Plan": []byte("8"), "e/plan/z.pdf": []byte("9")}
+	h := newTransferHarness(t, files)
+	for folder, pair := range map[string][]string{"c": {"c/Note.pdf", "c/note.pdf"}, "u": {nfc, nfd}, "e": {"e/Plan", "e/plan/z.pdf"}} {
+		h.c.refused("get_download_url", args{"folder": folder}, `"`+pair[0]+`"`, `"`+pair[1]+`"`, "one archive cannot have both", "No URL was made", "separate", "fewer files")
+		h.c.refused("get_download_url", args{"paths": pair}, "one archive cannot have both")
+	}
+	h.c.refused("get_download_url", args{"folder": "/"}, "one archive cannot have both")
+	if len(h.server.transfers.tickets) != 0 {
+		t.Fatal("a refused call has issued a URL")
+	}
+	// Folders with such names are no problem, and neither is one file of a pair.
+	for _, in := range []args{{"folder": "d"}, {"paths": []string{nfd, "c/note.pdf", "c/x.pdf"}}} {
+		contents, _ := readArchive(t, h.do(http.MethodGet, h.download(in).url, nil).body)
+		if len(contents) < 2 {
+			t.Errorf("%v: %q", in, contents)
+		}
+		for name, body := range contents {
+			if body != string(files[name]) {
+				t.Errorf("%s is %q", name, body)
+			}
+		}
+	}
+
+	// separate has all of them, as the refusal says.
+	requireCurl(t)
+	for _, folder := range []string{"c", "u", "e"} {
+		dir, want := t.TempDir(), map[string]bool{}
+		list, _ := h.download(args{"folder": folder, "separate": true}).fields["files"].([]any)
+		for _, item := range list {
+			fields := item.(map[string]any)
+			want[string(files[fields["path"].(string)])] = true
+			if out, err := h.sh(dir, fields["command"].(string)); err != nil || out != "" {
+				t.Fatalf("%v: %v %s", fields, err, out)
+			}
+		}
+		for _, body := range readFolder(t, dir) {
+			delete(want, body)
+		}
+		if len(list) < 2 || len(want) != 0 {
+			t.Errorf("%s: %d files, missing %v", folder, len(list), want)
+		}
+	}
+}
+
 func TestLocalNames(t *testing.T) {
 	for _, tc := range [][2]string{
 		{"a/x.jpg b/y.jpg", "x.jpg y.jpg"},
