@@ -32,6 +32,7 @@ type findInput struct {
 	Regexp string `json:"regexp,omitempty" jsonschema:"Go regular expression for the path, ignoring letter case"`
 	Folder string `json:"folder,omitempty"`
 	Glob   string `json:"glob,omitempty" jsonschema:"such as *.pdf or photos/**"`
+	Sizes  bool   `json:"sizes,omitempty" jsonschema:"show the size of .md files too"`
 }
 
 type searchInput struct {
@@ -119,7 +120,7 @@ func (m *Manager) toolFind(_ context.Context, in findInput) (answer, error) {
 	for _, entry := range entries {
 		if entry.Type == "folder" {
 			entry.Path += "/"
-		} else if !strings.EqualFold(path.Ext(entry.Path), ".md") {
+		} else if in.Sizes || !strings.EqualFold(path.Ext(entry.Path), ".md") {
 			entry.Path += "  " + shortSize(entry.Size)
 		}
 		lines = append(lines, entry.Path)

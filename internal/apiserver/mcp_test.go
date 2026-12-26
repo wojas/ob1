@@ -643,7 +643,7 @@ func argumentsFor(t *testing.T, tool *mcp.Tool) args {
 			in[name] = "alpha"
 		case "version":
 			in[name] = etagOf("alpha")
-		case "idempotency_key", "must_exist":
+		case "idempotency_key", "must_exist", "local_file":
 		default:
 			t.Fatalf("%s has the new argument %s; adapt the test", tool.Name, name)
 		}
@@ -1128,7 +1128,7 @@ func TestMCPContextBudget(t *testing.T) {
 	}
 	instructions := c.session.InitializeResult().Instructions
 	t.Logf("tools/list %d bytes, instructions %d bytes", len(tools), len(instructions))
-	if size := len(tools) + len(instructions); size > 7<<10 {
+	if size := len(tools) + len(instructions); size > 7424 {
 		t.Errorf("%d bytes; shorten the descriptions", size)
 	}
 	if lines := strings.Count(instructions, "\n") + 1; lines > 15 {

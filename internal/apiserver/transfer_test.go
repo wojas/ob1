@@ -1336,6 +1336,9 @@ func TestFindNotesShowsWhatCanBeDownloaded(t *testing.T) {
 	if got := c.ok("find_notes", args{"regexp": "cat", "glob": "*.jpg"}); got != "photos/cat.JPG  1.2 MB" {
 		t.Fatalf("%s", got)
 	}
+	if got := c.ok("find_notes", args{"folder": "photos", "sizes": true}); got != "photos/2026/\nphotos/2026/dog.jpg  999 B\nphotos/cat.JPG  1.2 MB\nphotos/list.md  6 B" {
+		t.Fatalf("%s", got)
+	}
 	c.refused("find_notes", args{"glob": "{a"}, "invalid glob")
 }
 
