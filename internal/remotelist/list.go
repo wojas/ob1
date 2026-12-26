@@ -270,7 +270,7 @@ func dialAndInit(ctx context.Context, logger *slog.Logger, token string, state v
 		return nil, nil, err
 	}
 
-	if err := awaitInitOK(logger, conn); err != nil {
+	if err := awaitInitOK(logger, conn, codec, token); err != nil {
 		conn.Close()
 		return nil, nil, err
 	}
@@ -381,7 +381,7 @@ func applySnapshotMessage(rawKey []byte, state vaultstore.VaultState, entriesByU
 	}
 }
 
-func awaitInitOK(logger *slog.Logger, conn *websocket.Conn) error {
+func awaitInitOK(logger *slog.Logger, conn *websocket.Conn, codec Codec, token string) error {
 	for {
 		payload, err := readJSONMessage(logger, conn)
 		if err != nil {
@@ -397,14 +397,7 @@ func awaitInitOK(logger *slog.Logger, conn *websocket.Conn) error {
 			continue
 		}
 
-		if text := explicitError(payload); text != "" {
-			return errors.New(text)
-		}
-		if msg.Res == "ok" {
-			return nil
-		}
-
-		return fmt.Errorf("unexpected websocket init response: %s", strings.TrimSpace(string(payload)))
+		return codec.CheckInitReply(token, payload)
 	}
 }
 

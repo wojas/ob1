@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -161,7 +160,6 @@ func (s *session) init(version int64, initial bool) error {
 		}
 		var reply struct {
 			Op         string `json:"op"`
-			Res        string `json:"res"`
 			PerFileMax *int64 `json:"perFileMax"`
 		}
 		if err := json.Unmarshal(data, &reply); err != nil {
@@ -170,11 +168,13 @@ func (s *session) init(version int64, initial bool) error {
 		if reply.Op == "pong" {
 			continue
 		}
-		if done, err := remotelist.CheckPushReply(data); err != nil {
-			// The official client takes every error here for a failed login.
-			return &refusedError{text: err.Error(), auth: true}
-		} else if !done {
-			return fmt.Errorf("unexpected init reply: %.200s", strings.TrimSpace(string(data)))
+		if err := s.codec.CheckInitReply(s.cfg.Token, data); err != nil {
+			var refused *remotelist.RefusedError
+			if errors.As(err, &refused) {
+				// The official client takes every error here for a failed login.
+				return &refusedError{text: refused.Text, auth: true}
+			}
+			return err
 		}
 		if reply.PerFileMax != nil && *reply.PerFileMax > 0 {
 			s.fileMax = *reply.PerFileMax

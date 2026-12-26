@@ -205,3 +205,25 @@ func TestApplySnapshotMessageGivesEmptyFilesAHash(t *testing.T) {
 		}
 	}
 }
+
+func TestInitErrorsHaveNoCredentials(t *testing.T) {
+	const token, keyHash = "secret-token", "secrethash"
+	codec := Codec{state: vaultstore.VaultState{KeyHash: keyHash}}
+	for reply, want := range map[string]string{
+		`{"res":"ok","perFileMax":5}`:                                      "",
+		`{"err":"unknown token secret-token"}`:                             "unknown token [redacted]",
+		`{"res":"ok","error":{"token":"secret-token"}}`:                    `{"token":"[redacted]"}`,
+		`{"res":"err","msg":"no vault for secrethash"}`:                    "no vault for [redacted]",
+		`{"op":"init","token":"secret-token","keyhash":"secrethash"}`:      "unexpected reply to init: a JSON object with the fields [keyhash, op=init, token]",
+		`{"res":"secrethash","status":"later","secret-token":1,"list":[]}`: "unexpected reply to init: a JSON object with the fields [list, res=[redacted], (another name), status=later]",
+		`["secret-token"]`: "unexpected reply to init: 16 bytes that are not a JSON object",
+	} {
+		got := ""
+		if err := codec.CheckInitReply(token, []byte(reply)); err != nil {
+			got = err.Error()
+		}
+		if got != want {
+			t.Errorf("reply %s: %q, want %q", reply, got, want)
+		}
+	}
+}

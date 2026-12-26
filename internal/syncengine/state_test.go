@@ -124,6 +124,28 @@ func TestRefusedConnectionStates(t *testing.T) {
 	}
 }
 
+// The server can repeat what it got, and errors end up in logs and in the status.
+func TestInitReplyWithCredentials(t *testing.T) {
+	server := newServer(t, nil)
+	keyHash := server.VaultState("").KeyHash
+	for _, reply := range []string{
+		`{"op":"init","token":"` + server.Token() + `","keyhash":"` + keyHash + `"}`,
+		`{"err":"bad token ` + server.Token() + ` or key ` + keyHash + `"}`,
+	} {
+		server.SetHook(func(ev testserver.Event) testserver.Fault {
+			if ev.Op == "init" {
+				return testserver.Fault{Reply: reply}
+			}
+			return testserver.Fault{}
+		})
+		h := startHarness(t, server, nil)
+		h.eventually("it fails", func() bool { return h.engine.Status().LastError != "" })
+		if text := h.engine.Status().LastError; strings.Contains(text, server.Token()) || strings.Contains(text, keyHash) || !strings.Contains(text, "token") {
+			t.Fatalf("last error: %s", text)
+		}
+	}
+}
+
 func TestRefusedByHTTPStatus(t *testing.T) {
 	for status, auth := range map[int]bool{401: true, 403: true, 404: false, 429: false} {
 		web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))

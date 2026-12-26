@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/wojas/ob1/internal/vaultcrypto"
@@ -122,6 +125,50 @@ func (c Codec) Init(token string, version int64, initial bool) any {
 		Device:            c.state.DeviceName,
 		EncryptionVersion: c.state.EncryptionVersion,
 	}
+}
+
+// CheckInitReply reads the reply to Init. An error of the server is a RefusedError.
+// The server knows the credentials by now and could repeat them, so no error has
+// more of an unknown reply than its shape, or an error text without them.
+func (c Codec) CheckInitReply(token string, body []byte) error {
+	if ok, _ := isOK(body); ok {
+		return nil
+	}
+	hide := func(text string) string {
+		for _, secret := range []string{token, c.state.KeyHash} {
+			if secret != "" {
+				text = strings.ReplaceAll(text, secret, "[redacted]")
+			}
+		}
+		return text
+	}
+	if text := ErrorText(body); text != "" {
+		return &RefusedError{Text: hide(text)}
+	}
+	return errors.New("unexpected reply to init: " + hide(replyShape(body)))
+}
+
+var plainWord = regexp.MustCompile(`^[A-Za-z_]{1,20}$`)
+
+// replyShape describes a reply without repeating what could be a secret.
+func replyShape(body []byte) string {
+	var fields map[string]any
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return fmt.Sprintf("%d bytes that are not a JSON object", len(body))
+	}
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		word, _ := fields[name].(string)
+		switch {
+		case !plainWord.MatchString(name):
+			out = append(out, "(another name)")
+		case slices.Contains([]string{"op", "res", "status"}, name) && plainWord.MatchString(word):
+			out = append(out, name+"="+word)
+		default:
+			out = append(out, name)
+		}
+	}
+	return "a JSON object with the fields [" + strings.Join(out[:min(len(out), 10)], ", ") + "]"
 }
 
 // DecodePush decodes a push event. If only the hash cannot be read, the error
