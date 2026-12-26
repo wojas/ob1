@@ -127,6 +127,8 @@ works for 10 minutes and until a restart, and is never logged. At most 100 URLs 
             by paths or by folder with an optional glob, as a tar archive of at most 1000
             files and 256 MiB. With separate, a URL for each of at most 20 files. No ranges.
             If a file differs from what was announced, the connection is broken off.
+            A file that the server has not downloaded yet gives 503 and is named. An
+            archive cannot have two paths that only differ in letter case or Unicode form.
   upload    PUT of one file of at most 64 MiB, not empty. It creates the file, or replaces
             the version given to the tool, with the same checks as other changes, and works
             until one is stored or has an unknown outcome. Not with --read-only.

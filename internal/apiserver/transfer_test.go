@@ -301,6 +301,7 @@ func TestDownloadBeforeTheServerHasTheFile(t *testing.T) {
 	c := h.c
 	for path, wait := range map[string]string{"in/slow.pdf": "retry_after_seconds: 5", "in/failed.pdf": "retry_after_seconds: 3", "in/large.bin": "retry_after_seconds: 3"} {
 		c.refused("get_download_url", args{"paths": []string{path}}, "not available yet", `"`+path+`"`, "Try again later", "No URL was made", wait)
+		h.get(path).require(t, http.StatusServiceUnavailable) // the same over REST
 	}
 	c.refused("get_download_url", args{"paths": []string{"in/a.pdf", "in/slow.pdf"}}, `not downloaded it: "in/slow.pdf"`, "Try again later")
 	for _, separate := range []bool{false, true} {
@@ -854,7 +855,7 @@ func TestTransfersWithAWriteLimit(t *testing.T) {
 
 // Everything but a transfer needs the bearer token, also what is ever added.
 func TestOnlyTransfersNeedNoBearerToken(t *testing.T) {
-	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha")})
+	h := newTransferHarness(t, map[string][]byte{"a.md": []byte("alpha")})
 	var open []string
 	paths := []string{"/api/nothing", "/api/notes/a.md"}
 	for _, front := range fronts {
@@ -884,8 +885,19 @@ func TestOnlyTransfersNeedNoBearerToken(t *testing.T) {
 	}
 	// The other way round, the bearer token opens no transfer.
 	for _, path := range []string{"/transfer", "/transfer/", "/transfer/" + testAPIToken + "/a.md", "/", "/x"} {
-		h.request(http.MethodGet, path, nil, testAPIToken).require(t, http.StatusNotFound)
+		for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodPost, http.MethodDelete} {
+			for _, token := range []string{"", testAPIToken} {
+				h.request(method, path, strings.NewReader("x"), token).require(t, http.StatusNotFound)
+			}
+		}
 	}
+	// The token of a transfer opens only that transfer, which needs no other token.
+	url := h.download(args{"paths": []string{"a.md"}}).url
+	for _, path := range []string{mcpPath, "/api", "/api/notes/a.md"} {
+		h.request(http.MethodGet, path, nil, h.tokens[0]).require(t, http.StatusUnauthorized)
+	}
+	h.do(http.MethodGet, url, nil).require(t, http.StatusOK, "alpha")
+	h.requireContents(map[string]string{"a.md": "alpha"})
 }
 
 func TestTransferBase(t *testing.T) {
