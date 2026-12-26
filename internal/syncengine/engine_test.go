@@ -1,11 +1,13 @@
 package syncengine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -765,6 +767,41 @@ func TestObserver(t *testing.T) {
 		}
 		h.takeChanges(Change{Path: "B2.md", Deleted: true, Source: SourceSync}, Change{Path: "b.md", Source: SourceSync})
 	}
+}
+
+func TestLogsContainNoSecrets(t *testing.T) {
+	var logs lockedBuffer
+	h := newHarness(t, map[string]string{"a.md": "remote body"}, func(cfg *Config) {
+		cfg.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	})
+	h.put("b.md", "local body")
+	h.stop()
+	text := logs.String()
+	if !strings.Contains(text, "websocket send") || !strings.Contains(text, "[redacted]") {
+		t.Fatalf("the messages are not logged:\n%s", text)
+	}
+	for _, secret := range []string{h.cfg.Token, h.cfg.Vault.KeyHash, h.cfg.Vault.EncryptionKey, "remote body", "local body"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("the logs contain %q", secret)
+		}
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func TestOldEventsAreIgnored(t *testing.T) {
