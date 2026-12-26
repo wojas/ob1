@@ -58,7 +58,7 @@ stop in time, it is kept until the process ends.
 
 ## Authentication
 
-Every `/api` request requires:
+Every request requires:
 
 ```http
 Authorization: Bearer <token>
@@ -932,6 +932,40 @@ if the server does not send its own change back. The replaced version is reporte
 `overwrote`, and stays in the version history of the note in Obsidian. An append or edit is
 repeated on top of it if possible. Writes through the API itself are sent one by one
 and cannot overwrite each other.
+
+## MCP Server
+
+`/mcp` offers the same operations as tools of the Model Context Protocol. `doc/mcp.md` lists
+them. It is a second front of the same functions, not of the REST API:
+
+- Path rules, preconditions, the rules for empty texts, edits, keys and search parameters, and
+  the errors with their hints belong to the functions that both fronts call. A test compares
+  both for each operation. The handlers only read requests and write replies.
+- An error has the same words in both, except where these name parts of an HTTP request. For
+  that case, it has a second message or hint, next to the first one in the code. The text of a
+  tool never tells an agent to send an HTTP request.
+- The transport is Streamable HTTP without sessions, with JSON replies, so `GET` and `DELETE`
+  return `405`. There are no notifications, resources, prompts or requests to the client.
+- The token is checked first, as for `/api`. Before that, a request with an `Origin` header
+  whose host is not `localhost` or a loopback address gets `403`. The SDK refuses requests to
+  a loopback address with any other name in `Host`.
+- A refused call is a result with `isError`. Its text has the error, the hint, and the
+  additional fields of the REST reply, such as `retry_after_seconds`. Protocol errors are only
+  for calls of unknown tools and malformed messages.
+- When the reply would be `502` or `504`, the text begins with `OUTCOME UNKNOWN`, and says for
+  each tool how to find out.
+- While the state is not `live`, every result has one line with the state and the age of the
+  mirror. The results of changes, also refused ones, have the notice of rejected changes.
+  Calls that do not fit the schema of the tool are answered by the SDK, without either line.
+- With `--read-only`, changing tools are not registered, so a call is a protocol error. With
+  `--write-path`, their descriptions name the folders. The sync engine checks every write again.
+- `rename_note` has no `resume`. The engine remembers an interrupted rename, so the same call
+  completes it. After a restart, the hint says to delete the source if both have the same version.
+- Text with half of a surrogate pair, or that is not UTF-8, is refused, because decoding would
+  replace it.
+- Results are smaller than those of REST, because they fill the context of an agent: 200 paths,
+  48 KiB of matches, 2000 lines or 64 KiB of a note. Each says when it is not complete.
+- The list of tools and the instructions together stay below 6 KiB. A test checks that.
 
 ## Out Of Scope
 

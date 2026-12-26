@@ -39,7 +39,7 @@ ob1 pull --delete-unknown     # mirror remote deletions for non-hidden files
 ob1 put path/to/note.md       # upload specific files
 ob1 experimental mv note.md archive/note.md # experimental rename/move (see warning below)
 ob1 rm path/to/note.md        # remove remote + local copy (local backup by default)
-ob1 api --listen 127.0.0.1:27123 # run the safer local REST API for agents
+ob1 api --listen 127.0.0.1:27123 # run the safer local REST API and MCP server for agents
 ```
 
 Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that directory to your vault. All subsequent commands operate relative to this directory.
@@ -59,7 +59,7 @@ Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that
 | `get <file> [...]` | Download specific files. Skips files that are already up to date locally. Use `--merge` to merge text changes instead of overwriting. |
 | `pull` | Download all remote files. Use `--only-notes` to limit to `.md` files, `--merge` to merge text changes, and `--delete-unknown` to remove non-hidden local files that no longer exist remotely. Existing files are backed up before overwrite or deletion unless `--no-backup` is set. Local files are compared by hash, not only by size and time. |
 | `put <file> [...]` | Upload local files to the vault. Skips unchanged files. |
-| `api --listen <host:port>` | Run an authenticated local REST API for safer agent access to vault files. Requires an explicit listen address and binds only to loopback unless `--allow-non-loopback` is set. `--mirror <dir>` keeps the notes in a read-only folder that agents may read directly. |
+| `api --listen <host:port>` | Run an authenticated local REST API and MCP server for safer agent access to vault files. Requires an explicit listen address and binds only to loopback unless `--allow-non-loopback` is set. `--mirror <dir>` keeps the notes in a read-only folder that agents may read directly. |
 | `experimental` | Experimental commands with known sync bugs. Do not use on production data. |
 | `experimental mv <source> <destination>` | Move or rename a remote file and its local copy. Destination must include a filename (directory paths like `archive/` are rejected). If the local destination exists, it is backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
 | `rm <file> [...]` | Remove remote files from the vault and remove local copies. Local files are backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
@@ -87,7 +87,9 @@ and `.ob1/api-cache/`.
 ## Safe Notes API
 
 `ob1 api --listen 127.0.0.1:27123` starts a long-running local API intended for
-AI agents and other automation. Every request under `/api` requires:
+AI agents and other automation. It is also an MCP server, at `/mcp`: an agent that supports
+the Model Context Protocol gets tools such as `search_notes`, `read_note` and `edit_note`.
+`doc/mcp.md` has the list and says how to connect. Every request requires:
 
 ```http
 Authorization: Bearer <token>
@@ -186,6 +188,7 @@ Useful endpoints:
 
 | Endpoint | Description |
 |---|---|
+| `POST /mcp` | MCP server (Streamable HTTP), see `doc/mcp.md`. |
 | `GET /api` | Agent instructions with examples and constraints. |
 | `GET /api/status` | State of the synchronization and the mirror, as JSON. |
 | `GET /api/notes/<path>` | Return a file body with `ETag` and `X-Ob1-ETag`, or list a folder. |

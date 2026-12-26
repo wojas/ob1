@@ -1,6 +1,7 @@
 # ob1 Safe Notes API: guide for agents
 
 Read, search and change the notes of an Obsidian vault. The notes are real and valuable.
+Agents use the MCP tools, such as `read_note`. REST is for scripts and agents without MCP.
 Get the URL and the token from the operator or the environment. Never read or touch a
 `.ob1/` directory: it holds credentials. Start every script with this:
 
@@ -78,7 +79,7 @@ were not searched).
 
 ```sh
 api -G "$base/ripgrep" --data-urlencode 'q=TODO (urgent)' -d fixed=true -d path=projects --data-urlencode 'glob=!**/old/**'
-# Front matter with "status: done", wherever it is between the two --- lines:
+# Front matter with "status: done", anywhere between the --- lines:
 api -G "$base/ripgrep" -d multiline=true -d files_only=true --data-urlencode 'q=\A---\n([^-\n].*\n|-[^-\n].*\n)*status: *done'
 ```
 
@@ -91,13 +92,13 @@ api -G "$base/ripgrep" -d multiline=true -d files_only=true --data-urlencode 'q=
   the note.
 - Both work on the newest version and keep changes of others, so they need no ETag. The reply
   reports the rare exception as `overwrote`. Text files only.
-- Keys are remembered for a day, also across restarts. After a `409` for a repeated key, look for your
-  text first: the note was changed, deleted or renamed.
+- Keys are remembered for a day. After a `409` for a repeated key, look for your text first:
+  the note was changed, deleted or renamed.
 
 ## Replace, rename, delete
 
 These need the ETag of the version that you have read, in `If-Match`. Never take a new ETag
-without reading the new text. The JSON replies and listings have it as `etag`.
+without reading the new text. Replies in JSON have it as `etag`.
 
 ```sh
 path=$(jq -rn --arg p 'projects/My plan.md' '$p|@uri')   # percent-encoded
@@ -152,8 +153,7 @@ directly, but never change them.
 
 - Read there only while `mirror.readable` is `true`. It is `false` until all files have been
   downloaded, so a search there would miss notes. Files in `mirror.collisions` are never there.
-- The folder is read-only. After "permission denied", do not change the modes: send the change
-  through the API.
+- After "permission denied", do not change the modes: send the change through the API.
 - `X-Ob1-Rejected-Changes` in the headers, or `rejected_changes` in the JSON: files were changed
   there directly in the last 24 hours. `mirror.foreign_changes` in the status lists them. If
   they were yours, make them again through the API.
@@ -163,7 +163,7 @@ directly, but never change them.
 
 - `401`: ask the operator for the right token. `404`: look for the path with `GET /api/list`.
 - `413`: more than 64 MiB, or too large for the sync server. Nothing was sent.
-- `503` on a read: not downloaded yet. It does not mean that the file is missing. Do not write
-  it before a `GET` succeeds.
+- `503` on a read: not downloaded yet, which does not mean missing. Do not write the file
+  before a `GET` succeeds.
 - `500`: read the file before you try again, and tell the operator if it repeats.
 - `"mirror": "pending"` after a write: stored, but reads show it later. Do not send it again.

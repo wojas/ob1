@@ -37,11 +37,11 @@ func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "api --listen HOST:PORT",
-		Short: "Run the authenticated local Safe Notes REST API",
+		Short: "Run the authenticated local Safe Notes REST API and MCP server",
 		Long: strings.TrimSpace(`
-Run a local REST API for safer agent access to vault files.
+Run a local REST API and MCP server for safer agent access to vault files.
 
-Every /api request requires Authorization: Bearer <token>. The token is stored
+Every request requires Authorization: Bearer <token>. The token is stored
 in .ob1/api-auth.json and generated once when missing. Agents should receive
 the token from their operator or environment and must never read or modify
 .ob1/ state directly.
@@ -99,6 +99,19 @@ again on top of that change ("merged_with_concurrent_change": true), and if that
 possible, and for the others, the reply says in "overwrote" which version was replaced. That
 one stays in the version history in Obsidian. GET /api/status lists the last 20 cases.
 A DELETE has no reply body otherwise.
+
+The same address serves these operations as tools to agents that support the Model
+Context Protocol (MCP), at /mcp, always on. The transport is Streamable HTTP; there is
+no stdio transport. The token is the same, and so are all rules below. Tools:
+  find_notes, search_notes, read_note, notes_status
+  append_to_note, edit_note   no version needed
+  create_note                 never replaces a note
+  replace_note, rename_note   need the version that read_note returned
+  delete_note                 the same, or without a version for an empty folder
+Paths are given as in the vault, without encoding. With --read-only, the tools that
+change something do not exist. A request with an Origin header that is not from a
+loopback address gets 403, and so does one that arrives at a loopback address with
+another name in its Host header. doc/mcp.md in the repository says how to connect.
 
 The API answers as soon as it has checked the files of an earlier run, without
 waiting for the network. Before the first sync has delivered the list of files,
@@ -217,6 +230,7 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
   ob1 api --listen 127.0.0.1:27123 --read-only
   ob1 api --listen 127.0.0.1:27123 --write-path inbox --write-path projects/agent
   ob1 api --listen 127.0.0.1:27123 --mirror /data/notes-mirror --mirror-moved
+  claude mcp add --transport http ob1 http://127.0.0.1:27123/mcp --header "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN"
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api/status
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -G http://127.0.0.1:27123/api/ripgrep --data-urlencode 'q=status: *done' -d path=projects -d context=1

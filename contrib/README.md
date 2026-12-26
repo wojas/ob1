@@ -1,5 +1,9 @@
 # note: a command line for agents
 
+Agents that support MCP do not need this: `ob1 api` offers them the same as tools, see
+[`mcp.md`](../doc/mcp.md). [`agent-skill-mcp-example.md`](agent-skill-mcp-example.md) is a
+text for such an agent. `note` is for all others, and for scripts.
+
 `note` wraps the REST API of [`ob1 api`](../spec/safe-notes-api.md) in commands that an
 agent can use without thinking about ETags, retries and URL encoding:
 
