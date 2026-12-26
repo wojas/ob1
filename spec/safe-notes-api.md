@@ -197,6 +197,9 @@ downloads, uploads and deletes.
   within 15 minutes. After a missed deadline, or a reply that does
   not fit, the connection is closed and opened again. An idle connection is
   checked with a ping every 20 seconds.
+- The server closes a connection about 120 seconds after the last message that it got,
+  whatever it sends itself. So a ping is due 20 seconds after the last message that the API
+  has *sent*, also while changes of other devices come in or a long download runs.
 - Changes are applied per path to one state, and only if their `uid` is not older
   than what is known for that path. The mirror follows that state.
 - After a disconnect, the API resumes from its cursor. At startup, once a day, and

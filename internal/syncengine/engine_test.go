@@ -1557,3 +1557,46 @@ func TestSizesAreThoseOfTheFiles(t *testing.T) {
 	sizes(true)
 	h.requireEqual()
 }
+
+// The server closes a connection on which it gets no messages, whatever it sends.
+func TestKeepaliveDuringAStreamOfChanges(t *testing.T) {
+	const idle = 400 * time.Millisecond
+	server, err := testserver.New(testserver.Options{IdleClose: idle, InitialFiles: map[string][]byte{"a.md": []byte("a")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	h := startHarness(t, server, func(cfg *Config) { cfg.KeepaliveInterval = idle / 5 })
+	h.sync()
+	pulls := h.countOps("pull")
+	for started := time.Now(); time.Since(started) < 3*idle; time.Sleep(idle / 40) {
+		h.setRemote("a.md", "a") // a new version with the same contents needs no download
+	}
+	if pulls() != 0 {
+		t.Fatalf("%d downloads", pulls())
+	}
+	h.requireConnections(1)
+	h.requireEqual()
+}
+
+func TestKeepaliveDuringADownload(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	h := newHarness(t, map[string]string{"a.md": "old"}, func(cfg *Config) { cfg.KeepaliveInterval = interval })
+	pings := make(chan int, 1)
+	h.server.SetHook(on("pull", "a.md", testserver.Fault{MidPull: func() {
+		time.Sleep(10 * interval)
+		h.engine.mu.Lock()
+		s := h.engine.session
+		h.engine.mu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		pings <- len(s.pongs)
+	}}))
+	h.setRemote("a.md", "new")
+	if n := <-pings; n < 2 {
+		t.Fatalf("%d pings during the download", n)
+	}
+	h.sync()
+	h.requireEqual()
+	h.requireConnections(1)
+}

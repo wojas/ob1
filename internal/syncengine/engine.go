@@ -405,13 +405,17 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 		e.mu.Unlock()
 	}()
 
-	select {
-	case <-s.ready:
-	case <-s.done:
-		return s.cause()
-	}
-	keepalive := time.NewTicker(e.cfg.KeepaliveInterval)
+	keepalive := time.NewTimer(e.cfg.KeepaliveInterval)
 	defer keepalive.Stop()
+	for !isDone(s.ready) {
+		select {
+		case <-s.ready:
+		case <-s.done:
+			return s.cause()
+		case <-keepalive.C:
+			keepalive.Reset(s.keepAlive(ctx))
+		}
+	}
 	e.mu.Lock()
 	due := time.NewTimer(time.Until(e.lastFull.Add(e.cfg.FullSyncInterval)))
 	e.mu.Unlock()
@@ -421,11 +425,7 @@ func (e *Engine) connectOnce(ctx context.Context) error {
 		case <-s.done:
 			return s.cause()
 		case <-keepalive.C:
-			// A request in progress has a deadline of its own.
-			if s.quietFor() >= e.cfg.KeepaliveInterval/2 && s.tryAcquire() {
-				_ = s.ping(ctx)
-				s.release()
-			}
+			keepalive.Reset(s.keepAlive(ctx))
 		case <-due.C:
 			e.mu.Lock()
 			e.resyncLocked("scheduled")

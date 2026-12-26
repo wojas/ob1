@@ -40,7 +40,7 @@ type Config struct {
 	WriteWait       time.Duration // how long a write waits for its turn (1 min)
 	CloseGrace      time.Duration // how long Close lets a write continue (5 s)
 
-	KeepaliveInterval time.Duration // look this often if a ping is needed (20 s)
+	KeepaliveInterval time.Duration // send a ping if nothing was sent for so long (20 s)
 	IdleTimeout       time.Duration // give up a connection after this much silence (5 min)
 	RetryMin          time.Duration // first wait before connecting again (2 s)
 	RetryMax          time.Duration // the wait doubles up to this (1 min)

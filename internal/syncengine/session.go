@@ -46,7 +46,9 @@ type session struct {
 	err   error // why it ended
 	cur   *request
 	pongs []chan struct{} // one per ping without an answer, closed in order by the pongs
-	heard time.Time       // when the last frame arrived
+
+	writeMu sync.Mutex // held while a message is sent
+	sent    time.Time  // when the last one was, with mu held
 
 	// The replay after connecting. Only used by the reader, with Engine.mu held.
 	listing    map[string]remotelist.Push // full listing by path; nil for a resume
@@ -132,7 +134,7 @@ func connect(ctx context.Context, cfg *Config, logger *slog.Logger, version int6
 		token:   make(chan struct{}, 1),
 		ready:   make(chan struct{}),
 		done:    make(chan struct{}),
-		heard:   time.Now(),
+		sent:    time.Now(),
 	}
 	stop := context.AfterFunc(ctx, func() { s.close(ctx.Err()) })
 	go func() {
@@ -288,9 +290,6 @@ func (s *session) read(timeout time.Duration) (data []byte, binary bool, err err
 	if err != nil {
 		return nil, false, fmt.Errorf("read websocket message: %w", err)
 	}
-	s.mu.Lock()
-	s.heard = time.Now()
-	s.mu.Unlock()
 	binary = kind == websocket.BinaryMessage
 	if !binary && s.debug() {
 		s.logger.Debug("websocket recv", "payload", logutil.RedactJSON(data))
@@ -332,11 +331,10 @@ func (s *session) release() {
 // every event it sent before is then handled. If ctx ends first, the connection
 // stays usable: the pong that is still to come does not count for a later ping.
 func (s *session) ping(ctx context.Context) error {
-	pong := make(chan struct{})
-	s.mu.Lock()
-	s.pongs = append(s.pongs, pong)
-	s.mu.Unlock()
-	if err := s.sendText(map[string]string{"op": "ping"}); err != nil {
+	s.writeMu.Lock()
+	pong, err := s.pingLocked()
+	s.writeMu.Unlock()
+	if err != nil {
 		return err
 	}
 	timer := time.NewTimer(s.cfg.PingTimeout)
@@ -351,6 +349,35 @@ func (s *session) ping(ctx context.Context) error {
 	case <-timer.C:
 		return s.timedOut("ping", s.cfg.PingTimeout)
 	}
+}
+
+// pingLocked sends a ping. The result is closed by its pong. The caller holds writeMu,
+// so that the pings are in pongs in the order in which they are sent.
+func (s *session) pingLocked() (<-chan struct{}, error) {
+	pong := make(chan struct{})
+	s.mu.Lock()
+	s.pongs = append(s.pongs, pong)
+	s.mu.Unlock()
+	return pong, s.sendTextLocked(map[string]string{"op": "ping"})
+}
+
+// keepAlive sends a ping if nothing was sent for KeepaliveInterval, and returns when
+// to call it again. The server only looks at what it receives, so a connection on which
+// it sends one change after the other, or a long download, needs that too. While the
+// connection is in use, or still replaying, nothing waits for the pong: what is going on
+// has deadlines of its own.
+func (s *session) keepAlive(ctx context.Context) time.Duration {
+	interval := s.cfg.KeepaliveInterval
+	if s.unsentFor() >= interval {
+		if isDone(s.ready) && s.tryAcquire() {
+			_ = s.ping(ctx)
+			s.release()
+		} else if s.writeMu.TryLock() {
+			_, _ = s.pingLocked()
+			s.writeMu.Unlock()
+		}
+	}
+	return max(interval-s.unsentFor(), interval/10)
 }
 
 // pull downloads the encrypted body of a revision. Unless the error is a
@@ -487,6 +514,12 @@ func (s *session) receive(r *request, what string, timeout time.Duration) (frame
 }
 
 func (s *session) sendText(message any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.sendTextLocked(message)
+}
+
+func (s *session) sendTextLocked(message any) error {
 	body, err := json.Marshal(message)
 	if err != nil {
 		return fmt.Errorf("encode websocket message: %w", err)
@@ -494,10 +527,16 @@ func (s *session) sendText(message any) error {
 	if s.debug() {
 		s.logger.Debug("websocket send", "payload", logutil.RedactJSON(body))
 	}
-	return s.send(websocket.TextMessage, body, s.cfg.RequestTimeout)
+	return s.sendLocked(websocket.TextMessage, body, s.cfg.RequestTimeout)
 }
 
 func (s *session) send(kind int, body []byte, timeout time.Duration) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.sendLocked(kind, body, timeout)
+}
+
+func (s *session) sendLocked(kind int, body []byte, timeout time.Duration) error {
 	err := s.ws.SetWriteDeadline(time.Now().Add(timeout))
 	if err == nil {
 		err = s.ws.WriteMessage(kind, body)
@@ -505,6 +544,9 @@ func (s *session) send(kind int, body []byte, timeout time.Duration) error {
 	if err != nil {
 		return s.failNow(fmt.Errorf("send websocket message: %w", err))
 	}
+	s.mu.Lock()
+	s.sent = time.Now()
+	s.mu.Unlock()
 	return nil
 }
 
@@ -562,10 +604,10 @@ func (s *session) cause() error {
 	return s.err
 }
 
-func (s *session) quietFor() time.Duration {
+func (s *session) unsentFor() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return time.Since(s.heard)
+	return time.Since(s.sent)
 }
 
 func (s *session) debug() bool {

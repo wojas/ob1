@@ -188,10 +188,12 @@ documentation and observed traffic.
   and then every 20, and is closed without a status about 120 seconds after the last
   message, although the websocket pongs were sent. Only messages such as `{"op":"ping"}`
   keep it open.
-- Consequence for the API: it sends a ping only if it has *received* nothing for 10
-  seconds. If other devices keep sending changes for two minutes, and the API has nothing
-  to download or upload, the server closes the connection and the API has to connect again.
-- Still open: token rejection, and limits on rate and connections.
+- Consequence for the API: it sends a ping if it has *sent* nothing for 20 seconds, whatever
+  it receives. That includes the time of a long listing or download, during which it does
+  not wait for the pong.
+- Still open: token rejection, limits on rate and connections, and whether the server reads
+  a ping while it sends a long listing or download. If not, one that takes longer than 120
+  seconds could still be cut off.
 
 8. Upload limit
 - Context: the official client compares `perFileMax` with the size of the plain
