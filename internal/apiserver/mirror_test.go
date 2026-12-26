@@ -191,6 +191,58 @@ func TestMirrorIsReadableOnceItIsComplete(t *testing.T) {
 	}
 }
 
+func TestMirrorIsNotReadableUntilALostFileIsBack(t *testing.T) {
+	for name, whileRunning := range map[string]bool{"while stopped": false, "while running": true} {
+		t.Run(name, func(t *testing.T) {
+			h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "b.md": []byte("beta")})
+			h.stop()
+			h.root = t.TempDir()
+			dir := filepath.Join(t.TempDir(), "mirror")
+			h.configure = func(cfg *syncengine.Config) { cfg.MirrorDir, cfg.ScanInterval = dir, 20*time.Millisecond }
+			requireNoError(t, h.startOffline())
+			waitFor(t, testTimeout, func() bool { return h.status().Mirror.Readable })
+			h.remote.SetHook(refuseConnections)
+			h.remote.DropConnections()
+			h.waitForState(syncengine.StateOffline)
+
+			remove := func() {
+				requireNoError(t, os.Chmod(dir, 0o755))
+				requireNoError(t, os.Remove(filepath.Join(dir, "b.md")))
+			}
+			if whileRunning {
+				remove()
+				waitFor(t, testTimeout, func() bool { return !h.status().Mirror.Readable })
+			}
+			h.stop()
+			if !whileRunning {
+				remove()
+			}
+			for start := 1; start <= 3; start++ {
+				requireNoError(t, h.startOffline())
+				if h.status().Mirror.Readable {
+					t.Fatalf("readable without b.md at offline start %d", start)
+				}
+				h.stop()
+			}
+
+			h.remote.SetHook(nil)
+			requireNoError(t, h.startOffline())
+			waitFor(t, testTimeout, func() bool { return h.status().Mirror.Readable })
+			if body, err := os.ReadFile(filepath.Join(dir, "b.md")); err != nil || string(body) != "beta" {
+				t.Fatalf("b.md: %q, %v", body, err)
+			}
+
+			// That is not forgotten either.
+			h.remote.SetHook(refuseConnections)
+			h.stop()
+			requireNoError(t, h.startOffline())
+			if !h.status().Mirror.Readable {
+				t.Fatal("not readable after the repair")
+			}
+		})
+	}
+}
+
 func TestRejectedChangesAreInTheReplies(t *testing.T) {
 	const header, field = "X-Ob1-Rejected-Changes", `"rejected_changes"`
 	h := newAPIHarness(t, map[string][]byte{"a.md": []byte("alpha"), "b.md": []byte("beta"), "docs/c.md": []byte("c")})

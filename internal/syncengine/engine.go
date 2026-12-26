@@ -86,7 +86,7 @@ type Engine struct {
 	everSynced  bool
 	listed      bool // the vault contents are known, now or from an earlier run
 	complete    bool // the mirror has had everything at least once
-	filled      bool // the same, and no file was lost while the engine did not run
+	filled      bool // the same, and no file that was lost since then is still missing
 	offline     bool // the last attempt to connect, or the last connection, failed
 	refused     bool // the server did not accept the account token
 	exhausted   bool

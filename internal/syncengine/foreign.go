@@ -154,6 +154,9 @@ func (e *Engine) forget(ent *entry) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.state.setCopy(ent, localCopy{})
+	if ent.remote.isFile() {
+		e.filled = false
+	}
 	e.settleLocked(ent.path)
 	e.dirty = true
 }

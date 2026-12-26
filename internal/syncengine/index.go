@@ -27,6 +27,9 @@ type indexFile struct {
 	LastFullSync  time.Time `json:"last_full_sync"`
 	// Complete says that the first sync has come to its end.
 	Complete bool `json:"complete"`
+	// Filled says that no file was missing from the mirror that it once had. Without it,
+	// the entries tell; earlier versions did not write it.
+	Filled *bool `json:"filled,omitempty"`
 	// Clean says that this describes the mirror exactly, because the engine was
 	// closed after it.
 	Clean          bool            `json:"clean"`
@@ -62,7 +65,7 @@ type indexCopy struct {
 // against its hash; what is missing or damaged is downloaded again. It leaves
 // damaged files, and those that belong to no entry, for scan.
 func (e *Engine) loadIndex(index indexFile) error {
-	missing, invalid := 0, 0
+	missing, invalid, without := 0, 0, 0
 	for _, saved := range index.Entries {
 		if err := CheckPath(saved.Path); err != nil {
 			e.logger.Warn("skipping unsafe path in the index", "path", saved.Path, "error", err)
@@ -81,6 +84,9 @@ func (e *Engine) loadIndex(index indexFile) error {
 			saved.Mirror = &indexCopy{Hash: saved.Hash, Size: saved.Size, MTime: saved.MTime}
 		}
 		if saved.Folder || saved.Mirror == nil || saved.Mirror.Hash == "" {
+			if !saved.Folder {
+				without++
+			}
 			continue
 		}
 		if !saved.Mirror.Side && e.state.slots[ent.key] != "" {
@@ -101,7 +107,11 @@ func (e *Engine) loadIndex(index indexFile) error {
 	}
 	e.state.cursor = index.Version
 	e.complete = index.Complete || index.SchemaVersion == 1
-	e.filled = e.complete && missing == 0 && invalid == 0
+	filled := without == 0
+	if index.Filled != nil {
+		filled = *index.Filled
+	}
+	e.filled = e.complete && filled && missing == 0 && invalid == 0
 	e.listed = e.complete || index.Version != 0 || len(index.Entries) != 0
 	e.lastSync, e.savedSync, e.lastFull = index.LastSync, index.LastSync, index.LastFullSync
 	e.unclean = !index.Clean
@@ -158,6 +168,7 @@ func (e *Engine) saveIndex(clean bool) error {
 		return nil
 	}
 	e.dirty = false
+	filled := e.filled
 	index := indexFile{
 		SchemaVersion:  indexSchema,
 		Version:        e.state.cursor,
@@ -165,6 +176,7 @@ func (e *Engine) saveIndex(clean bool) error {
 		LastSync:       e.lastSync.UTC(),
 		LastFullSync:   e.lastFull.UTC(),
 		Complete:       e.complete,
+		Filled:         &filled,
 		Clean:          clean,
 		Foreign:        e.foreign,
 		ForeignCount:   e.foreignCount,

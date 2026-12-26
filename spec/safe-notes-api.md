@@ -449,7 +449,8 @@ entries; the counts are complete. `retry_at` and `error` are left out if there i
   is not the folder of the mirror any more.
 - `readable` is true with `--mirror`, once every file has been downloaded or was found to be
   unavailable, and unless there is a `mirror.error`. It stays true after a disconnect and a
-  restart. If files are missing from the mirror at a start, it is false until they are back.
+  restart. If files turn out to be missing from the mirror, at a start or later, it is false
+  until they are back, also after another restart without a connection.
   Agents must not touch `path` otherwise.
 - `search.available` is false if the API cannot find ripgrep, and `error` then says why.
 - `foreign_changes.count` is a total that survives restarts. `recent` has the last 20,
