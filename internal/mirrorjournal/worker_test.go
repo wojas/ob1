@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -11,8 +12,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +41,7 @@ type harness struct {
 	t       *testing.T
 	server  *testserver.Server
 	opts    Options
+	api     apiserver.Options
 	vault   string
 	manager *apiserver.Manager
 	worker  *Worker // nil while stopped
@@ -56,6 +60,7 @@ func newHarness(t *testing.T, files map[string]string, configure func(*Options))
 	}
 	t.Cleanup(server.Close)
 	dir := t.TempDir()
+	t.Cleanup(func() { makeWritable(dir) })
 	h := &harness{t: t, server: server, vault: filepath.Join(dir, "vault")}
 	if err := os.Mkdir(h.vault, 0o700); err != nil {
 		t.Fatal(err)
@@ -82,6 +87,16 @@ func newHarness(t *testing.T, files map[string]string, configure func(*Options))
 	return h
 }
 
+// makeWritable makes the folders in dir writable, which are read-only in a mirror.
+func makeWritable(dir string) {
+	_ = filepath.WalkDir(dir, func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			_ = os.Chmod(name, 0o700)
+		}
+		return nil
+	})
+}
+
 func (h *harness) start() {
 	h.t.Helper()
 	worker, err := New(h.opts)
@@ -92,7 +107,7 @@ func (h *harness) start() {
 		h.t.Fatal(err)
 	}
 	logger := slog.New(slog.DiscardHandler)
-	h.manager = apiserver.NewManager(h.vault, logger, h.server.Token(), h.server.VaultState("test"), apiserver.Options{})
+	h.manager = apiserver.NewManager(h.vault, logger, h.server.Token(), h.server.VaultState("test"), h.api)
 	h.manager.SetObserver(worker.Observe)
 	h.manager.SetJournalStatus(func() any { return worker.Status() })
 	if err := h.manager.Start(context.Background()); err != nil {
@@ -400,6 +415,7 @@ func TestUnavailableFileStaysInTheJournal(t *testing.T) {
 	h := newHarness(t, map[string]string{"a.md": "a", "b.md": "b"}, nil)
 	h.settled()
 	h.stop()
+	makeWritable(h.vault)
 	if err := os.Remove(filepath.Join(h.vault, ".ob1", "api-cache", "files", "a.md")); err != nil {
 		t.Fatal(err)
 	}
@@ -701,4 +717,123 @@ func TestOfflineStart(t *testing.T) {
 	if status := h.worker.Status(); !status.ReconcilePending || status.LastError != "" || status.Commit == "" {
 		t.Fatalf("%+v", status)
 	}
+}
+
+// The files and folders of the mirror are read-only, in both places.
+func TestReadOnlyMirror(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix modes")
+	}
+	for _, tc := range []struct {
+		name         string
+		file, folder fs.FileMode
+	}{
+		{"in .ob1", 0o400, 0o500},
+		{"--mirror", 0o444, 0o555},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, map[string]string{"dir/sub/a.md": "a", "b.md": "b"}, nil)
+			mirror := filepath.Join(h.vault, ".ob1", "api-cache", "files")
+			if tc.name == "--mirror" {
+				h.settled()
+				h.stop()
+				mirror = filepath.Join(filepath.Dir(h.vault), "mirror")
+				h.api.MirrorDir, h.api.MirrorMoved, h.opts.MirrorDir = mirror, true, mirror
+				h.start()
+			}
+			h.settled()
+			h.set("dir/sub/a.md", "a2")
+			h.set("dir/new.md", "n")
+			h.settled()
+			for name, want := range map[string]fs.FileMode{"dir": tc.folder, "dir/sub": tc.folder, "dir/sub/a.md": tc.file, "dir/new.md": tc.file} {
+				if info, err := os.Stat(filepath.Join(mirror, name)); err != nil || info.Mode().Perm() != want {
+					t.Errorf("%s: %v, %v, want mode %v", name, info, err, want)
+				}
+			}
+			h.stop()
+			h.start()
+			h.settled()
+			log := h.log()
+			if want := map[string]string{"dir/sub/a.md": "a2", "dir/new.md": "n", "b.md": "b"}; !maps.Equal(log[0].files, want) || !strings.HasPrefix(log[0].message, "sync: ") {
+				t.Fatalf("%q", log)
+			}
+		})
+	}
+}
+
+func TestEditAndFolderDelete(t *testing.T) {
+	h := newHarness(t, map[string]string{"dir/a.md": "one two", "b.md": "b"}, nil)
+	h.settled()
+	h.call(http.MethodPost, "/api/edit/dir/a.md", `{"old": "two", "new": "2"}`, "")
+	h.settled()
+	h.call(http.MethodDelete, "/api/notes/dir/a.md", "", "dir/a.md")
+	h.settled()
+	h.call(http.MethodDelete, "/api/notes/dir", "", "")
+	h.synced()
+	h.set("b.md", "b2")
+	h.settled()
+	// Git has no empty folders, so the deletion of one is not a commit.
+	h.expect(map[string]string{"b.md": "b2"}, "reconcile: 2 files\n\nupdate b.md\nupdate dir/a.md\n",
+		"api: update dir/a.md\n", "api: delete dir/a.md\n", "sync: update b.md\n")
+}
+
+// Another device changes a note just before the server stores a change of the API. An edit
+// is repaired, and the journal gets the result. A PUT replaces the other version, which is
+// never in the mirror, so the journal does not have it either. The hint of the API only
+// promises the version history in Obsidian.
+func TestConcurrentChange(t *testing.T) {
+	h := newHarness(t, map[string]string{"a.md": "first\nsecond\n"}, func(opts *Options) { opts.Debounce = 200 * time.Millisecond })
+	h.settled()
+	theirs := func(body string) {
+		var once sync.Once
+		h.server.SetHook(func(ev testserver.Event) testserver.Fault {
+			if ev.Path != "a.md" || ev.Op != "chunk" {
+				return testserver.Fault{}
+			}
+			return testserver.Fault{Before: func() { once.Do(func() { h.set("a.md", body) }) }}
+		})
+	}
+	theirs("their first\nsecond\n")
+	if reply := h.call(http.MethodPost, "/api/edit/a.md", `{"old": "second", "new": "mine"}`, ""); !strings.Contains(reply, `"merged_with_concurrent_change": true`) {
+		t.Fatal(reply)
+	}
+	h.settled()
+	if got := h.log()[0]; got.files["a.md"] != "their first\nmine\n" || got.message != "api: update a.md\n" {
+		t.Fatalf("%q", got)
+	}
+
+	theirs("replaced")
+	reply := h.call(http.MethodPut, "/api/notes/a.md", "mine", "a.md")
+	if !strings.Contains(reply, `"overwrote"`) || !strings.Contains(reply, "version history of the note in Obsidian") || strings.Contains(reply, "journal") {
+		t.Fatal(reply)
+	}
+	h.settled()
+	log := h.log()
+	if log[0].files["a.md"] != "mine" || log[0].message != "api: update a.md\n" {
+		t.Fatalf("%q", log)
+	}
+	for _, c := range log {
+		if c.files["a.md"] == "replaced" {
+			t.Fatalf("the journal has the replaced version: %q", log)
+		}
+	}
+}
+
+func TestReadOnlyAPI(t *testing.T) {
+	h := newHarness(t, map[string]string{"a.md": "a"}, nil)
+	h.settled()
+	h.stop()
+	var err error
+	if h.api.Writes, err = apiserver.NewWriteLimit(true, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	h.settled()
+	h.set("a.md", "a2")
+	h.settled()
+	reply := h.call(http.MethodGet, "/api/status", "", "")
+	if !strings.Contains(reply, `"writes": "none"`) || !strings.Contains(reply, `"commit": "`+h.worker.Status().Commit+`"`) {
+		t.Fatal(reply)
+	}
+	h.expect(map[string]string{"a.md": "a2"}, "reconcile: update a.md\n", "sync: update a.md\n")
 }

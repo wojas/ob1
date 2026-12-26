@@ -546,6 +546,10 @@ when and what to commit.
   of files comes from the engine and not from the mirror folder. So names are always those
   of the vault, files in the collision store are included, and a file that cannot be
   downloaded stays in the branch as it was.
+- A version of another device that a change of the API replaced (`overwrote`) was never in
+  the mirror, so the journal does not have it. The hints only name the version history in
+  Obsidian. After an automatic merge, the journal has the result.
+- The deletion of an empty folder is not a commit, because git has no empty folders.
 - Text is valid UTF-8 without NUL bytes, of at most 5 MiB (5,242,880 bytes). Other files
   are left out without `--git-all`, and removed from the branch if they were in it.
 - The first word of a commit message is `sync`, `api` or `reconcile`, or `api+sync` for a

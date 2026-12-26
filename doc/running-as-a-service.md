@@ -335,6 +335,8 @@ git --git-dir ~/vault/.ob1/journal.git show ob1/mini:path/to/note.md
   vault.
 - Only text files of at most 5 MiB are committed; `--git-all` adds the rest. That can make the
   repository several times as large as the vault.
+- The versions in `sync.overwrites` are not in the journal, because they were never in the
+  mirror. They are only in the version history in Obsidian.
 - Notes whose names differ only in letter case are all in the repository, but a checkout on
   macOS can only show one of them.
 - Files with a `.git` folder in their path are left out, because git cannot have them.
