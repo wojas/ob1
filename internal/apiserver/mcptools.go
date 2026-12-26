@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -24,6 +25,7 @@ const (
 	maxReadLines   = 2000     // from read_note, without limit
 	maxReadBytes   = 64 << 10 // from read_note
 	maxImageBytes  = 2 << 20  // from read_note
+	maxNoteBytes   = 8 << 20  // read_note loads all of a note, to be sure that it is the version it reports
 )
 
 type findInput struct {
@@ -171,7 +173,11 @@ func (m *Manager) toolRead(_ context.Context, in readInput) (answer, error) {
 	if err != nil {
 		return answer{}, err
 	}
-	file, err := m.ReadFile(vaultPath)
+	var kind, reason string // of a file that is not read
+	file, err := m.ReadFileIf(vaultPath, func(path string, size int64) bool {
+		kind, reason = notShown(path, size)
+		return reason == ""
+	})
 	if errors.Is(err, os.ErrNotExist) && m.isFolder(vaultPath) {
 		err = errHTTP(http.StatusConflict, "path is a folder", "find_notes with folder lists what is in it.")
 	}
@@ -179,14 +185,21 @@ func (m *Manager) toolRead(_ context.Context, in readInput) (answer, error) {
 		return answer{}, err
 	}
 	head := []string{"path: " + file.Path, "version: " + file.Hash}
+	size := fmt.Sprintf("size: %d bytes", file.Size)
+	if reason != "" {
+		if kind != "" {
+			head = append(head, "type: "+kind)
+		}
+		return answer{text: strings.Join(append(head, size, reason), "\n")}, nil
+	}
 	if kind, image := fileType(file.Body); kind != "" {
-		head = append(head, "type: "+kind, fmt.Sprintf("size: %d bytes", len(file.Body)))
+		head = append(head, "type: "+kind, size)
 		out := answer{}
 		switch {
 		case !image:
-			head = append(head, "This file is not text. Its content is not available through these tools.")
-		case len(file.Body) > maxImageBytes:
-			head = append(head, "This image is larger than 2 MiB. Its content is not available through these tools.")
+			head = append(head, notTextReason)
+		case len(file.Body) > maxImageBytes: // without the extension of one
+			head = append(head, bigImageReason)
 		default:
 			out.image = &mcp.ImageContent{Data: file.Body, MIMEType: kind}
 		}
@@ -217,6 +230,42 @@ func (m *Manager) toolRead(_ context.Context, in readInput) (answer, error) {
 	return answer{text: strings.Join(append(head, "text:", string(part.text)), "\n")}, nil
 }
 
+const (
+	notTextReason  = "This file is not text. Its content is not available through these tools."
+	bigImageReason = "This image is larger than 2 MiB. Its content is not available through these tools."
+)
+
+// mediaTypes has the types of the attachments that Obsidian knows, by extension.
+var mediaTypes = map[string]string{
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+	".avif": "image/avif", ".bmp": "image/bmp", ".pdf": "application/pdf",
+	".flac": "audio/flac", ".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav",
+	".3gp": "video/3gpp", ".mkv": "video/x-matroska", ".mov": "video/quicktime", ".mp4": "video/mp4", ".ogv": "video/ogg", ".webm": "video/webm",
+}
+
+// notShown decides from the name and the size of a file whether its content is not
+// returned in any case, so that it is not read. reason is empty if it has to be read.
+func notShown(vaultPath string, size int64) (kind string, reason string) {
+	kind = mediaTypes[strings.ToLower(path.Ext(vaultPath))]
+	switch {
+	case canShow(kind) && size > maxImageBytes:
+		return kind, bigImageReason
+	case kind != "" && !canShow(kind):
+		return kind, notTextReason
+	case size > maxNoteBytes:
+		return kind, fmt.Sprintf("This file is too large for this tool: it has %d bytes, the limit is %d. Nothing of it was read. If it is a note, search_notes finds lines in it. Do not use replace_note on it.", size, maxNoteBytes)
+	}
+	return kind, ""
+}
+
+func canShow(kind string) bool {
+	switch kind {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	}
+	return false
+}
+
 // fileType returns the media type of a file that is not text, or "", and whether it is an
 // image that can be shown. An image can be valid UTF-8, but then it has a NUL byte.
 func fileType(body []byte) (kind string, image bool) {
@@ -224,8 +273,7 @@ func fileType(body []byte) (kind string, image bool) {
 		return "", false
 	}
 	kind = http.DetectContentType(body)
-	switch kind {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
+	if canShow(kind) {
 		return kind, true
 	}
 	if utf8.Valid(body) {

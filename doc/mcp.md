@@ -112,7 +112,9 @@ is an example of what you can add: when to change notes, and how to report that.
   if the key cannot be recorded. Nothing is changed then.
 - No tool leaves a note that is empty or has nothing but whitespace.
 - `read_note` shows PNG, JPEG, GIF and WebP images of up to 2 MiB. For larger ones, and other files
-  that are not text, it returns only the type, size and version.
+  that are not text, it returns only the type, size and version. That a file is not text can also
+  follow from its extension, such as `.pdf`.
+- `read_note` does not read files of more than 8 MiB. It returns the size and version, and says so.
 - The tools do not say where files are on the disk, also not with `--mirror`.
 - Only REST can leave an empty file, and search in other files than Markdown or in dot folders.
 

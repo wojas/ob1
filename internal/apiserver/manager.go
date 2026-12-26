@@ -212,6 +212,11 @@ func (m *Manager) ReadFile(vaultPath string) (syncengine.File, error) {
 	return m.engine.Read(vaultPath)
 }
 
+// ReadFileIf is ReadFile without the body if want reports false, see syncengine.Engine.ReadIf.
+func (m *Manager) ReadFileIf(vaultPath string, want func(path string, size int64) bool) (syncengine.File, error) {
+	return m.engine.ReadIf(vaultPath, want)
+}
+
 // Resolve returns the exact path in the vault for a path in any Unicode form.
 func (m *Manager) Resolve(vaultPath string) string {
 	return m.engine.Resolve(vaultPath)

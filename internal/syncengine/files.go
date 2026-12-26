@@ -25,7 +25,8 @@ type Entry struct {
 type File struct {
 	Path string
 	Hash string // SHA-256 of Body
-	Body []byte
+	Size int64
+	Body []byte // see ReadIf
 }
 
 // Version is what a write would replace, as known after everything that the
@@ -223,6 +224,13 @@ func (e *Engine) Resolve(path string) string {
 // returns the one before. It fails with os.ErrNotExist, InitialSyncError,
 // NotMirroredError, ErrDamaged or MirrorGoneError.
 func (e *Engine) Read(path string) (File, error) {
+	return e.ReadIf(path, func(string, int64) bool { return true })
+}
+
+// ReadIf is Read, but leaves out the body, and does not touch the mirrored file, if want
+// reports false for its exact path and its size. It can be called more than once, because
+// the file can change.
+func (e *Engine) ReadIf(path string, want func(path string, size int64) bool) (File, error) {
 	for attempt := 1; ; attempt++ {
 		e.mu.Lock()
 		ent := e.state.find(path)
@@ -240,9 +248,12 @@ func (e *Engine) Read(path string) (File, error) {
 			return File{}, missing
 		}
 
-		body, err := e.mirror.read(ent.path, has.side)
+		if !want(ent.path, has.size) {
+			return File{Path: ent.path, Hash: has.hash, Size: has.size}, nil
+		}
+		body, err := e.mirror.readUpTo(ent.path, has.side, has.size)
 		if err == nil && vaultcrypto.PlaintextHash(body) == has.hash {
-			return File{Path: ent.path, Hash: has.hash, Body: body}, nil
+			return File{Path: ent.path, Hash: has.hash, Size: has.size, Body: body}, nil
 		}
 		if attempt == 3 {
 			if err := e.repair(ent); err != nil {
@@ -264,8 +275,13 @@ func (e *Engine) repair(ent *entry) error {
 	if has.hash == "" {
 		return ErrDamaged
 	}
-	_, err := e.mirror.verify(ent.path, has.side, has.hash)
+	info, err := e.mirror.verify(ent.path, has.side, has.hash)
 	if err == nil {
+		e.mu.Lock()
+		if ent.copy.hash == has.hash {
+			ent.copy.size = info.Size() // or ReadIf would never take it
+		}
+		e.mu.Unlock()
 		return nil
 	}
 	if !has.side {

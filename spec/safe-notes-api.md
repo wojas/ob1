@@ -974,6 +974,10 @@ them. It is a second front of the same functions, not of the REST API:
 - `read_note` returns a PNG, JPEG, GIF or WebP file of up to 2 MiB as image content, recognized
   by its first bytes. For a larger one, and any other file that is not UTF-8, it returns the type
   and size, and says that the content is not available.
+- `read_note` decides from the size in the index and the extension whether it returns content at
+  all. If not, the file is not opened, and the version is the one in the index. Otherwise the
+  whole file is read once, at most 8 MiB, because its hash has to be that of the version. A larger
+  note is never returned in part: the result has its size and version, and says that it is too large.
 - Results are smaller than those of REST, because they fill the context of an agent: 200 paths,
   48 KiB of matches, 2000 lines or 64 KiB of a note. Each says when it is not complete.
 - The list of tools and the instructions together stay below 6 KiB. A test checks that.

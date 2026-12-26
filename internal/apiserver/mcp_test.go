@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -821,6 +822,51 @@ func TestReadNoteThatIsNotText(t *testing.T) {
 	}
 	c.ok("read_note", args{"path": "gif.md"}, "text:\nGIF89a is a format")
 	c.ok("read_note", args{"path": "nul.md"}, "text:\na\x00b")
+}
+
+// The machine can have little memory, and files can be large.
+func TestReadNoteDoesNotLoadWhatItDoesNotReturn(t *testing.T) {
+	line := strings.Repeat("x", 99) + "\n"
+	note := strings.Repeat(line, maxNoteBytes/len(line))
+	big := strings.Repeat("x", 20<<20)
+	files := map[string][]byte{"big.png": []byte(big), "Big.PDF": []byte(big), "big.md": []byte(big), "big": []byte(big), "most.md": []byte(note)}
+	h := newAPIHarness(t, files)
+	c := h.mcp()
+	version := "version: " + etagOf(big)
+	for path, want := range map[string]string{
+		"big.png": "type: image/png\nsize: 20971520 bytes\nThis image is larger than 2 MiB",
+		"Big.PDF": "type: application/pdf\nsize: 20971520 bytes\nThis file is not text",
+		"big.md":  "size: 20971520 bytes\nThis file is too large for this tool: it has 20971520 bytes, the limit is 8388608. Nothing of it was read.",
+		"big":     "too large for this tool",
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		text := c.ok("read_note", args{"path": path}, want, version)
+		runtime.ReadMemStats(&after)
+		if used := after.TotalAlloc - before.TotalAlloc; used > 5<<20 {
+			t.Errorf("%s: %d bytes allocated", path, used)
+		}
+		if strings.Contains(text, "text:") || strings.Contains(text, "xxx") {
+			t.Errorf("%s: %.300s", path, text)
+		}
+	}
+	lines := len(note) / len(line)
+	text := c.ok("read_note", args{"path": "most.md", "offset": lines, "limit": 1}, fmt.Sprintf("lines %d to %d of %d", lines, lines, lines), "version: "+etagOf(note))
+	if !strings.HasSuffix(text, "text:\n"+line) {
+		t.Fatalf("%.300s", text)
+	}
+
+	// Something puts a large file in the place of a small one.
+	h.put("a.md", "alpha", nil).require(t, http.StatusOK)
+	h.tamper("a.md", big)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	waitFor(t, testTimeout, func() bool { return !c.call("read_note", args{"path": "a.md"}).IsError })
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 5<<20 {
+		t.Errorf("a.md: %d bytes allocated", used)
+	}
+	c.ok("read_note", args{"path": "a.md"}, "version: "+etagOf("alpha"), "text:\nalpha")
 }
 
 // Errors of the filesystem have the names of folders in them.
