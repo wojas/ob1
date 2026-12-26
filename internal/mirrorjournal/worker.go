@@ -27,6 +27,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/wojas/ob1/internal/gitjournal"
 	"github.com/wojas/ob1/internal/syncengine"
 )
@@ -46,6 +48,7 @@ type Options struct {
 	AuthorEmail  string
 	PushRemote   string
 	PushInterval time.Duration
+	SSHKey       string // private key file for an ssh remote, instead of an ssh-agent
 
 	VaultDir  string // the directory with .ob1
 	MirrorDir string // empty if the mirror is in .ob1
@@ -108,6 +111,7 @@ type PushStatus struct {
 // Open, Start, Stop before the engine closes, and Close after that.
 type Worker struct {
 	opts   Options
+	key    ssh.Signer // of Options.SSHKey, or nil
 	logger *slog.Logger
 	source Source
 
@@ -165,8 +169,15 @@ func New(opts Options) (*Worker, error) {
 		return nil, fmt.Errorf("git repository %s: %w", opts.Repo, err)
 	}
 	opts.Repo = repo
+	var key ssh.Signer
+	if opts.SSHKey != "" {
+		if key, err = gitjournal.LoadSSHKey(opts.SSHKey); err != nil {
+			return nil, fmt.Errorf("the ssh key file for the git journal cannot be used: %w", err)
+		}
+	}
 	w := &Worker{
 		opts:      opts,
+		key:       key,
 		logger:    opts.Logger,
 		closing:   make(chan struct{}),
 		wake:      make(chan struct{}, 1),
@@ -234,6 +245,7 @@ func (w *Worker) open() error {
 		AuthorEmail:  w.opts.AuthorEmail,
 		PushRemote:   w.opts.PushRemote,
 		PushInterval: w.opts.PushInterval,
+		PushKey:      w.key,
 		Logger:       w.logger,
 	})
 	if err != nil {

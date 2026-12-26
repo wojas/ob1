@@ -565,6 +565,10 @@ when and what to commit.
   one of them or the vault directory, and one in the vault directory that is not in `.ob1`.
   The git directory and all worktrees of the repository count too. Also a folder that has
   something else in it, an invalid branch name, and an unknown remote.
+- An ssh push uses the key of `--git-ssh-key`, or else an ssh-agent. A key file that is
+  encrypted, that others can access, or that has no private key is refused at startup, and
+  so is a key for a remote that is not ssh. It is read once. The key and its path are not in
+  the status, the logs or the errors. Host keys are only checked against `known_hosts`.
 
 ### Before the first sync
 

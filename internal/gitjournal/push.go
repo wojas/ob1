@@ -38,6 +38,7 @@ const (
 type pusher struct {
 	j        *Journal
 	endpoint transport.Endpoint
+	auth     transport.AuthMethod // nil: go-git's default
 	interval time.Duration
 	backoff  time.Duration // maximum
 	timeout  time.Duration
@@ -71,9 +72,16 @@ func newPusher(j *Journal, cfg *config.Config, opts Options) (*pusher, error) {
 		// Leave out the error, which may have the URL with a password.
 		return nil, fmt.Errorf("%w: push remote %q: unsupported or invalid URL", ErrInvalidOptions, redactURL(target))
 	}
+	var auth transport.AuthMethod
+	if opts.PushKey != nil {
+		if auth, err = keyAuth(ep, opts.PushKey); err != nil {
+			return nil, err
+		}
+	}
 	p := &pusher{
 		j:        j,
 		endpoint: *ep,
+		auth:     auth,
 		interval: durationOr(opts.PushInterval, time.Minute),
 		backoff:  durationOr(opts.PushMaxBackoff, time.Hour),
 		timeout:  durationOr(opts.PushTimeout, 30*time.Minute),
@@ -249,7 +257,7 @@ func (p *pusher) push(ctx context.Context, tip plumbing.Hash) (err error) {
 	if err != nil {
 		return err
 	}
-	sess, err := c.NewReceivePackSession(&ep, nil)
+	sess, err := c.NewReceivePackSession(&ep, p.auth)
 	if err != nil {
 		return err
 	}

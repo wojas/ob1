@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -16,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/wojas/ob1/internal/testserver"
 )
@@ -425,11 +430,41 @@ func TestGitFlagsThatAreRefused(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(outside, "full", "x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	key := func(name string, passphrase string, mode os.FileMode) string {
+		t.Helper()
+		_, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, err := ssh.MarshalPrivateKey(private, "")
+		if passphrase != "" {
+			block, err = ssh.MarshalPrivateKeyWithPassphrase(private, "", []byte(passphrase))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		name = filepath.Join(outside, name)
+		if err := os.WriteFile(name, pem.EncodeToMemory(block), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(name, mode); err != nil { // whatever the umask is
+			t.Fatal(err)
+		}
+		return name
+	}
+	good, encrypted, open := key("good", "", 0o600), key("encrypted", "x", 0o600), key("open", "", 0o644)
+	push := []string{"--git-repo", "../new.git", "--git-push", "ssh://git@127.0.0.1:1/x"}
 	before, _ := server.Connections()
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
+		{[]string{"--git-ssh-key", good}, "needs --git-repo"},
+		{[]string{"--git-repo", "../new.git", "--git-ssh-key", good}, "--git-ssh-key needs --git-push"},
+		{append(push[:4:4], "--git-ssh-key", ""), "must not be empty"},
+		{append(push[:4:4], "--git-ssh-key", "../missing"), "ssh key file"},
+		{append(push[:4:4], "--git-ssh-key", encrypted), "the private key is encrypted"},
+		{append(push[:4:4], "--git-ssh-key", open), "chmod 600"},
 		{[]string{"--git-repo", ""}, "must not be empty"},
 		{[]string{"--git-repo", "../new.git", "--git-push", ""}, "must not be empty"},
 		{[]string{"--git-all"}, "needs --git-repo"},
@@ -459,8 +494,15 @@ func TestGitFlagsThatAreRefused(t *testing.T) {
 		t.Errorf("a repository was created: %v", err)
 	}
 
+	// Only the repository tells what kind of remote this is.
+	result := cli.run("api", "--listen", "127.0.0.1:0", "--git-repo", "../other.git", "--git-push", "../remote.git", "--git-ssh-key", good)
+	result.requireFailure(t)
+	if !strings.Contains(result.stderr, "is not an ssh URL") {
+		t.Error(result.stderr)
+	}
+
 	// Only the repository tells that this remote does not exist.
-	result := cli.run("api", "--listen", "127.0.0.1:0", "--git-repo", "../other.git", "--git-push", "origin")
+	result = cli.run("api", "--listen", "127.0.0.1:0", "--git-repo", "../other.git", "--git-push", "origin")
 	result.requireFailure(t)
 	if !strings.Contains(result.stderr, "is not in the repository config") {
 		t.Error(result.stderr)

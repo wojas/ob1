@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"golang.org/x/crypto/ssh"
 )
 
 var (
@@ -65,6 +66,9 @@ type Options struct {
 	// path. If empty, nothing is pushed. See the package documentation for the
 	// authentication that works.
 	PushRemote string
+	// PushKey is used for ssh instead of an ssh-agent, see LoadSSHKey. PushRemote must
+	// be an ssh URL then. The host key still has to be in known_hosts.
+	PushKey ssh.Signer
 	// PushInterval is the delay between a commit and its push, during which
 	// later commits join the same push. It defaults to one minute.
 	PushInterval time.Duration

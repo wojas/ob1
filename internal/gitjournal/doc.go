@@ -24,11 +24,12 @@
 // With Options.PushRemote set, the branch is pushed in the background and never
 // forced. What works:
 //
-//   - ssh, with a key held by a running ssh-agent (SSH_AUTH_SOCK must be in the
-//     environment, which it often is not under systemd) and a host key that is
-//     already in known_hosts. From ~/.ssh/config only Hostname and Port are
-//     used: IdentityFile, ProxyJump and the rest are ignored, and key files are
-//     not read.
+//   - ssh, with the key in Options.PushKey, or else one held by a running ssh-agent
+//     (SSH_AUTH_SOCK must be in the environment, which it often is not under
+//     systemd), and a host key that is already in known_hosts. That is the file of
+//     the user and /etc/ssh/ssh_known_hosts, or those in SSH_KNOWN_HOSTS. From
+//     ~/.ssh/config only Hostname and Port are used: IdentityFile, ProxyJump and the
+//     rest are ignored.
 //   - Local paths and file:// URLs. go-git runs git-receive-pack for these, so
 //     this case does need a git installation.
 //   - http and https without authentication, or with the user name and password
