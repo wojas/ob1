@@ -10,8 +10,10 @@ agent can use without thinking about ETags, retries and URL encoding:
 ```sh
 note find garden
 note grep 'call (Ann|Bob)' path=projects
+note query where=status=reading missing=rating field=author
 note cat 'projects/My plan.md'
 note replace 'projects/My plan.md' '- [ ] call Ann' '- [x] call Ann'
+note set books/a.md status=done rating=4 'tags=["book", "poetry"]'
 echo '- 14:05 called Ann' | note append daily/2026-12-27.md
 ```
 
@@ -47,8 +49,10 @@ the commands.
   and `replace` first try to put both changes in the note.
 - After `503`, when nothing was changed, it waits as long as the API says, if that is at most
   20 seconds, and tries again, up to 4 times in all.
-- `append` and `replace` repeat a request with an unknown outcome once, with the same
+- `append`, `replace`, `set` and `unset` repeat a request with an unknown outcome once, with the same
   `Idempotency-Key`, so the text is not added twice.
+- `set` and `unset` leave everything else in the note as it is. They fail for nested properties and values
+  on several lines: use `replace` for those.
 - `note edit PATH` puts a copy in a new temporary folder and prints its name. `note save FILE`
   stores it. If somebody else has changed the note, it merges their version into the copy with
   `git merge-file` and stores nothing, so that the agent reads the result first. The copies are

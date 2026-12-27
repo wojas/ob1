@@ -296,3 +296,27 @@ documentation and observed traffic.
   note and not the folder. So a note written in that moment is not lost.
 - Why this matters: with the third, a note that is written within about one round trip of the
   deletion would be gone from the server, except for its version history.
+
+## 2026-12-27
+
+1. What Obsidian takes as the properties of a note
+- Context: `GET /api/properties` and `query_notes` read the YAML frontmatter with rules of their own,
+  see `spec/safe-notes-api.md`.
+- Unclear: whether Obsidian applies the merge key `<<`; what it does with a property that is there
+  twice, or twice in different letter case; whether it takes a line `---` with spaces after it for the
+  end; and whether it splits a text such as `tags: a, b` into two tags.
+- Current client behavior: `<<` is a property like any other. A repeated name makes the
+  properties invalid, and two names that differ in letter case both count. The line must be exactly
+  `---`. `tags: a, b` is one value.
+- Why this matters: a query could miss a note that Obsidian shows for the same property. Notes with
+  properties that are not valid are named in a warning.
+
+2. How Obsidian writes the properties of a note
+- Context: `POST /api/properties` and `set_properties` replace only the bytes of the values that change.
+- Unclear: what the Properties editor of Obsidian does with comments, quotes and lists in brackets when
+  somebody changes another property there, and whether it reads words such as `yes` and `on`, or
+  times such as `12:30`, as text.
+- Current client behavior: such words and times are written without quotes, because they are text in YAML
+  1.2. The documentation says that Obsidian may write all of the frontmatter anew.
+- Why this matters: the format that this API keeps can be lost with the next change in the app, and another
+  program with YAML 1.1 can read `yes` as true.

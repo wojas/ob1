@@ -9,10 +9,16 @@ usage() {
 note find REGEXP                 paths that match, ignoring letter case
 note grep PATTERN [NAME=VALUE]   search in the text; the parameters of GET /api/ripgrep,
                                  such as path=projects, limit=20, files_only=true
+note query [NAME=VALUE]          notes by their properties; the parameters of GET
+                                 /api/properties: where=status=reading not=tags=old
+                                 has=author missing=rating field=author folder=books limit=20
 note cat PATH                    print a note, or list a folder as JSON
 note append PATH < TEXT          add text at the end, on a new line; creates the note
 note new PATH FILE               create a note from a file (- for standard input)
 note replace PATH OLD NEW        replace text that is in the note exactly once
+note set PATH NAME=VALUE...      set properties (YAML frontmatter); VALUE is text, or JSON such
+                                 as 5, true, '["a", "b"]' or '"5"' for a text
+note unset PATH NAME...          remove properties
 note edit PATH                   print the name of a copy to change ...
 note save FILE                   ... and store that copy, or merge first if the note changed
 note mv PATH NEW-PATH            rename or move a note
@@ -99,7 +105,7 @@ cmd=${1:-help}
 [ $# = 0 ] || shift
 case $cmd in
   help | -h | --help) usage; exit ;;
-  find | grep | cat | append | new | replace | edit | save | mv | rm) ;;
+  find | grep | query | cat | append | new | replace | set | unset | edit | save | mv | rm) ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -128,6 +134,15 @@ case $cmd in
     jq -r '(.files // [])[], ((.matches // [])[] | "\(.path):\(.line): \(.text[0:300])"), (select(.truncated) | "INCOMPLETE: \(.hint)")' "$tmp/body"
     jq -r '(.warnings // [])[] | "WARNING: \(.)"' "$tmp/body" >&2
     ;;
+  query)
+    params=()
+    for param in "$@"; do params+=(--data-urlencode "$param"); done
+    call -G "$api/properties" ${params[@]+"${params[@]}"}
+    # Quoted if it is not a text on one line, so that it cannot look like another note.
+    jq -r 'def line: if type == "string" and (contains("\n") or contains("\r") | not) then . else tojson end;
+      (.notes[] | .path, (.properties | to_entries[] | "  \(.key | line): \(.value | line)")), (select(.truncated) | "INCOMPLETE: \(.hint)")' "$tmp/body"
+    jq -r '(.warnings // [])[] | "WARNING: \(.)"' "$tmp/body" >&2
+    ;;
   cat)
     need 1 "$@"
     call "$api/notes/$(encode "$1")"
@@ -151,6 +166,22 @@ case $cmd in
     jq -n --arg old "$2" --arg new "$3" '$ARGS.named' >"$tmp/text"
     call_once --data-binary "@$tmp/text" "$api/edit/$(encode "$1")"
     echo "replaced: $1"
+    ;;
+  set | unset)
+    [ $# -ge 2 ] || { usage >&2; exit 2; }
+    path=$1; shift
+    if [ "$cmd" = unset ]; then
+      jq -n --arg path "$path" '{path: $path, remove: $ARGS.positional}' --args -- "$@" >"$tmp/text"
+    else
+      for param in "$@"; do case $param in ?*=*) ;; *) usage >&2; exit 2 ;; esac; done
+      # A number that JSON would write in another way, such as 007, is text.
+      jq -n --arg path "$path" 'def value: . as $raw | (try fromjson catch null) as $json | $json | type as $type
+          | if $type == "array" or $type == "string" or $type == "boolean" or ($type == "number" and tojson == $raw) then . else $raw end;
+        {path: $path, set: ($ARGS.positional | map(index("=") as $at | {key: .[:$at], value: (.[$at + 1:] | value)}) | from_entries)}' --args -- "$@" >"$tmp/text"
+    fi
+    # Safe to repeat without a key: what is there already is not changed again.
+    call_once --data-binary "@$tmp/text" "$api/properties"
+    jq -r 'if .changes == [] then "nothing to change: \(.path)" else "changed: \(.path)", (.changes[] | "  \(.)") end' "$tmp/body"
     ;;
   edit)
     need 1 "$@"

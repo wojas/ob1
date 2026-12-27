@@ -10,7 +10,7 @@ Use the MCP tools for notes, such as `find_notes`, `read_note` and `edit_note`, 
 - Reading and searching is always fine. Change a note only when the user asks for it, or for
   something that includes it. If you are not sure, ask first.
 - Change only what was asked. Keep the language, the headings and the style of the note.
-- Prefer `edit_note` and `append_to_note`. Rewrite a whole note only when that was asked.
+- Prefer `set_properties` for properties, and `edit_note` and `append_to_note` for the text. Rewrite a whole note only when that was asked.
 - Rename or delete only when the user asks for exactly that. After a rename, search for links
   to the old name and tell the user which notes have them.
 - For a PDF, a photo or another file that is not text, run the command that `get_download_url` or

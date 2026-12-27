@@ -122,7 +122,7 @@ func (c *mcpClient) tools() []*mcp.Tool {
 	return list.Tools
 }
 
-var changingTools = []string{"append_to_note", "create_note", "delete_note", "edit_note", "get_upload_url", "rename_note", "replace_note"}
+var changingTools = []string{"append_to_note", "create_note", "delete_note", "edit_note", "get_upload_url", "rename_note", "replace_note", "set_properties"}
 
 func TestMCPTools(t *testing.T) {
 	requireRipgrep(t)
@@ -281,6 +281,13 @@ func TestRESTAndMCPAgree(t *testing.T) {
 		{get("/api/ripgrep?q=two&limit=1001"), "search_notes", args{"query": "two", "limit": 1001}},
 		{get("/api/ripgrep?q=two&glob=%21"), "search_notes", args{"query": "two", "glob": "!"}},
 		{get("/api/ripgrep?q=%28"), "search_notes", args{"query": "("}},
+		{get("/api/properties?missing=x"), "query_notes", args{"missing": []string{"x"}}},
+		{get("/api/properties?folder=none"), "query_notes", args{"folder": "none"}},
+		{get("/api/properties?folder=.ob1"), "query_notes", args{"folder": ".ob1"}},
+		{get("/api/properties?glob=%5B"), "query_notes", args{"glob": "["}},
+		{get("/api/properties?limit=0"), "query_notes", args{"limit": 0}},
+		{get("/api/properties?where=x%3D"), "query_notes", args{"where": args{"x": ""}}},
+		{get("/api/properties?has="), "query_notes", args{"has": []string{""}}},
 
 		{put("a.md", "x", "If-None-Match", "*"), "create_note", args{"path": "a.md", "text": "x"}},
 		{put("A.md", "x", "If-None-Match", "*"), "create_note", args{"path": "A.md", "text": "x"}},
@@ -309,6 +316,14 @@ func TestRESTAndMCPAgree(t *testing.T) {
 		{edit("dir", "a", "b"), "edit_note", args{"path": "dir", "old": "a", "new": "b"}},
 		{edit("a.md", "a", "b", "Idempotency-Key", key), "edit_note", args{"path": "a.md", "old": "a", "new": "b", "idempotency_key": key}},
 
+		{post("/api/properties", `{"path":"a.md"}`), "set_properties", args{"path": "a.md"}},
+		{post("/api/properties", `{"path":"none.md","remove":["x"]}`), "set_properties", args{"path": "none.md", "remove": []string{"x"}}},
+		{post("/api/properties", `{"path":"A.md","set":{"x":1}}`), "set_properties", args{"path": "A.md", "set": args{"x": 1}}},
+		{post("/api/properties", `{"path":"dir","set":{"x":1}}`), "set_properties", args{"path": "dir", "set": args{"x": 1}}},
+		{post("/api/properties", `{"path":"a.md","set":{"x":null}}`), "set_properties", args{"path": "a.md", "set": args{"x": nil}}},
+		{post("/api/properties", `{"path":"bin.md","set":{"x":1}}`), "set_properties", args{"path": "bin.md", "set": args{"x": 1}}},
+		{post("/api/properties", `{"path":"a.md","remove":["x"]}`), "set_properties", args{"path": "a.md", "remove": []string{"x"}}},
+
 		{rename("a.md", "c.md", ""), "rename_note", args{"from": "a.md", "to": "c.md", "version": ""}},
 		{rename("a.md", "c.md", old), "rename_note", args{"from": "a.md", "to": "c.md", "version": old}},
 		{rename("a.md", "dir", a), "rename_note", args{"from": "a.md", "to": "dir", "version": a}},
@@ -333,6 +348,8 @@ func TestRESTAndMCPAgree(t *testing.T) {
 		{post("/api/append/a.md", "3\n"), "append_to_note", args{"path": "a.md", "text": "3\n"}},
 		{put("sub/new.md", "n", "If-None-Match", "*"), "create_note", args{"path": "sub/new.md", "text": "n"}},
 		{rename("sub/new.md", "sub/newer.md", etagOf("n")), "rename_note", args{"from": "sub/new.md", "to": "sub/newer.md", "version": etagOf("n")}},
+		{post("/api/properties", `{"path":"crlf.md","set":{"y":"#a","x":[1.50,true,"5"]}}`), "set_properties", args{"path": "crlf.md", "set": args{"y": "#a", "x": []any{1.5, true, "5"}}}},
+		{post("/api/properties", `{"path":"crlf.md","set":{"x":4},"remove":["Y"]}`), "set_properties", args{"path": "crlf.md", "set": args{"X": 4}, "remove": []string{"y"}}},
 		{remove("dir/b.md", etagOf("b")), "delete_note", args{"path": "dir/b.md", "version": etagOf("b")}},
 		{remove("dir", ""), "delete_note", args{"path": "dir"}},
 	}
@@ -620,7 +637,7 @@ func TestReadOnlyHints(t *testing.T) {
 		}
 	}
 	slices.Sort(marked)
-	if want := []string{"find_notes", "get_download_url", "notes_status", "read_note", "search_notes"}; !slices.Equal(marked, want) {
+	if want := []string{"find_notes", "get_download_url", "notes_status", "query_notes", "read_note", "search_notes"}; !slices.Equal(marked, want) {
 		t.Fatalf("read-only are %v", marked)
 	}
 }
@@ -643,7 +660,9 @@ func argumentsFor(t *testing.T, tool *mcp.Tool) args {
 			in[name] = "alpha"
 		case "version":
 			in[name] = etagOf("alpha")
-		case "idempotency_key", "must_exist", "local_file":
+		case "set":
+			in[name] = args{"a": "b"}
+		case "idempotency_key", "must_exist", "local_file", "remove":
 		default:
 			t.Fatalf("%s has the new argument %s; adapt the test", tool.Name, name)
 		}
@@ -665,7 +684,7 @@ func TestEveryChangingToolIsLimited(t *testing.T) {
 		return all, changing
 	}
 	all, changing := names(h.mcp().tools())
-	if _, rest := slices.BinarySearch(all, "notes_status"); len(all) != 12 || len(changing) != len(changingTools) || !rest {
+	if _, rest := slices.BinarySearch(all, "notes_status"); len(all) != 14 || len(changing) != len(changingTools) || !rest {
 		t.Fatalf("tools %v", all)
 	}
 	noPush := func(ev testserver.Event) testserver.Fault {
@@ -678,7 +697,7 @@ func TestEveryChangingToolIsLimited(t *testing.T) {
 	h.limitWrites(true)
 	h.remote.SetHook(noPush)
 	c := h.mcp()
-	if left, changes := names(c.tools()); len(left) != 5 || len(changes) != 0 {
+	if left, changes := names(c.tools()); len(left) != 6 || len(changes) != 0 {
 		t.Fatalf("read-only: %v", left)
 	}
 	for _, tool := range changing {
@@ -708,7 +727,7 @@ func TestEveryChangingToolIsLimited(t *testing.T) {
 			c.refused(tool.Name, args{"path": "in"}, "may not change")
 		}
 		for name := range in { // whatever else is wrong, this comes first
-			if name != "path" && name != "from" && name != "to" {
+			if name != "path" && name != "from" && name != "to" && name != "set" {
 				in[name] = ""
 				c.refused(tool.Name, in, `may not change "a.md"`)
 			}
@@ -1128,7 +1147,7 @@ func TestMCPContextBudget(t *testing.T) {
 	}
 	instructions := c.session.InitializeResult().Instructions
 	t.Logf("tools/list %d bytes, instructions %d bytes", len(tools), len(instructions))
-	if size := len(tools) + len(instructions); size > 7424 {
+	if size := len(tools) + len(instructions); size > 9728 {
 		t.Errorf("%d bytes; shorten the descriptions", size)
 	}
 	if lines := strings.Count(instructions, "\n") + 1; lines > 15 {

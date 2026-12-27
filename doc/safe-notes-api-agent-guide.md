@@ -79,9 +79,39 @@ were not searched).
 
 ```sh
 api -G "$base/ripgrep" --data-urlencode 'q=TODO (urgent)' -d fixed=true -d path=projects --data-urlencode 'glob=!**/old/**'
-# Front matter with "status: done", anywhere between the --- lines:
-api -G "$base/ripgrep" -d multiline=true -d files_only=true --data-urlencode 'q=\A---\n([^-\n].*\n|-[^-\n].*\n)*status: *done'
 ```
+
+## Properties
+
+`GET /api/properties` lists the `.md` notes whose properties (YAML frontmatter) match all
+conditions, with the properties. Use it instead of a search for `status: ...`:
+
+```sh
+api -G "$base/properties" -d folder=projects -d where=status=done -d where=status=next -d missing=rating -d field=author
+```
+
+| Parameter | Meaning |
+|---|---|
+| `folder`, `glob` | Only this folder; only matching files, or with `!` all others. |
+| `where=name=value`, `not=name=value` | Equal, or a list with an equal element; not so. The same name again: any of these values. |
+| `has=name`, `missing=name` | Not empty; absent or empty. |
+| `field=name` | Return only these properties. All parameters above but the first two are repeatable. |
+| `limit=1..1000` | Notes, 100 by default. |
+
+Letter case does not matter, `400` equals `400.0`, a `#` before a tag is ignored, and a link matches by its
+target, note name or alias. Not possible: ranges of dates or numbers, and tags in the text.
+Notes in `warnings` have wrong YAML or were not read: they can match too.
+
+`POST` sets and removes properties of one note, and leaves every other byte of it as it is:
+
+```sh
+api -d '{"path": "projects/Garden.md", "set": {"status": "done", "tags": ["home"]}, "remove": ["rating"]}' "$base/properties"
+```
+
+A value is a string, number, boolean, or a list of these, which replaces the whole list. It needs no ETag, and
+repeating it is safe: `changes` is empty if all was as asked. `409` for nested properties, values
+on several lines, YAML anchors and wrong YAML: use edit for these. Obsidian may write all properties
+anew when somebody changes one there.
 
 ## Edit and append
 

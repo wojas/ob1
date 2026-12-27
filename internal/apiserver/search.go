@@ -239,26 +239,10 @@ func (m *Manager) search(ctx context.Context, query search) (*SearchResult, erro
 		result.Matches = []RipgrepMatch{}
 	}
 
-	mirrored := true
-	if query.path != "" {
-		if query.path, mirrored, err = m.engine.Find(query.path); errors.Is(err, os.ErrNotExist) {
-			return nil, errHTTP(http.StatusNotFound, "path does not exist", "Letter case matters in path. Call GET /api/list?ignore_case=true&regexp=... to find the folder or file to search in, or leave path out to search everything.").
-				tools("folder does not exist", "Letter case matters. Use find_notes to look for the folder, or leave folder out to search everything.")
-		} else if err != nil {
-			return nil, err
-		}
-	}
-	absent, err := m.engine.Absent(query.wants)
+	absent, mirrored, err := m.findScope(&query, errHTTP(http.StatusNotFound, "path does not exist", "Letter case matters in path. Call GET /api/list?ignore_case=true&regexp=... to find the folder or file to search in, or leave path out to search everything.").
+		tools("folder does not exist", "Letter case matters. Use find_notes to look for the folder, or leave folder out to search everything."))
 	if err != nil {
 		return nil, err
-	}
-	if !mirrored && len(absent) != 0 {
-		return nil, httpError{
-			status:     http.StatusServiceUnavailable,
-			message:    fmt.Sprintf("the local copy of %q is missing, so it cannot be searched", query.path),
-			hint:       "Do not conclude that nothing matches. The API restores the copy now. Wait for the time in retry_after_seconds and send the same request again.",
-			retryAfter: 2 * time.Second,
-		}
 	}
 	m.warnUnsearched(&query, absent, result)
 	if !mirrored {
@@ -274,12 +258,43 @@ func (m *Manager) search(ctx context.Context, query search) (*SearchResult, erro
 	return result, err
 }
 
+// findScope makes query.path exact, and returns the files to search in that something removed
+// from the mirror, and whether the mirror has anything at query.path. unknown is the error for
+// a path that does not exist.
+func (m *Manager) findScope(query *search, unknown error) (absent []string, mirrored bool, err error) {
+	mirrored = true
+	if query.path != "" {
+		if query.path, mirrored, err = m.engine.Find(query.path); errors.Is(err, os.ErrNotExist) {
+			return nil, false, unknown
+		} else if err != nil {
+			return nil, false, err
+		}
+	}
+	absent, err = m.engine.Absent(query.wants)
+	if err != nil {
+		return nil, false, err
+	}
+	if !mirrored && len(absent) != 0 {
+		return nil, false, httpError{
+			status:     http.StatusServiceUnavailable,
+			message:    fmt.Sprintf("the local copy of %q is missing, so it cannot be searched", query.path),
+			hint:       "Do not conclude that nothing matches. The API restores the copy now. Wait for the time in retry_after_seconds and send the same request again.",
+			retryAfter: 2 * time.Second,
+		}
+	}
+	return absent, mirrored, nil
+}
+
 // findRipgrep never returns a program in the current directory.
 func findRipgrep() (string, error) {
 	return exec.LookPath("rg")
 }
 
-const notDownloaded = "not searched, because they are not downloaded"
+const (
+	notDownloaded = "not searched, because they are not downloaded"
+	seeStatus     = "; see mirror.pending and mirror.unavailable in the status"
+	notThere      = "not searched, because something removed their local copies; the API restores them now, so search again in a few seconds"
+)
 
 // warnUnsearched names the files that ripgrep cannot find. absent is what
 // syncengine.Engine.Absent returned.
@@ -290,8 +305,8 @@ func (m *Manager) warnUnsearched(query *search, absent []string, result *SearchR
 		why   string
 	}{
 		{collisions, "not searched, because the filesystem of the API cannot keep their names next to similar ones; reading them works"},
-		{missing, notDownloaded + "; see mirror.pending and mirror.unavailable in the status"},
-		{absent, "not searched, because something removed their local copies; the API restores them now, so search again in a few seconds"},
+		{missing, notDownloaded + seeStatus},
+		{absent, notThere},
 	} {
 		var paths []string
 		for _, vaultPath := range group.paths {
@@ -302,13 +317,18 @@ func (m *Manager) warnUnsearched(query *search, absent []string, result *SearchR
 		if len(paths) == 0 {
 			continue
 		}
-		slices.Sort(paths)
-		names := strings.Join(paths[:min(len(paths), 5)], ", ")
-		if more := len(paths) - 5; more > 0 {
-			names += fmt.Sprintf(" and %d more", more)
-		}
-		result.Warnings = append(result.Warnings, group.why+": "+names)
+		result.Warnings = append(result.Warnings, group.why+": "+firstNames(paths))
 	}
+}
+
+// firstNames is for a warning.
+func firstNames(paths []string) string {
+	slices.Sort(paths)
+	names := strings.Join(paths[:min(len(paths), 5)], ", ")
+	if more := len(paths) - 5; more > 0 {
+		names += fmt.Sprintf(" and %d more", more)
+	}
+	return names
 }
 
 func (m *Manager) runRipgrep(ctx context.Context, rg string, query *search, result *SearchResult) error {

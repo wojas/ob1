@@ -47,6 +47,19 @@ type EditResult struct {
 	Repeated bool
 	// Merged is explained in syncengine.AppendResult.
 	Merged bool
+	// Unchanged says that the file was as it should be, and nothing was stored.
+	Unchanged bool
+}
+
+// textChange is a change that can be made in any version of a file.
+type textChange struct {
+	operation string // for the logs, and the record of a key
+	arguments string // for that record
+	// apply returns the new text, or errNothingToChange.
+	apply func(body []byte) ([]byte, error)
+	// again reports whether apply could make the change a second time in a text that has it.
+	// Nil if it never does.
+	again func(body []byte) bool
 }
 
 // editor serializes edits, so that a repeated one waits for the first to end.
@@ -214,8 +227,7 @@ func occurrences(body []byte, old []byte) int {
 // replaceOnce returns body with the only occurrence of old replaced by new.
 func replaceOnce(body []byte, old string, new string, need Need) ([]byte, error) {
 	if !utf8.Valid(body) {
-		return nil, errHTTP(http.StatusConflict, "file is not UTF-8 text", "Nothing was changed. Only text files can be edited. To replace the file, use PUT with If-Match.").
-			tools("", "Nothing was changed. Only text files can be edited.")
+		return nil, errNotUTF8()
 	}
 	switch count := occurrences(body, []byte(old)); {
 	case count == 0:
@@ -240,6 +252,11 @@ func replaceOnce(body []byte, old string, new string, need Need) ([]byte, error)
 	return out, nil
 }
 
+func errNotUTF8() error {
+	return errHTTP(http.StatusConflict, "file is not UTF-8 text", "Nothing was changed. Only text files can be edited. To replace the file, use PUT with If-Match.").
+		tools("", "Nothing was changed. Only text files can be edited.")
+}
+
 func errOccurrences(message string, hint string, toolHint string, count int) error {
 	return httpError{status: http.StatusConflict, message: message, hint: hint, toolHint: toolHint, extra: map[string]any{"occurrences": count}}
 }
@@ -259,7 +276,17 @@ func (m *Manager) Edit(ctx context.Context, vaultPath string, old string, new st
 		return EditResult{}, err
 	}
 	m.logAction("edit_start", "path", vaultPath, "old_bytes", len(old), "new_bytes", len(new), "has_key", opts.Key != "", "has_if_match", strings.TrimSpace(opts.IfMatch) != "")
-	result, err := m.edit(ctx, vaultPath, old, new, opts)
+	return m.runEdit(ctx, vaultPath, textChange{
+		operation: "edit",
+		arguments: fmt.Sprintf("%q %q", old, new),
+		apply:     func(body []byte) ([]byte, error) { return replaceOnce(body, old, new, opts.Need) },
+		again:     func(body []byte) bool { return occurrences(body, []byte(old)) != 0 },
+	}, opts)
+}
+
+// runEdit makes a change, and logs and explains how that ends.
+func (m *Manager) runEdit(ctx context.Context, vaultPath string, change textChange, opts EditOptions) (EditResult, error) {
+	result, err := m.edit(ctx, vaultPath, change, opts)
 	cause := err
 	var unknown *syncengine.UnknownOutcomeError
 	switch {
@@ -272,6 +299,9 @@ func (m *Manager) Edit(ctx context.Context, vaultPath string, old string, new st
 		if opts.Key != "" {
 			hint = "Wait about ten seconds for the API to reconnect, then send the same request with the same Idempotency-Key again. The change will not be made twice."
 			toolHint = "Wait about ten seconds, then make the same call with the same idempotency_key again. The change will not be made twice."
+		} else if change.again == nil {
+			hint = "Wait about ten seconds for the API to reconnect, then send the same request again. That is safe: what is there already is not changed again."
+			toolHint = "Wait about ten seconds, then make the same call again. That is safe: what is there already is not changed again."
 		}
 		status := http.StatusBadGateway
 		if unknown.Timeout {
@@ -282,15 +312,15 @@ func (m *Manager) Edit(ctx context.Context, vaultPath string, old string, new st
 	err = keepFolders(err, cause)
 	if err != nil {
 		m.logger.Warn("api edit failed", "path", vaultPath, "error", err)
-		m.logAction("edit_error", "path", vaultPath, "error", err.Error())
+		m.logAction(change.operation+"_error", "path", vaultPath, "error", err.Error())
 		return EditResult{}, err
 	}
-	m.logger.Info("api edit completed", "path", result.Path, "etag", result.Hash, "repeated", result.Repeated)
-	m.logAction("edit_complete", "path", result.Path, "etag", result.Hash, "repeated", result.Repeated, "mirror_pending", result.MirrorPending)
+	m.logger.Info("api edit completed", "path", result.Path, "etag", result.Hash, "repeated", result.Repeated, "unchanged", result.Unchanged)
+	m.logAction(change.operation+"_complete", "path", result.Path, "etag", result.Hash, "repeated", result.Repeated, "unchanged", result.Unchanged, "mirror_pending", result.MirrorPending)
 	return result, nil
 }
 
-func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new string, opts EditOptions) (EditResult, error) {
+func (m *Manager) edit(ctx context.Context, vaultPath string, change textChange, opts EditOptions) (EditResult, error) {
 	timer := time.NewTimer(m.editWait)
 	defer timer.Stop()
 	select {
@@ -302,7 +332,7 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		return EditResult{}, ctx.Err()
 	}
 
-	arguments := fmt.Appendf(nil, "%q %q %q %v", vaultPath, old, new, opts.Need == NeedNothing)
+	arguments := fmt.Appendf(nil, "%q %s %v", vaultPath, change.arguments, opts.Need == NeedNothing)
 	if opts.Need == NeedText {
 		// Or the record of a REST request could stand for a result that is not allowed here.
 		arguments = append(arguments, " text"...)
@@ -312,7 +342,7 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 	var earlier *syncengine.KeyRecord
 	if opts.Key != "" {
 		var err error
-		if earlier, err = keys.Find(opts.Key, "edit", request); err != nil {
+		if earlier, err = keys.Find(opts.Key, change.operation, request); err != nil {
 			return EditResult{}, err
 		}
 		if earlier != nil && earlier.Done {
@@ -333,10 +363,10 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		var body []byte
 		verdict := resolveEdit(earlier, file, before)
 		if verdict == nil {
-			body, verdict = replaceOnce(file.Body, old, new, opts.Need)
+			body, verdict = change.apply(file.Body)
 		}
 
-		record := syncengine.KeyRecord{Operation: "edit", Request: request, Path: vaultPath, Base: file.Hash, Before: before, Result: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}
+		record := syncengine.KeyRecord{Operation: change.operation, Request: request, Path: vaultPath, Base: file.Hash, Before: before, Result: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}
 		begun := opts.Key != "" && verdict == nil && file.Hash != ""
 		if begun {
 			// Before the check, so that writing the file does not come between that and the
@@ -387,7 +417,7 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 		case err == nil:
 			edited := EditResult{PutResult: result}
 			if result.Overwrote != nil {
-				edited = m.mergeEdit(context.WithoutCancel(ctx), edited, body, old, new, opts)
+				edited = m.mergeEdit(context.WithoutCancel(ctx), edited, body, change)
 				if begun && edited.Merged {
 					record.Result, record.Size, record.Overwrote, record.Merged = edited.Hash, edited.Size, edited.Overwrote, true
 					m.endKey(opts.Key, &record)
@@ -398,10 +428,12 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 			earlier.Done = true
 			m.endKey(opts.Key, earlier)
 			return repeatedEdit(earlier), nil
+		case errors.Is(err, errNothingToChange):
+			return EditResult{PutResult: syncengine.PutResult{Path: file.Path, Hash: file.Hash, Size: file.Size}, Unchanged: true}, nil
 		case !errors.Is(err, errEditChanged):
 			return EditResult{}, err
 		}
-		m.logAction("edit_again", "path", vaultPath, "attempt", attempt+1)
+		m.logAction(change.operation+"_again", "path", vaultPath, "attempt", attempt+1)
 		if err := m.waitForVersion(ctx, vaultPath, file.Hash, newest.Hash); err != nil {
 			return EditResult{}, err
 		}
@@ -412,7 +444,7 @@ func (m *Manager) edit(ctx context.Context, vaultPath string, old string, new st
 // mergeEdit repairs an edit that has replaced a version of another device: it makes the
 // edit in that version and stores the result. The edit itself is stored already, so a
 // problem leaves the file as it is and Overwrote in the result. body is what was stored.
-func (m *Manager) mergeEdit(ctx context.Context, result EditResult, body []byte, old string, new string, opts EditOptions) EditResult {
+func (m *Manager) mergeEdit(ctx context.Context, result EditResult, body []byte, change textChange) EditResult {
 	device := result.Overwrote.Device
 	for range syncengine.MergeRounds {
 		over := result.Overwrote
@@ -420,12 +452,14 @@ func (m *Manager) mergeEdit(ctx context.Context, result EditResult, body []byte,
 		// A version from after the edit can be based on it. If old is still in the text
 		// after the edit, that cannot be told, and the edit could be made twice. A version of
 		// a third device can miss what was merged before.
-		if err == nil && result.Merged && (over.Device != device || occurrences(body, []byte(old)) != 0) {
+		if err == nil && result.Merged && (over.Device != device || change.again != nil && change.again(body)) {
 			err = errors.New("it is not known what the version is based on")
 		}
 		var merged []byte
 		if err == nil {
-			merged, err = replaceOnce(theirs, old, new, opts.Need)
+			if merged, err = change.apply(theirs); errors.Is(err, errNothingToChange) {
+				merged, err = theirs, nil
+			}
 		}
 		var stored syncengine.PutResult
 		if err == nil {

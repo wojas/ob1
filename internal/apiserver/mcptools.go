@@ -44,6 +44,17 @@ type searchInput struct {
 	Limit   *int   `json:"limit,omitempty" jsonschema:"matches, 1-1000, default 100"`
 }
 
+type queryInput struct {
+	Folder  string         `json:"folder,omitempty"`
+	Glob    string         `json:"glob,omitempty" jsonschema:"such as daily/** or !archive/**"`
+	Where   map[string]any `json:"where,omitempty" jsonschema:"property: value, or a list for any of these values"`
+	Not     map[string]any `json:"not,omitempty" jsonschema:"like where, leaves out the notes that match"`
+	Has     []string       `json:"has,omitempty" jsonschema:"properties that must not be empty"`
+	Missing []string       `json:"missing,omitempty" jsonschema:"properties that must be absent or empty"`
+	Fields  []string       `json:"fields,omitempty" jsonschema:"properties to show, default all"`
+	Limit   *int           `json:"limit,omitempty" jsonschema:"notes, 1-1000, default 100"`
+}
+
 type readInput struct {
 	Path   string `json:"path"`
 	Offset *int   `json:"offset,omitempty" jsonschema:"first line, from 1"`
@@ -62,6 +73,12 @@ type editInput struct {
 	Old  string `json:"old"`
 	New  string `json:"new"`
 	Key  string `json:"idempotency_key,omitempty"`
+}
+
+type setInput struct {
+	Path   string         `json:"path"`
+	Set    map[string]any `json:"set,omitempty" jsonschema:"property: string, number, boolean or list of these"`
+	Remove []string       `json:"remove,omitempty" jsonschema:"properties to take out"`
 }
 
 type createInput struct {
@@ -90,9 +107,11 @@ func (s *Server) addTools(server *mcp.Server) {
 	m := s.manager
 	addTool(s, server, reads("find_notes", "Find notes, other files and folders by name. Without regexp and glob, lists everything in folder. Folders end with a slash. Files other than .md show their size."), m.toolFind)
 	addTool(s, server, reads("search_notes", "Search in the text of Markdown notes, line by line. query is a Rust regular expression, unless fixed is set. Letter case matters: start query with (?i) to ignore it."), m.toolSearch)
+	addTool(s, server, reads("query_notes", `List the .md notes whose properties (YAML frontmatter) match all conditions, and show the properties. Example: {"where": {"status": ["reading", "next"], "tags": "book"}, "missing": ["rating"], "fields": ["author"]}. A list matches if one of its elements is equal. Letter case does not matter. A link matches by its target, note name or alias. Not possible: ranges of dates or numbers, tags in the text (use search_notes).`), m.toolQuery)
 	addTool(s, server, reads("read_note", "Read a note. Also returns its version, which other tools need, and says if there is more to read with offset. Shows PNG, JPEG, GIF and WebP images of up to 2 MiB. For other files that are not text, use get_download_url."), m.toolRead)
 	addTool(s, server, changes("append_to_note", "Add text at the end of a note, on a new line. Creates the note if needed. A repeated call adds the text again, unless both have the same idempotency_key (any unique text).", false, false, ""), m.toolAppend)
 	addTool(s, server, changes("edit_note", "Replace old by new in a note. old must be in the note exactly once, with the same spaces and line breaks: include text around it if needed. An empty new deletes old. idempotency_key (any unique text) makes it safe to repeat the call.", true, false, ""), m.toolEdit)
+	addTool(s, server, changes("set_properties", `Set or remove properties (YAML frontmatter) of a note, and leave everything else in it as it is. Example: {"path": "books/a.md", "set": {"status": "done", "tags": ["book", "poetry"]}, "remove": ["rating"]}. A list replaces the whole list. Safe to repeat. Refuses what it cannot change safely, such as nested properties and values on several lines: use edit_note for those.`, true, true, ""), m.toolSet)
 	addTool(s, server, changes("create_note", "Create a note, and its folders. Never replaces an existing note.", false, true,
 		"Wait about ten seconds, then use read_note. If the note has your text, it was stored. If it does not exist, make the same call again. If it has other text, somebody else created it: do not replace that."), m.toolCreate)
 	addTool(s, server, changes("replace_note", "Replace the whole text of a note. Prefer edit_note or append_to_note, which cannot lose the rest of it. version is from read_note, after reading all of the note; refused if the note has changed since.", true, true,
@@ -144,13 +163,7 @@ func (m *Manager) toolSearch(ctx context.Context, in searchInput) (answer, error
 	if result.Truncated {
 		lines = append(lines, "INCOMPLETE: there is more than this. Search for something more specific, or in one folder, or set a higher limit.")
 	}
-	for _, warning := range result.Warnings {
-		if strings.HasPrefix(warning, notDownloaded) {
-			_, paths, _ := strings.Cut(warning, ": ")
-			warning = notDownloaded + " (notes_status says why): " + paths
-		}
-		lines = append(lines, "Warning: "+m.withoutPlaces(warning))
-	}
+	lines = append(lines, m.warningLines(result.Warnings)...)
 	if len(result.Matches) == 0 {
 		lines = append(lines, "No matches.")
 	}
@@ -169,6 +182,48 @@ func (m *Manager) toolSearch(ctx context.Context, in searchInput) (answer, error
 			line += " [the line goes on]"
 		}
 		lines = append(lines, line)
+	}
+	return answer{text: strings.Join(lines, "\n")}, nil
+}
+
+func (m *Manager) warningLines(warnings []string) []string {
+	var lines []string
+	for _, warning := range warnings {
+		if strings.HasPrefix(warning, notDownloaded) {
+			_, paths, _ := strings.Cut(warning, ": ")
+			warning = notDownloaded + " (notes_status says why): " + paths
+		}
+		lines = append(lines, "Warning: "+m.withoutPlaces(warning))
+	}
+	return lines
+}
+
+func (m *Manager) toolQuery(ctx context.Context, in queryInput) (answer, error) {
+	query := noteQuery{scope: search{path: in.Folder}, has: in.Has, missing: in.Missing, fields: in.Fields, maxBytes: maxSearchBytes}
+	var err error
+	if query.where, err = conditionsOf("where", in.Where); err != nil {
+		return answer{}, err
+	}
+	if query.not, err = conditionsOf("not", in.Not); err != nil {
+		return answer{}, err
+	}
+	if err := query.check(in.Glob, in.Limit); err != nil {
+		return answer{}, err
+	}
+	result, err := m.queryNotes(ctx, query)
+	if err != nil {
+		return answer{}, err
+	}
+	var lines []string
+	if result.Truncated {
+		lines = append(lines, "INCOMPLETE: there can be more notes than these. Use folder, glob or more conditions, show fewer properties with fields, or set a higher limit.")
+	}
+	lines = append(lines, m.warningLines(result.Warnings)...)
+	if len(result.Notes) == 0 {
+		lines = append(lines, "No notes match.")
+	}
+	for _, note := range result.Notes {
+		lines = append(lines, note.text)
 	}
 	return answer{text: strings.Join(lines, "\n")}, nil
 }
@@ -383,6 +438,21 @@ func (m *Manager) toolEdit(ctx context.Context, in editInput) (answer, error) {
 		return answer{}, err
 	}
 	return stored("Edited", result.PutResult, result.Repeated, result.Merged), nil
+}
+
+func (m *Manager) toolSet(ctx context.Context, in setInput) (answer, error) {
+	result, changes, err := m.SetProperties(ctx, in.Path, in.Set, in.Remove, "")
+	if err != nil {
+		return answer{}, err
+	}
+	if result.Unchanged {
+		return stored("Nothing to change: the properties are as asked already in", result.PutResult, false, false), nil
+	}
+	out := stored("Changed", result.PutResult, false, result.Merged)
+	if len(changes) != 0 {
+		out.text += "\n" + strings.Join(changes, "\n")
+	}
+	return out, nil
 }
 
 func (m *Manager) toolCreate(ctx context.Context, in createInput) (answer, error) {

@@ -16,7 +16,7 @@ func guideBlocks(t *testing.T) []string {
 	for _, match := range regexp.MustCompile("(?s)```sh\n(.*?)```").FindAllStringSubmatch(agentInstructions, -1) {
 		blocks = append(blocks, match[1])
 	}
-	if len(blocks) != 5 {
+	if len(blocks) != 7 {
 		t.Fatalf("the guide has %d examples; adapt the tests", len(blocks))
 	}
 	return blocks
@@ -83,21 +83,23 @@ func TestExamplesOfTheGuide(t *testing.T) {
 			to := strings.Index(blocks[1], "# Create a note")
 			run(blocks[1][from:to], `"repeated": true`)
 
-			search := run(blocks[2], "projects/Garden.md", `"files"`)
+			search := run(blocks[2], "projects/Garden.md", `"matches"`)
 			if strings.Contains(search, "old/first.md") {
 				t.Fatalf("the glob has no effect: %s", search)
 			}
-			run(strings.Replace(blocks[3], "# ... change plan.md, then:", "echo done >> plan.md", 1), `"etag"`)
+			run(blocks[3], `"path": "projects/Garden.md"`, `"truncated": false`)
+			run(blocks[4], `"tags: added [home]"`)
+			run(strings.Replace(blocks[5], "# ... change plan.md, then:", "echo done >> plan.md", 1), `"etag"`)
 			want := map[string]string{
 				"projects/My plan.md":   "# Plan\n- [x] call Ann\ndone\n",
-				"projects/Garden.md":    "---\nstatus: done\n---\nTODO (urgent)\n",
+				"projects/Garden.md":    "---\nstatus: done\ntags:\n  - home\n---\nTODO (urgent)\n",
 				"projects/old/first.md": "TODO (urgent)\n",
 				"projects/seeds.md":     "# Seeds\n\nBuy beans.\n",
 				"daily/2026-12-27.md":   "- 14:05 called Ann\n",
 				"inbox/idea.md":         "idea\n",
 			}
 			h.requireContents(want)
-			run(blocks[4], `"to": "projects/idea.md"`)
+			run(blocks[6], `"to": "projects/idea.md"`)
 			delete(want, "inbox/idea.md")
 			h.requireContents(want)
 			if _, there := h.remote.Contents()["inbox/"]; there {
@@ -119,14 +121,14 @@ func TestMergeOfTheGuide(t *testing.T) {
 	shells(t)
 	h := newGuideHarness(t)
 	blocks := guideBlocks(t)
-	edited := strings.Replace(blocks[3], "# ... change plan.md, then:", `
+	edited := strings.Replace(blocks[5], "# ... change plan.md, then:", `
 		(echo first; cat before.md) > plan.md
 		api -X PUT -H "If-Match: $etag" -d "$(cat before.md)
 - by another device
 " "$base/notes/$path"
 		if api -X PUT -H "If-Match: $etag" --data-binary @plan.md "$base/notes/$path"; then exit 9; fi
 		api -D headers -o theirs.md "$base/notes/$path"
-		`+strings.Split(blocks[3], "\n")[2]+`
+		`+strings.Split(blocks[5], "\n")[2]+`
 		`+merge, 1)
 	if out, err := h.shell(t.TempDir(), "sh", "-c", blocks[0]+edited); err != nil || !strings.Contains(out, "merge your intended change") {
 		t.Fatalf("%v\n%s", err, out)
@@ -176,7 +178,7 @@ func TestTheGuideStartsWithTheEverydayRequests(t *testing.T) {
 			t.Errorf("%s comes too late", part)
 		}
 	}
-	if len(agentInstructions) > 9000 {
+	if len(agentInstructions) > 10700 {
 		t.Errorf("the guide has %d bytes; agents read it in every session", len(agentInstructions))
 	}
 }
