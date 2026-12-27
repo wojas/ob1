@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -467,21 +468,23 @@ func BenchmarkQuery(b *testing.B) {
 	}
 }
 
-// TestQueryTime shows the time for a large vault, with the files.
+// TestQueryTime shows the time for a large vault, with the files. It only runs if asked,
+// because creating the notes takes time from the tests that run next to it.
 func TestQueryTime(t *testing.T) {
-	if testing.Short() {
-		t.Skip("creates thousands of notes")
+	count, _ := strconv.Atoi(os.Getenv("OB1_TEST_QUERY_NOTES"))
+	if count <= 0 {
+		t.Skip("set OB1_TEST_QUERY_NOTES to a number of notes, such as 3000")
 	}
 	files := map[string][]byte{}
-	for i := range 3000 {
+	for i := range count {
 		files[fmt.Sprintf("%02d/%04d.md", i%40, i)] = append(properties(fmt.Sprintf("status: reading\npages: %d\ntags: [book, fiction]\nauthor: \"[[Ann Bee]]\"\nstarted: 2026-12-25", i)), strings.Repeat("text\n", 500)...)
 	}
 	h := newAPIHarness(t, files)
 	for range 3 {
 		started := time.Now()
-		got := h.query("where", "status=reading", "where", "pages=2999")
+		got := h.query("where", "status=reading", "where", fmt.Sprintf("pages=%d", count-1))
 		t.Logf("%d notes in %s", len(files), time.Since(started))
-		if got.paths() != "39/2999.md" {
+		if got.paths() != fmt.Sprintf("%02d/%04d.md", (count-1)%40, count-1) {
 			t.Fatalf("%+v", got)
 		}
 	}
