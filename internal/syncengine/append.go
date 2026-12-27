@@ -28,6 +28,12 @@ type AppendOptions struct {
 	// not appended twice, also if the outcome of the first call was unknown, and after a
 	// restart. See Keys for how long it is remembered.
 	Key string
+	// Accept can refuse what the file would have after the append. exists says whether
+	// there is a file already. Nil accepts everything.
+	Accept func(body []byte, exists bool) error
+	// Rule names what Accept demands, as one word. A call with the same Key and another Rule
+	// is another request.
+	Rule string
 }
 
 // AppendResult describes a version that the server has stored.
@@ -65,7 +71,8 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 	defer e.endWrite()
 	defer func() { err = e.withCreated(err) }()
 
-	request := vaultcrypto.PlaintextHash([]byte(strconv.Quote(path) + fmt.Sprint(opts.NoNewline, opts.MustExist) + string(text)))
+	// Without a Rule, this is what earlier versions recorded.
+	request := vaultcrypto.PlaintextHash([]byte(opts.Rule + strconv.Quote(path) + fmt.Sprint(opts.NoNewline, opts.MustExist) + string(text)))
 	var earlier *KeyRecord
 	if opts.Key != "" {
 		var err error
@@ -121,6 +128,11 @@ func (e *Engine) Append(ctx context.Context, path string, text []byte, opts Appe
 		}
 
 		body := appended(old, text, opts)
+		if opts.Accept != nil && (exists || !opts.MustExist) {
+			if err := opts.Accept(body, exists); err != nil {
+				return AppendResult{}, err
+			}
+		}
 		result := AppendResult{PutResult: PutResult{Path: target, Hash: vaultcrypto.PlaintextHash(body), Size: int64(len(body))}, Created: !exists}
 		record := KeyRecord{Operation: "append", Request: request, Path: target, Base: base, Before: before, Result: result.Hash, Size: result.Size}
 		if opts.Key != "" {
@@ -199,6 +211,9 @@ func (e *Engine) mergeAppend(ctx context.Context, result AppendResult, text []by
 		}
 		var next *Overwritten
 		body := appended(theirs, text, opts)
+		if err == nil && opts.Accept != nil {
+			err = opts.Accept(body, true)
+		}
 		hash := vaultcrypto.PlaintextHash(body)
 		if err == nil {
 			_, next, err = e.send(ctx, result.Path, version{hash: hash, size: int64(len(body))}, body, func(current *Version) error {

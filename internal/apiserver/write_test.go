@@ -235,10 +235,23 @@ func TestPutWithoutABody(t *testing.T) {
 	put("a.md?empty=true", "If-Match", etagOf("old")).require(t, http.StatusPreconditionFailed)
 	h.requireContents(map[string]string{"a.md": "text", "empty.md": ""})
 
-	put("new.md", "If-None-Match", "*").require(t, http.StatusOK)
-	put("empty.md", "If-Match", etagOf("")).require(t, http.StatusOK)
+	// Every write that leaves an empty file needs the parameter.
+	put("new.md").require(t, http.StatusBadRequest, "no text", "?empty=true")
+	put("new.md", "If-None-Match", "*").require(t, http.StatusBadRequest, "no text", "?empty=true")
+	put("empty.md", "If-Match", etagOf("")).require(t, http.StatusBadRequest, "?empty=true")
+	h.post("/api/append/new.md", "").require(t, http.StatusBadRequest, "nothing to append", "?empty=true")
+	h.post("/api/append/a.md", "").require(t, http.StatusBadRequest, "nothing to append")
+	h.requireContents(map[string]string{"a.md": "text", "empty.md": ""})
+
+	put("new.md?empty=true", "If-None-Match", "*").require(t, http.StatusOK)
+	put("empty.md?empty=true", "If-Match", etagOf("")).require(t, http.StatusOK)
+	h.post("/api/append/b.md?empty=true&must_exist=true", "").require(t, http.StatusNotFound)
+	h.post("/api/append/b.md?empty=true", "", "Idempotency-Key", "k").require(t, http.StatusOK, `"created": true`, `"size": 0`)
+	h.post("/api/append/b.md?empty=true", "", "Idempotency-Key", "k").require(t, http.StatusOK, `"repeated": true`)
+	h.post("/api/append/a.md?empty=true", "").require(t, http.StatusBadRequest, "nothing to append")
+	h.requireContents(map[string]string{"a.md": "text", "b.md": "", "empty.md": "", "new.md": ""})
 	put("a.md?empty=true", "If-Match", etagOf("text")).require(t, http.StatusOK, `"size": 0`)
-	h.requireContents(map[string]string{"a.md": "", "empty.md": "", "new.md": ""})
+	h.requireContents(map[string]string{"a.md": "", "b.md": "", "empty.md": "", "new.md": ""})
 }
 
 func TestHintsOfErrors(t *testing.T) {

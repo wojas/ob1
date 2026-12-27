@@ -69,6 +69,12 @@ func (r NameRules) key(vaultPath string) string {
 	return vaultPath
 }
 
+// NameKey returns the same string for all paths that are one file on some system, whatever
+// the rules of this one are.
+func NameKey(vaultPath string) string {
+	return NameRules{FoldsCase: true, FoldsUnicode: true}.key(vaultPath)
+}
+
 // probeNameRules finds out by creating a file in dir.
 func probeNameRules(dir *os.Root) (NameRules, error) {
 	name := tempName("probe") + "-a\u00e9"

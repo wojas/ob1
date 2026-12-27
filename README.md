@@ -39,7 +39,7 @@ ob1 pull --delete-unknown     # mirror remote deletions for non-hidden files
 ob1 put path/to/note.md       # upload specific files
 ob1 experimental mv note.md archive/note.md # experimental rename/move (see warning below)
 ob1 rm path/to/note.md        # remove remote + local copy (local backup by default)
-ob1 api --listen 127.0.0.1:27123 # run the safer local REST API for agents
+ob1 api --listen 127.0.0.1:27123 # run the MCP server for agents, and the REST API for scripts
 ```
 
 Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that directory to your vault. All subsequent commands operate relative to this directory.
@@ -59,7 +59,7 @@ Running `ob1 vault setup` in a directory creates a `.ob1/` folder that ties that
 | `get <file> [...]` | Download specific files. Skips files that are already up to date locally. Use `--merge` to merge text changes instead of overwriting. |
 | `pull` | Download all remote files. Use `--only-notes` to limit to `.md` files, `--merge` to merge text changes, and `--delete-unknown` to remove non-hidden local files that no longer exist remotely. Existing files are backed up before overwrite or deletion unless `--no-backup` is set. Local files are compared by hash, not only by size and time. |
 | `put <file> [...]` | Upload local files to the vault. Skips unchanged files. |
-| `api --listen <host:port>` | Run an authenticated local REST API for safer agent access to vault files. Requires an explicit listen address and binds only to loopback unless `--allow-non-loopback` is set. `--mirror <dir>` keeps the notes in a read-only folder that agents may read directly. `--git-repo <path>` commits every change to a git repository. |
+| `api --listen <host:port>` | Run an authenticated local MCP server for AI agents, and a REST API for scripts, for safer access to vault files. Requires an explicit listen address and binds only to loopback unless `--allow-non-loopback` is set. `--mirror <dir>` keeps the notes in a read-only folder that scripts may read directly. `--git-repo <path>` commits every change to a git repository. |
 | `experimental` | Experimental commands with known sync bugs. Do not use on production data. |
 | `experimental mv <source> <destination>` | Move or rename a remote file and its local copy. Destination must include a filename (directory paths like `archive/` are rejected). If the local destination exists, it is backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
 | `rm <file> [...]` | Remove remote files from the vault and remove local copies. Local files are backed up by default; pass `--no-backup` to disable backups. Folders are not supported yet. |
@@ -84,10 +84,17 @@ every piece of an upload.
 `api` does not support `--dry-run` because startup may create `.ob1/api-auth.json`,
 `.ob1/api-cache/` and the repository of `--git-repo`.
 
-## Safe Notes API
+## Notes for AI agents: MCP and REST
 
-`ob1 api --listen 127.0.0.1:27123` starts a long-running local API intended for
-AI agents and other automation. Every request under `/api` requires:
+`ob1 api --listen 127.0.0.1:27123` starts a long-running local server for AI agents and
+other automation. **Agents use its MCP server**, at `/mcp`: tools of the Model Context Protocol
+such as `search_notes`, `read_note` and `edit_note`. For PDFs, photos and other files that are not text,
+they give the agent a `curl` command with a URL that works for 10 minutes. [`doc/mcp.md`](doc/mcp.md) has the list,
+and says how to connect Hermes Agent, Claude Code and others.
+
+The REST API below `/api`, the Safe Notes API, is for scripts and for agents without MCP, and
+so is the command line `contrib/note`, see `contrib/README.md`. Both have the same token and the
+same checks. Every request requires this header, except for the URLs of single transfers below `/transfer/`:
 
 ```http
 Authorization: Bearer <token>
@@ -99,10 +106,8 @@ see `doc/running-as-a-service.md`. Only one API can run per vault directory.
 The token is generated once in `.ob1/api-auth.json`. The server keeps
 a complete local mirror synchronized while running and serves reads/searches
 from that mirror. Agents should receive the bearer token from their operator or
-environment and must never read or modify `.ob1/` state directly. See
-`doc/safe-notes-api-agent-guide.md` for agent usage and recovery instructions.
-`contrib/note` is an example of a command line for agents on top of the API, see
-`contrib/README.md`.
+environment and must never read or modify `.ob1/` state directly.
+`doc/safe-notes-api-agent-guide.md` explains REST to agents that have no MCP.
 Operator diagnostics are written as JSON lines under `.ob1/api-cache/logs/`, at most
 10 files of 10 MiB and 30 days old (`--log-max-files`, `--log-max-mib`,
 `--log-max-age`).
@@ -132,7 +137,7 @@ remote listing. What it does in each kind of failure is in
   repeated, allows changes only inside of these folders of the vault; both paths of a rename
   must be inside. The folders themselves cannot be deleted. `GET /api/status` shows the limit as `writes`.
 - With `--mirror <dir>`, the mirror is in a visible folder with read-only files, which
-  agents may read directly. The folder must be empty or not exist the first time, and
+  scripts may read directly. The MCP tools do not tell agents about it. The folder must be empty or not exist the first time, and
   must be outside of the vault directory. To move it later, stop the API, move the
   folder, and add `--mirror-moved` for one start.
 - The folders of the mirror are read-only too, except on Windows, so that a direct edit fails
@@ -169,6 +174,8 @@ remote listing. What it does in each kind of failure is in
   filesystem cannot keep both, one keeps its name in the mirror. The other is
   kept in `.ob1/api-cache/collisions/`: `GET`, `PUT` and `DELETE` work as usual,
   but search does not find it and says so.
+- A write that would leave an empty file needs `?empty=true`. The MCP tools never leave a note
+  that is empty or only has whitespace.
 - Writing needs the exact path of a note. Changes return `409` if only a
   note exists whose name differs in letter case or Unicode form. Reads accept any
   Unicode form and return the exact path in `X-Ob1-Path`.
@@ -188,12 +195,14 @@ Useful endpoints:
 
 | Endpoint | Description |
 |---|---|
+| `POST /mcp` | MCP server for agents (Streamable HTTP), see `doc/mcp.md`. |
+| `GET`, `PUT /transfer/<token>/<name>` | Transfer of files with a URL from the tools `get_download_url` and `get_upload_url`. |
 | `GET /api` | Agent instructions with examples and constraints. |
 | `GET /api/status` | State of the synchronization and the mirror, as JSON. |
 | `GET /api/notes/<path>` | Return a file body with `ETag` and `X-Ob1-ETag`, or list a folder. |
 | `GET /api/list?regexp=<re>` | List the whole vault, optionally filtered by Go regexp (`ignore_case=true` ignores letter case) and to one folder (`path=<folder>`). |
-| `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`; `If-None-Match: *` creates only. An empty body needs `?empty=true` to replace a file that is not empty. |
-| `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. |
+| `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`; `If-None-Match: *` creates only. An empty body needs `?empty=true`, also for a new file. |
+| `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. To create an empty file, `?empty=true` is needed. |
 | `POST /api/edit/<path>` | Replace a piece of text: `{"old": "a", "new": "b"}`. Refused unless `old` is in the current text exactly once. No `If-Match` needed. |
 | `POST /api/rename` | Rename or move a file: `{"from": "a.md", "to": "b.md"}`. Requires `If-Match` with the ETag of the source. |
 | `DELETE /api/notes/<path>` | Delete a file, which requires `If-Match`, or an empty folder. |

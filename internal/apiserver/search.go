@@ -3,6 +3,7 @@ package apiserver
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,7 @@ type search struct {
 	context  int
 	maxCount int // per file; 0 for no limit
 	limit    int // of matches in all files together, or of files with filesOnly
+	maxBytes int // of text in the result; 0 for maxMatchBytes
 }
 
 func (s *Server) handleRipgrep(w http.ResponseWriter, r *http.Request) {
@@ -102,49 +104,54 @@ func parseSearch(r *http.Request) (search, error) {
 		word:       params.bool("word"),
 		multiline:  params.bool("multiline"),
 	}
-	if query.pattern == "" {
-		params.fail("q is required", "Pass the search text in q. Do not pass ripgrep flags there; use the documented query parameters instead.")
+	context, maxCount, limit := params.int("context"), params.int("max_count"), params.int("limit")
+	query.path = params.one("path")
+	if params.err != nil {
+		return search{}, params.err
 	}
-	if strings.ContainsRune(query.pattern, 0) {
-		params.fail("q has a NUL byte", "Search for text.")
+	return query, query.check(context, maxCount, limit)
+}
+
+// check validates everything that comes from the client, and sets the numbers, for which
+// nil means the default.
+func (q *search) check(context *int, maxCount *int, limit *int) (err error) {
+	if q.pattern == "" {
+		return errHTTP(http.StatusBadRequest, "q is required", "Pass the search text in q. Do not pass ripgrep flags there; use the documented query parameters instead.").
+			tools("query is empty", "Give the text to search for in query.")
 	}
-	if value := params.one("path"); value != "" {
-		var err error
-		if query.path, err = validateVaultPath(value, false); err != nil && params.err == nil {
-			params.err = err
+	if strings.ContainsRune(q.pattern, 0) {
+		return errHTTP(http.StatusBadRequest, "q has a NUL byte", "Search for text.").tools("query has a NUL byte", "")
+	}
+	if q.path != "" {
+		if q.path, err = validateVaultPath(q.path, false); err != nil {
+			return err
 		}
 	}
-	if len(query.globs) > maxGlobs {
-		params.fail(fmt.Sprintf("more than %d globs", maxGlobs), "Use fewer globs, or path to search in one folder.")
+	if len(q.globs) > maxGlobs {
+		return errHTTP(http.StatusBadRequest, fmt.Sprintf("more than %d globs", maxGlobs), "Use fewer globs, or path to search in one folder.")
 	}
-	for _, glob := range query.globs {
+	for _, glob := range q.globs {
 		if strings.TrimLeft(glob, "!") == "" || len(glob) > 500 || strings.ContainsFunc(glob, func(c rune) bool { return c < 0x20 || c == 0x7f }) {
-			params.fail("invalid glob", "Send a glob such as projects/** or *.canvas, or !archive/** to leave files out. Repeat the parameter for more than one.")
+			return errHTTP(http.StatusBadRequest, "invalid glob", "Send a glob such as projects/** or *.canvas, or !archive/** to leave files out. Repeat the parameter for more than one.").
+				tools("", "Give a glob such as projects/**, or !archive/** to leave files out.")
 		}
 	}
-	if value := strings.TrimSpace(params.one("context")); value != "" {
-		var ok bool
-		if query.context, ok = boundedInt(value, 0, 5); !ok {
-			params.fail("context must be between 0 and 5", "Retry with context set to an integer from 0 through 5.")
-		}
+	var ok bool
+	if q.context, ok = inRange(context, 0, 0, 5); !ok {
+		return errHTTP(http.StatusBadRequest, "context must be between 0 and 5", "Retry with context set to an integer from 0 through 5.")
 	}
-	if value := strings.TrimSpace(params.one("max_count")); value != "" {
-		var ok bool
-		if query.maxCount, ok = boundedInt(value, 1, 1000); !ok {
-			params.fail("max_count must be between 1 and 1000", "Retry with max_count set to an integer from 1 through 1000.")
-		}
+	if q.maxCount, ok = inRange(maxCount, 0, 1, 1000); !ok {
+		return errHTTP(http.StatusBadRequest, "max_count must be between 1 and 1000", "Retry with max_count set to an integer from 1 through 1000.")
 	}
-	query.limit = defaultLimit
-	if query.filesOnly {
-		query.limit = maxMatchFiles
+	preset := defaultLimit
+	if q.filesOnly {
+		preset = maxMatchFiles
 	}
-	if value := strings.TrimSpace(params.one("limit")); value != "" {
-		var ok bool
-		if query.limit, ok = boundedInt(value, 1, maxMatches); !ok {
-			params.fail("limit must be between 1 and 1000", "Retry with limit set to an integer from 1 through 1000. For more, search in one folder after the other with path.")
-		}
+	if q.limit, ok = inRange(limit, preset, 1, maxMatches); !ok {
+		return errHTTP(http.StatusBadRequest, "limit must be between 1 and 1000", "Retry with limit set to an integer from 1 through 1000. For more, search in one folder after the other with path.").
+			tools("", "Retry with limit set to an integer from 1 through 1000. For more, search in one folder after the other.")
 	}
-	return query, params.err
+	return nil
 }
 
 // args returns the arguments of rg. The values of the client are the pattern and
@@ -222,7 +229,8 @@ func (m *Manager) search(ctx context.Context, query search) (*SearchResult, erro
 	}
 	rg, err := findRipgrep()
 	if err != nil {
-		return nil, errHTTP(http.StatusServiceUnavailable, "search is not available: "+err.Error(), "Tell the operator to install ripgrep, so that rg is in the PATH of the API. Until then, use GET /api/list?regexp=... to find notes by path, and GET to read them.")
+		return nil, errHTTP(http.StatusServiceUnavailable, "search is not available: "+err.Error(), "Tell the operator to install ripgrep, so that rg is in the PATH of the API. Until then, use GET /api/list?regexp=... to find notes by path, and GET to read them.").
+			tools("", "Tell the user that ripgrep has to be installed, so that rg is in the PATH of ob1 api. Until then, use find_notes and read_note.")
 	}
 	result := &SearchResult{}
 	if query.filesOnly {
@@ -234,7 +242,8 @@ func (m *Manager) search(ctx context.Context, query search) (*SearchResult, erro
 	mirrored := true
 	if query.path != "" {
 		if query.path, mirrored, err = m.engine.Find(query.path); errors.Is(err, os.ErrNotExist) {
-			return nil, errHTTP(http.StatusNotFound, "path does not exist", "Letter case matters in path. Call GET /api/list?ignore_case=true&regexp=... to find the folder or file to search in, or leave path out to search everything.")
+			return nil, errHTTP(http.StatusNotFound, "path does not exist", "Letter case matters in path. Call GET /api/list?ignore_case=true&regexp=... to find the folder or file to search in, or leave path out to search everything.").
+				tools("folder does not exist", "Letter case matters. Use find_notes to look for the folder, or leave folder out to search everything.")
 		} else if err != nil {
 			return nil, err
 		}
@@ -247,7 +256,7 @@ func (m *Manager) search(ctx context.Context, query search) (*SearchResult, erro
 		return nil, httpError{
 			status:     http.StatusServiceUnavailable,
 			message:    fmt.Sprintf("the local copy of %q is missing, so it cannot be searched", query.path),
-			hint:       "Do not conclude that nothing matches. The API restores the copy now. Wait for the time in Retry-After and send the same request again.",
+			hint:       "Do not conclude that nothing matches. The API restores the copy now. Wait for the time in retry_after_seconds and send the same request again.",
 			retryAfter: 2 * time.Second,
 		}
 	}
@@ -270,6 +279,8 @@ func findRipgrep() (string, error) {
 	return exec.LookPath("rg")
 }
 
+const notDownloaded = "not searched, because they are not downloaded"
+
 // warnUnsearched names the files that ripgrep cannot find. absent is what
 // syncengine.Engine.Absent returned.
 func (m *Manager) warnUnsearched(query *search, absent []string, result *SearchResult) {
@@ -278,8 +289,8 @@ func (m *Manager) warnUnsearched(query *search, absent []string, result *SearchR
 		paths []string
 		why   string
 	}{
-		{collisions, "not searched, because the filesystem of the API cannot keep their names next to similar ones; read them with GET"},
-		{missing, "not searched, because they are not downloaded; see mirror.pending and mirror.unavailable in GET /api/status"},
+		{collisions, "not searched, because the filesystem of the API cannot keep their names next to similar ones; reading them works"},
+		{missing, notDownloaded + "; see mirror.pending and mirror.unavailable in the status"},
 		{absent, "not searched, because something removed their local copies; the API restores them now, so search again in a few seconds"},
 	} {
 		var paths []string
@@ -328,7 +339,7 @@ func (m *Manager) runRipgrep(ctx context.Context, rg string, query *search, resu
 	switch {
 	case timedOut && !finished:
 		result.Truncated = true
-		result.Warnings = append(result.Warnings, fmt.Sprintf("the search was stopped after %s; search in one folder with path, or for something simpler", m.searchTimeout))
+		result.Warnings = append(result.Warnings, fmt.Sprintf("the search was stopped after %s; search in one folder, or for something simpler", m.searchTimeout))
 		return nil
 	case result.Truncated:
 		return nil
@@ -356,9 +367,17 @@ func (m *Manager) runRipgrep(ctx context.Context, rg string, query *search, resu
 		case strings.Contains(message, `\n`) && !query.multiline:
 			hint = "Send multiline=true to search for text that spans lines."
 		}
-		return errHTTP(http.StatusBadRequest, message, hint)
+		toolHint := "Fix query, or set fixed to search for it literally. The syntax is that of Rust regular expressions, without look-around and backreferences."
+		switch {
+		case strings.Contains(message, "glob"):
+			toolHint = "" // the same
+		case strings.Contains(message, `\n`):
+			toolHint = "Search for text within one line. Matches across lines are not possible."
+		}
+		return errHTTP(http.StatusBadRequest, message, hint).tools("", toolHint)
 	}
-	return errHTTP(http.StatusInternalServerError, strings.TrimSpace(fmt.Sprintf("ripgrep failed: %v\n%s", errors.Join(readErr, waitErr), message)), "Retry the search. If it fails again, tell the operator, and use GET /api/list and GET /api/notes/<path> to look for the text.")
+	return errHTTP(http.StatusInternalServerError, strings.TrimSpace(fmt.Sprintf("ripgrep failed: %v\n%s", errors.Join(readErr, waitErr), message)), "Retry the search. If it fails again, tell the operator, and use GET /api/list and GET /api/notes/<path> to look for the text.").
+		tools("", "Search again. If it fails again, tell the user, and use find_notes and read_note to look for the text.")
 }
 
 // rgText is text in the output of rg, which can be any bytes.
@@ -427,7 +446,7 @@ func (m *Manager) readMatches(output io.Reader, query *search, result *SearchRes
 				matches++
 			}
 			size += len(match.Text) + len(match.Base64)
-			if size > maxMatchBytes && !query.filesOnly {
+			if size > cmp.Or(query.maxBytes, maxMatchBytes) && !query.filesOnly {
 				result.Matches = append(result.Matches, found...)
 				result.Truncated = true
 				return false, nil

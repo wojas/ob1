@@ -279,6 +279,21 @@ func (m *mirror) read(vaultPath string, side bool) ([]byte, error) {
 	return root.ReadFile(name)
 }
 
+// readUpTo is read for a file that should have size bytes. Of a larger one, which
+// something else has put there, it returns only one byte more than that.
+func (m *mirror) readUpTo(vaultPath string, side bool, size int64) ([]byte, error) {
+	root, name := m.locate(vaultPath, side)
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	var body bytes.Buffer
+	body.Grow(int(size) + bytes.MinRead) // so that it is not copied while it grows
+	_, err = io.Copy(&body, io.LimitReader(file, size+1))
+	return body.Bytes(), err
+}
+
 // stat is Lstat for a path without symbolic links in it. If a parent is not a
 // folder, there is no such file.
 func (m *mirror) stat(vaultPath string, side bool) (os.FileInfo, error) {

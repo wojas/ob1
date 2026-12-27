@@ -58,7 +58,7 @@ stop in time, it is kept until the process ends.
 
 ## Authentication
 
-Every `/api` request requires:
+Every request requires:
 
 ```http
 Authorization: Bearer <token>
@@ -648,8 +648,8 @@ Writes raw request bytes as a vault file.
   human copy/paste mistakes.
 - Missing `If-Match` for an existing file returns `428 Precondition Required`.
 - Non-matching `If-Match` returns `412 Precondition Failed`.
-- An empty body for a file that is not empty returns `400`, unless `?empty=true` is given: a
-  failed shell pipeline sends one. New files may be empty. Other parameters return `400`.
+- An empty body returns `400`, unless `?empty=true` is given: a failed shell pipeline sends one.
+  That goes for new files and files that are empty already, too. Other parameters return `400`.
 - A path that exists as a folder returns `409 Conflict`.
 - Successful writes return the new `ETag` and a small JSON response with the `path`
   that was written.
@@ -722,7 +722,8 @@ Deletes a vault file, or an empty folder.
 
 ### `POST /api/append/{path}`
 
-Adds the request body, which must be UTF-8 text and not empty, at the end of a file.
+Adds the request body, which must be UTF-8 text and not empty, at the end of a file. An empty
+body returns `400`. Only with `?empty=true`, it creates an empty file if there is none.
 
 - The text goes after the version that the server has at that moment. If the mirror does
   not have that version yet, it is downloaded first.
@@ -832,6 +833,7 @@ If-Match: "abc123..."
   match: `412`.
 - Both paths are complete vault paths with the rules above. A path that starts or ends
   with a slash returns `400`.
+- `400`: the JSON is not valid UTF-8, or has half of a surrogate pair as a `\u` escape.
 - `resume` is optional. `true` says that an earlier attempt was interrupted, see below. Do
   not send it otherwise.
 - `409 Conflict`: the source is a folder, the target exists or is a folder, a path
@@ -1010,6 +1012,94 @@ if the server does not send its own change back. The replaced version is reporte
 `overwrote`, and stays in the version history of the note in Obsidian. An append or edit is
 repeated on top of it if possible. Writes through the API itself are sent one by one
 and cannot overwrite each other.
+
+## MCP Server
+
+`/mcp` offers the same operations as tools of the Model Context Protocol. `doc/mcp.md` lists
+them. It is a second front of the same functions, not of the REST API:
+
+- Path rules, preconditions, edits, keys and search parameters, and
+  the errors with their hints belong to the functions that both fronts call. A test compares
+  both for each operation. The handlers only read requests and write replies.
+- An error has the same words in both, except where these name parts of an HTTP request. For
+  that case, it has a second message or hint, next to the first one in the code. The text of a
+  tool never tells an agent to send an HTTP request.
+- The transport is Streamable HTTP without sessions, with JSON replies, so `GET` and `DELETE`
+  return `405`. There are no notifications, resources, prompts or requests to the client.
+- The token is checked first, as for `/api`. Before that, a request with an `Origin` header
+  whose host is not `localhost` or a loopback address gets `403`. The SDK refuses requests to
+  a loopback address with any other name in `Host`.
+- Results only have text, and images from `read_note`: no `structuredContent`, and no `outputSchema` in
+  the list of tools. Clients differ in which of the two they show to the agent, so with both, a part of them
+  would miss what is only in one. Versions, URLs and commands are on lines of their own, after a label.
+- A refused call is a result with `isError`. Its text has the error, the hint, and the
+  additional fields of the REST reply, such as `retry_after_seconds`. Protocol errors are only
+  for calls of unknown tools and malformed messages.
+- When the reply would be `502` or `504`, the text begins with `OUTCOME UNKNOWN`, and says for
+  each tool how to find out.
+- While the state is not `live`, every result has one line with the state and the age of the
+  mirror. The results of changes, also refused ones, have the notice of rejected changes.
+  Calls that do not fit the schema of the tool are answered by the SDK, without either line.
+- With `--read-only`, changing tools are not registered, so a call is a protocol error. With
+  `--write-path`, their descriptions name the folders. The sync engine checks every write again.
+- `rename_note` has no `resume`. The engine remembers an interrupted rename for a day, so the same
+  call completes it. After that, the hint says to delete the source if both have the same version.
+- Text with half of a surrogate pair, or that is not UTF-8, is refused, because decoding would
+  replace it. That is looked for in the JSON itself, so a genuine U+FFFD is allowed.
+- No tool leaves a note without text: a change is refused if the result would be empty or have
+  nothing but whitespace. REST only looks at files of zero bytes, and has `?empty=true`. An edit
+  or append is also not made again on top of a version of another device if that would be the
+  result; then the reply has `overwrote`. A rename does not look at the text.
+- No tool, error or instruction says where files are on the disk, and none mentions the mirror
+  folder: agents with these tools have no reason to go there. Paths of the API in the texts of
+  errors are replaced. The REST API still has them, for operators and scripts.
+- `read_note` returns a PNG, JPEG, GIF or WebP file of up to 2 MiB as image content, recognized
+  by its first bytes. For a larger one, and any other file that is not UTF-8, it returns the type
+  and size, and names `get_download_url`.
+- `read_note` decides from the size in the index and the extension whether it returns content at
+  all. If not, the file is not opened, and the version is the one in the index. Otherwise the
+  whole file is read once, at most 8 MiB, because its hash has to be that of the version. A larger
+  note is never returned in part: the result has its size and version, says that it is too large, and names `get_download_url`.
+- Results are smaller than those of REST, because they fill the context of an agent: 200 paths,
+  48 KiB of matches, 2000 lines or 64 KiB of a note. Each says when it is not complete.
+- The list of tools and the instructions together have at most 7424 bytes. A test checks that.
+
+### Transfers
+
+`get_download_url` and `get_upload_url` return a `curl` command with a URL
+`/transfer/<token>/<name>`, for files that are not text.
+
+- The route is the only one without the bearer token. A test walks the table of routes. The token
+  has at least 128 random bits. Only its hash is kept, in memory, and compared in constant time. It
+  lives 10 minutes. Of at most 100 URLs, expired and used ones make place, oldest first; if there
+  is not enough, no URL of the call is issued.
+- The token is in no log, error or status: the request log only has `/transfer`, and `(unknown)`
+  for a path that is no endpoint. A second line has the path in the vault and the outcome.
+- `to` and `local_file` name files on the side of the agent. They only go into the command, quoted for
+  `sh`, except that a leading `~/` is the home folder. The server neither opens nor checks them, but refuses
+  a line break or NUL, because the command has to be one line.
+- The base of a URL is the local address of the connection that the MCP request came in on. The port
+  in `Host` has to be the same, and so does an IP address in it, except that all loopback
+  addresses are equal. Otherwise there is no URL. A name cannot be checked, so it is not used.
+- A download of one file is for one version: `409` if it has changed or is gone. The copy in the
+  mirror is hashed before the first byte, and again while it is sent. The last piece is held back
+  until the hash is right, else the connection is broken off. `Range` gets `416`, because a part cannot be compared.
+- Several files are a tar archive, in the versions of the moment. All are looked up before the
+  first byte (`409` or `503`). If one is wrong later, the archive ends within a file, because GNU tar takes one
+  that ends between two files for complete. The command does not use a pipe, whose status
+  is that of `tar`: some versions accept an empty archive.
+- An archive is refused with the names of one pair if two paths, or a file and a folder of another
+  file, are equal after Unicode normalization and case folding. `separate` gives them different local names.
+- A file that the index has without a copy in the mirror gets `503`, from the tool and from the URL.
+  The error names up to ten of these files, and `retry_after_seconds` is when the last of them is tried again.
+- An upload is a `PUT` that goes through the same function as `PUT /api/notes`. The write
+  limit is checked when the URL is issued, before the body is read, and by the engine. After `200`, `502` and `504`
+  the URL is used up, and says so with `410`. `502` and `504` have the version of what was sent in
+  `uploaded_version`.
+- Unknown URLs get `404`, expired ones `410`, wrong methods `405`. All errors have the words of
+  the MCP tools, because the agent has those.
+- Two transfers run at a time, from the first byte of the body until the file is stored. A connection on which nothing moves for 30 seconds is
+  closed.
 
 ## Out Of Scope
 
