@@ -296,3 +296,17 @@ documentation and observed traffic.
   note and not the folder. So a note written in that moment is not lost.
 - Why this matters: with the third, a note that is written within about one round trip of the
   deletion would be gone from the server, except for its version history.
+
+## 2026-12-27
+
+1. What Obsidian takes as the properties of a note
+- Context: `GET /api/properties` and `query_notes` read the YAML frontmatter with rules of their own,
+  see `spec/safe-notes-api.md`.
+- Unclear: whether Obsidian applies the merge key `<<`; what it does with a property that is there
+  twice, or twice in different letter case; whether it takes a line `---` with spaces after it for the
+  end; and whether it splits a text such as `tags: a, b` into two tags.
+- Current client behavior: `<<` is a property like any other. A repeated name makes the
+  properties invalid, and two names that differ in letter case both count. The line must be exactly
+  `---`. `tags: a, b` is one value.
+- Why this matters: a query could miss a note that Obsidian shows for the same property. Notes with
+  properties that are not valid are named in a warning.

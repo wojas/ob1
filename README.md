@@ -88,7 +88,7 @@ every piece of an upload.
 
 `ob1 api --listen 127.0.0.1:27123` starts a long-running local server for AI agents and
 other automation. **Agents use its MCP server**, at `/mcp`: tools of the Model Context Protocol
-such as `search_notes`, `read_note` and `edit_note`. For PDFs, photos and other files that are not text,
+such as `search_notes`, `query_notes`, `read_note` and `edit_note`. For PDFs, photos and other files that are not text,
 they give the agent a `curl` command with a URL that works for 10 minutes. [`doc/mcp.md`](doc/mcp.md) has the list,
 and says how to connect Hermes Agent, Claude Code and others.
 
@@ -207,6 +207,7 @@ Useful endpoints:
 | `POST /api/rename` | Rename or move a file: `{"from": "a.md", "to": "b.md"}`. Requires `If-Match` with the ETag of the source. |
 | `DELETE /api/notes/<path>` | Delete a file, which requires `If-Match`, or an empty folder. |
 | `GET /api/ripgrep?q=<regexp>` | Search with ripgrep. Options: `path`, `glob`, `files_only`, `all`, `hidden`, `ignore_case`, `fixed`, `word`, `multiline`, `context`, `max_count` per file, `limit` in total (default 100 matches). |
+| `GET /api/properties?where=<name>=<value>` | List the `.md` notes whose properties (YAML frontmatter) match, with the properties. Options: `folder`, `glob`, `where`, `not`, `has`, `missing`, `field`, `limit` (default 100 notes). No ranges, and no tags in the text. |
 
 The HTTP `ETag` header is quoted as required by the HTTP spec. For easier agent
 use, JSON `etag` fields and `X-Ob1-ETag` contain the bare hash, and `If-Match`

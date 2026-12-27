@@ -581,8 +581,8 @@ when and what to commit.
 
 ### Before the first sync
 
-As long as no listing was ever received, `GET /api/notes`, `GET /api/list` and
-`GET /api/ripgrep` return `503 Service Unavailable` with `Retry-After` and the error
+As long as no listing was ever received, `GET /api/notes`, `GET /api/list`,
+`GET /api/ripgrep` and `GET /api/properties` return `503 Service Unavailable` with `Retry-After` and the error
 "initial sync in progress", never `404`. After that, only files that were not downloaded
 yet return `503`, and searches do so until all files were downloaded once or found to be
 unavailable.
@@ -938,6 +938,59 @@ Other parameters, a repeated one except `glob`, and wrong values return `400`.
   removed, it starts a scan at once, which restores them. If `path` itself is missing, the
   reply is `503` with `Retry-After`. The same goes for all searches while the mirror folder
   is gone or another one is in its place.
+
+### `GET /api/properties`
+
+Lists the notes whose properties (YAML frontmatter) match, sorted by path. It reads the start of
+every note in question for each request; there is no index, and it does not need ripgrep.
+
+| Parameter | Meaning |
+|---|---|
+| `folder` | Vault path of a folder or file, like `path` of `/api/ripgrep`. |
+| `glob` | Like there, but only once, and without `rg`. |
+| `where=name=value` | The property equals the value, or is a list with an element that does. Repeatable: another name is another condition, the same name again allows another value. |
+| `not=name=value` | Leaves out the notes for which this is so. Repeatable. |
+| `has=name` | The property is there and not empty. Repeatable. |
+| `missing=name` | The property is absent or empty. Repeatable. |
+| `field=name` | Return only these properties. Repeatable. All by default. |
+| `limit=N` | At most 1 to 1000 notes, 100 by default. |
+
+All conditions have to hold; without any, all notes match. `name=value` is split at the first `=`. At most 100 names and values.
+
+- Only `.md` files, in any letter case of that, and files in dot folders only if `folder` is in one.
+- The properties are between a first line `---`, after an optional byte order mark, and the next line
+  that is exactly `---`. Lines can end with `\r\n`. A note without that, or with nothing or only comments in
+  there, has no properties, so it only matches without `where` and `has`.
+- Names are compared without regard to letter case, and if a note has two that differ only in that, either counts.
+- Values are compared as the text in the note, without space around it, YAML quotes and regard to
+  letter case. Two decimal numbers are compared by value, exactly. A date is text.
+- A value that is one `[[wikilink]]` also equals its target, the last part of the path in that, both without `.md` and
+  `#heading`, and its alias. The value in the condition can have brackets or not.
+- For `tags` and `tag`, one leading `#` is ignored on both sides. Tags in the text are not properties.
+- A list in a list counts as its elements. A mapping equals nothing, but is not empty for `has` if it has something in it.
+- Empty are null, text of only spaces, `[]`, `{}`, and a list with only such elements. To compare with an empty value is `400`.
+- YAML aliases are replaced by what they stand for. The merge key `<<` is a property like any other.
+
+```json
+{
+  "notes": [
+    {"path": "books/a.md", "properties": {"status": "reading", "pages": 400, "tags": ["book"]}}
+  ],
+  "truncated": false,
+  "warnings": ["left out, because the YAML of their properties is not valid, ...: b.md"]
+}
+```
+
+- Numbers are written as in the note. What JSON cannot have, such as `007`, `0x1F` or `.inf`, is text, and
+  so are dates. The properties are in the order of the note.
+- `truncated` is set at `limit`, 4 MiB of text, or after 30 seconds, and `hint` says how to narrow the query.
+- `warnings` names notes of which it is not known whether they match: not downloaded, removed from
+  the mirror, properties not closed within the first 64 KiB, or not valid YAML. A property that is there
+  twice, a second YAML document, values that are more than 256 KiB with aliases replaced, or nested more than
+  32 deep count as not valid. Up to five are named for each reason.
+- Files whose names collide in the mirror are read, unlike in a search.
+- As in a search, the contents are not compared with their hash, because most of a note is not read.
+- `503` as for a search.
 
 ## Listing Shape
 

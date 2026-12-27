@@ -54,6 +54,25 @@ func (e *Engine) Open(path string) (*OpenFile, error) {
 	return out, err
 }
 
+// ReadHead calls read for a mirrored file, which reads as much of it as it needs. So the
+// contents are not compared with their hash: like a search in FilesDir, this does not notice
+// that something else changed them. An error of read means that the file cannot be read. It
+// can then be called again, from the start. The errors are those of Read.
+func (e *Engine) ReadHead(path string, read func(io.Reader) error) error {
+	return e.withCopy(path, func(ent *entry, has localCopy) error {
+		if err := e.mirror.regular(ent.path, has.side); err != nil {
+			return err
+		}
+		root, name := e.mirror.locate(ent.path, has.side)
+		file, err := root.Open(name)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		return read(file)
+	})
+}
+
 // CheckCopy returns the error of Open without reading the file, so it does not notice that
 // something else changed the contents.
 func (e *Engine) CheckCopy(path string) error {

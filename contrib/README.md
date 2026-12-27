@@ -10,6 +10,7 @@ agent can use without thinking about ETags, retries and URL encoding:
 ```sh
 note find garden
 note grep 'call (Ann|Bob)' path=projects
+note query where=status=reading missing=rating field=author
 note cat 'projects/My plan.md'
 note replace 'projects/My plan.md' '- [ ] call Ann' '- [x] call Ann'
 echo '- 14:05 called Ann' | note append daily/2026-12-27.md

@@ -17,6 +17,31 @@ import (
 // there, letter case does not matter, as everywhere in find_notes. An empty pattern matches
 // all.
 func newGlob(pattern string) (func(vaultPath string) bool, error) {
+	return compileGlob(pattern, "(?is)")
+}
+
+// newSearchGlob is newGlob with the rules of ripgrep, which search_notes has: letter case
+// matters, and a folder that is left out is left out with everything in it.
+func newSearchGlob(pattern string) (func(vaultPath string) bool, error) {
+	if !strings.HasPrefix(pattern, "!") {
+		return compileGlob(pattern, "(?s)")
+	}
+	matches, err := compileGlob(strings.TrimSuffix(pattern, "/"), "(?s)")
+	if err != nil {
+		return nil, err
+	}
+	return func(vaultPath string) bool {
+		for ; vaultPath != "."; vaultPath = path.Dir(vaultPath) {
+			if !matches(vaultPath) {
+				return false
+			}
+		}
+		return true
+	}, nil
+}
+
+// compileGlob takes the flags for the regular expression.
+func compileGlob(pattern string, flags string) (func(vaultPath string) bool, error) {
 	if pattern == "" {
 		return func(string) bool { return true }, nil
 	}
@@ -27,7 +52,7 @@ func newGlob(pattern string) (func(vaultPath string) bool, error) {
 		rest += "**"
 	}
 	expression, ok := globRegexp(rest)
-	compiled, err := regexp.Compile(expression)
+	compiled, err := regexp.Compile(flags + expression)
 	if !ok || err != nil || rest == "" {
 		return nil, errHTTP(http.StatusBadRequest, "invalid glob", `Use a pattern such as *.pdf, photos/** or *.{jpg,png}. Put a backslash before a character that you mean literally, such as \[.`)
 	}
@@ -43,7 +68,7 @@ func newGlob(pattern string) (func(vaultPath string) bool, error) {
 // globRegexp reports false if a bracket, a brace or a backslash is not complete.
 func globRegexp(glob string) (string, bool) {
 	var out strings.Builder
-	out.WriteString(`(?is)^`)
+	out.WriteString(`^`)
 	braces := false
 	for i := 0; i < len(glob); i++ {
 		switch c := glob[i]; {

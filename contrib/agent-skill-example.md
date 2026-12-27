@@ -12,6 +12,7 @@ that refuses to overwrite what somebody else has just written.
 |---|---|
 | Find a note by name | `note find garden` |
 | Search in the text | `note grep 'call (Ann\|Bob)' path=projects` |
+| Find notes by their properties | `note query where=status=reading missing=rating field=author` |
 | Read | `note cat 'projects/My plan.md'` |
 | Change a piece of text | `note replace PATH 'old text' 'new text'` |
 | Add at the end, also to a new note | `printf '%s\n' '- 14:05 called Ann' \| note append PATH` |

@@ -281,6 +281,13 @@ func TestRESTAndMCPAgree(t *testing.T) {
 		{get("/api/ripgrep?q=two&limit=1001"), "search_notes", args{"query": "two", "limit": 1001}},
 		{get("/api/ripgrep?q=two&glob=%21"), "search_notes", args{"query": "two", "glob": "!"}},
 		{get("/api/ripgrep?q=%28"), "search_notes", args{"query": "("}},
+		{get("/api/properties?missing=x"), "query_notes", args{"missing": []string{"x"}}},
+		{get("/api/properties?folder=none"), "query_notes", args{"folder": "none"}},
+		{get("/api/properties?folder=.ob1"), "query_notes", args{"folder": ".ob1"}},
+		{get("/api/properties?glob=%5B"), "query_notes", args{"glob": "["}},
+		{get("/api/properties?limit=0"), "query_notes", args{"limit": 0}},
+		{get("/api/properties?where=x%3D"), "query_notes", args{"where": args{"x": ""}}},
+		{get("/api/properties?has="), "query_notes", args{"has": []string{""}}},
 
 		{put("a.md", "x", "If-None-Match", "*"), "create_note", args{"path": "a.md", "text": "x"}},
 		{put("A.md", "x", "If-None-Match", "*"), "create_note", args{"path": "A.md", "text": "x"}},
@@ -620,7 +627,7 @@ func TestReadOnlyHints(t *testing.T) {
 		}
 	}
 	slices.Sort(marked)
-	if want := []string{"find_notes", "get_download_url", "notes_status", "read_note", "search_notes"}; !slices.Equal(marked, want) {
+	if want := []string{"find_notes", "get_download_url", "notes_status", "query_notes", "read_note", "search_notes"}; !slices.Equal(marked, want) {
 		t.Fatalf("read-only are %v", marked)
 	}
 }
@@ -665,7 +672,7 @@ func TestEveryChangingToolIsLimited(t *testing.T) {
 		return all, changing
 	}
 	all, changing := names(h.mcp().tools())
-	if _, rest := slices.BinarySearch(all, "notes_status"); len(all) != 12 || len(changing) != len(changingTools) || !rest {
+	if _, rest := slices.BinarySearch(all, "notes_status"); len(all) != 13 || len(changing) != len(changingTools) || !rest {
 		t.Fatalf("tools %v", all)
 	}
 	noPush := func(ev testserver.Event) testserver.Fault {
@@ -678,7 +685,7 @@ func TestEveryChangingToolIsLimited(t *testing.T) {
 	h.limitWrites(true)
 	h.remote.SetHook(noPush)
 	c := h.mcp()
-	if left, changes := names(c.tools()); len(left) != 5 || len(changes) != 0 {
+	if left, changes := names(c.tools()); len(left) != 6 || len(changes) != 0 {
 		t.Fatalf("read-only: %v", left)
 	}
 	for _, tool := range changing {
@@ -1128,7 +1135,7 @@ func TestMCPContextBudget(t *testing.T) {
 	}
 	instructions := c.session.InitializeResult().Instructions
 	t.Logf("tools/list %d bytes, instructions %d bytes", len(tools), len(instructions))
-	if size := len(tools) + len(instructions); size > 7424 {
+	if size := len(tools) + len(instructions); size > 8768 {
 		t.Errorf("%d bytes; shorten the descriptions", size)
 	}
 	if lines := strings.Count(instructions, "\n") + 1; lines > 15 {

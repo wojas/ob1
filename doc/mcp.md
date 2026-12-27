@@ -24,13 +24,13 @@ mcp_servers:
     url: "http://127.0.0.1:27123/mcp"
     headers:
       Authorization: "Bearer ${OB1_NOTES_TOKEN}"   # the variable goes in ~/.hermes/.env
-    # tools: {include: [find_notes, search_notes, read_note, notes_status]}   # register only these
+    # tools: {include: [find_notes, search_notes, query_notes, read_note, notes_status]}   # register only these
     # trust: untrusted   # ask the user before every tool call that is not marked read-only
 ```
 
 This is taken from the configuration reference of Hermes Agent, and was checked against the
 logic of its client: a test sends the same requests. It was not tried with a live connection.
-The four tools in the comment are marked read-only. `get_download_url` is too.
+The five tools in the comment are marked read-only. `get_download_url` is too.
 
 In the other examples, the token is in the environment variable `OB1_SAFE_NOTES_TOKEN`. Many
 clients read a JSON file like this one, with other names for some fields:
@@ -83,6 +83,7 @@ is an example of what you can add: when to change notes, and how to report that.
 |---|---|---|
 | `find_notes` | `regexp`, `folder`, `glob`, `sizes` | Paths of files and folders, with the size of files other than `.md`, or with `sizes` of all files. The Go regular expression ignores letter case, and so does `glob`, which only finds files. At most 200. |
 | `search_notes` | `query`, `fixed`, `folder`, `glob`, `context`, `limit` | Lines of Markdown notes that match a Rust regular expression, or with `fixed` a literal text. |
+| `query_notes` | `folder`, `glob`, `where`, `not`, `has`, `missing`, `fields`, `limit` | The `.md` notes whose properties (YAML frontmatter) match all conditions, with these properties. The rules are in the [specification](../spec/safe-notes-api.md#get-apiproperties). At most 48 KiB. |
 | `read_note` | `path`, `offset`, `limit` | The text and its `version`. At most 2000 lines or 64 KiB at once. |
 | `append_to_note` | `path`, `text`, `must_exist`, `idempotency_key` | Adds text on a new line at the end. Creates the note unless `must_exist` is set. |
 | `edit_note` | `path`, `old`, `new`, `idempotency_key` | Replaces `old`, which must be in the note exactly once. |

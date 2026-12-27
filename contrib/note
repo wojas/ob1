@@ -9,6 +9,9 @@ usage() {
 note find REGEXP                 paths that match, ignoring letter case
 note grep PATTERN [NAME=VALUE]   search in the text; the parameters of GET /api/ripgrep,
                                  such as path=projects, limit=20, files_only=true
+note query [NAME=VALUE]          notes by their properties; the parameters of GET
+                                 /api/properties: where=status=reading not=tags=old
+                                 has=author missing=rating field=author folder=books limit=20
 note cat PATH                    print a note, or list a folder as JSON
 note append PATH < TEXT          add text at the end, on a new line; creates the note
 note new PATH FILE               create a note from a file (- for standard input)
@@ -99,7 +102,7 @@ cmd=${1:-help}
 [ $# = 0 ] || shift
 case $cmd in
   help | -h | --help) usage; exit ;;
-  find | grep | cat | append | new | replace | edit | save | mv | rm) ;;
+  find | grep | query | cat | append | new | replace | edit | save | mv | rm) ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -126,6 +129,15 @@ case $cmd in
     for param in "$@"; do params+=(--data-urlencode "$param"); done
     call -G "$api/ripgrep" "${params[@]}"
     jq -r '(.files // [])[], ((.matches // [])[] | "\(.path):\(.line): \(.text[0:300])"), (select(.truncated) | "INCOMPLETE: \(.hint)")' "$tmp/body"
+    jq -r '(.warnings // [])[] | "WARNING: \(.)"' "$tmp/body" >&2
+    ;;
+  query)
+    params=()
+    for param in "$@"; do params+=(--data-urlencode "$param"); done
+    call -G "$api/properties" ${params[@]+"${params[@]}"}
+    # Quoted if it is not a text on one line, so that it cannot look like another note.
+    jq -r 'def line: if type == "string" and (contains("\n") or contains("\r") | not) then . else tojson end;
+      (.notes[] | .path, (.properties | to_entries[] | "  \(.key | line): \(.value | line)")), (select(.truncated) | "INCOMPLETE: \(.hint)")' "$tmp/body"
     jq -r '(.warnings // [])[] | "WARNING: \(.)"' "$tmp/body" >&2
     ;;
   cat)

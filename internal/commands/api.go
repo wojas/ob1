@@ -70,6 +70,7 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               case, path=FOLDER lists only what is inside a folder.
                               Without parameters, the whole vault. Others are refused.
   GET    /api/ripgrep?q=      search in the text of notes
+  GET    /api/properties      find notes by their properties (YAML frontmatter), see below
   PUT    /api/notes/<path>    create or replace a file. An empty body is refused, also
                               for a new file, unless ?empty=true is given.
   POST   /api/append/<path>   add text at the end of a file, or create it; no ETag
@@ -109,7 +110,7 @@ A DELETE has no reply body otherwise.
 Agents use these operations as tools of the Model Context Protocol (MCP), at /mcp of the
 same address, always on. The transport is Streamable HTTP; there is
 no stdio transport. The token is the same, and so are all rules below. Tools:
-  find_notes, search_notes, read_note, notes_status
+  find_notes, search_notes, query_notes, read_note, notes_status
   append_to_note, edit_note   no version needed
   create_note                 never replaces a note
   replace_note, rename_note   need the version that read_note returned
@@ -302,6 +303,22 @@ never command-line flags:
                    files (default 10000); max_count is for each file
 Ignore files in the vault have no effect. If there is more than limit, or the search
 takes longer than 30 seconds, the reply has what was found, and "truncated": true.
+
+GET /api/properties and query_notes list the .md notes whose properties match all conditions,
+sorted by path, with the properties. They do not need ripgrep. The parameters:
+  folder             only in this folder. Dot folders only if they are named here
+  glob               only matching files, or with a leading "!" all others
+  where=NAME=VALUE   the property is equal, or a list with an equal element; repeatable, and
+                     the same name again means any of the values
+  not=NAME=VALUE     leaves these notes out; repeatable
+  has=NAME, missing=NAME   not empty; absent or empty; repeatable
+  field=NAME         return only this property; repeatable. Default: all
+  limit=1..1000      notes (default 100)
+Names and values are compared without letter case, numbers by value (400 is 400.0), tags
+without a leading #, and links by target, last part of the target, or alias. Dates are text.
+A nested mapping never equals anything. There are no ranges, and tags in the text are not
+found. Properties are what is between a first line --- and the next line ---, at most 64
+KiB. Notes with invalid or unclosed ones are left out and named in "warnings".
 `),
 		Example: strings.TrimSpace(`
   ob1 api --listen 127.0.0.1:27123
@@ -317,6 +334,7 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api/status
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -G http://127.0.0.1:27123/api/ripgrep --data-urlencode 'q=status: *done' -d path=projects -d context=1
+  curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -G http://127.0.0.1:27123/api/properties -d where=status=reading -d missing=rating -d field=author
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" --data-binary '- new entry' http://127.0.0.1:27123/api/append/log.md
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -d '{"old": "- [ ] call Ann", "new": "- [x] call Ann"}' http://127.0.0.1:27123/api/edit/todo.md
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -H "If-Match: $ETAG" -d '{"from": "a.md", "to": "archive/a.md"}' http://127.0.0.1:27123/api/rename

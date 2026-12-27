@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,6 +80,16 @@ func TestNoteCommands(t *testing.T) {
 	if out := n.ok("", "", "grep", "CALL", "ignore_case=false"); out != "" {
 		t.Fatalf("grep: %q", out)
 	}
+	n.h.put("books/a.md", "---\nstatus: reading\npages: 400\ntext: \"x\\ny.md\"\n---\n", nil).require(t, http.StatusOK)
+	if out := n.ok("", "", "query", "where=status=Reading", "missing=rating"); out != "books/a.md\n  status: reading\n  pages: 400\n  text: \"x\\ny.md\"\n" {
+		t.Fatalf("query: %q", out)
+	}
+	if out := n.ok("INCOMPLETE: ", "", "query", "limit=1"); !strings.HasPrefix(out, plan+"\nINCOMPLETE") {
+		t.Fatalf("query: %q", out)
+	}
+	n.fails("name=value", "", "query", "where=status")
+	n.ok("books/a.md", "", "query")
+	n.ok("", "", "rm", "books/a.md")
 	n.ok("INCOMPLETE: There is more", "", "grep", "b", "path=Garden/b.md", "limit=1")
 	n.ok(plan, "", "grep", "call", "files_only=true")
 	if out := n.ok("", "", "cat", plan); out != "# Plan\n- [ ] call Ann\n" {

@@ -17,7 +17,7 @@ import (
 	"github.com/wojas/ob1/internal/testserver"
 )
 
-var readPaths = []string{"/api/notes/a.md", "/api/notes", "/api/list", "/api/ripgrep?q=alpha"}
+var readPaths = []string{"/api/notes/a.md", "/api/notes", "/api/list", "/api/ripgrep?q=alpha", "/api/properties"}
 
 func refuseConnections(ev testserver.Event) testserver.Fault {
 	return testserver.Fault{Drop: ev.Op == "init"}
@@ -160,8 +160,10 @@ func TestReadsBeforeTheFirstSync(t *testing.T) {
 	if got := h.get("missing.md"); got.status != http.StatusNotFound {
 		t.Fatalf("missing.md: %d %s", got.status, got.body)
 	}
-	if got := h.request(http.MethodGet, "/api/ripgrep?q=beta", nil, testAPIToken); got.status != http.StatusServiceUnavailable {
-		t.Fatalf("search: %d %s", got.status, got.body)
+	for _, path := range []string{"/api/ripgrep?q=beta", "/api/properties"} {
+		if got := h.request(http.MethodGet, path, nil, testAPIToken); got.status != http.StatusServiceUnavailable {
+			t.Fatalf("%s: %d %s", path, got.status, got.body)
+		}
 	}
 	if report := h.status(); report.Mirror.Files != 2 || report.Mirror.Pending.Count != 1 {
 		t.Fatalf("progress %+v", report.Mirror)
