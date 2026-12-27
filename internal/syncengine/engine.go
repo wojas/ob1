@@ -763,8 +763,14 @@ func (e *Engine) applyListingLocked(listing map[string]remotelist.Push, complete
 }
 
 func (e *Engine) setLocked(path string, v version, source Source) *entry {
+	known := e.state.entries[path]
+	missing := known != nil && known.remote.isFile() && known.copy.hash == ""
 	ent, affected := e.state.set(path, v)
 	ent.source = source
+	if missing && !v.isFile() {
+		// There is no copy whose removal would tell the observer.
+		e.reportLocked(Change{Path: path, Deleted: true, Source: source})
+	}
 	for _, path := range affected {
 		e.settleLocked(path)
 	}

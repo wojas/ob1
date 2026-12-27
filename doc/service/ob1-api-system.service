@@ -17,6 +17,13 @@ Group=ob1
 # The directory where you ran `ob1 vault setup` as the user ob1.
 WorkingDirectory=/var/lib/ob1/vault
 ExecStart=/usr/local/bin/ob1 api --listen 127.0.0.1:27123 --mirror /srv/notes-mirror
+# The same with a git journal that is pushed, see "A git journal" there. Use one of the two.
+# --git-ssh-key is an unencrypted private key with mode 0600, because a service has no
+# ssh-agent; the git server must be in /var/lib/ob1/.ssh/known_hosts.
+# The default, text files only, keeps the journal small. With --git-all it also has the
+# attachments: do not run `git gc` on it on a small machine then, because that needs
+# several hundred MB of memory.
+#ExecStart=/usr/local/bin/ob1 api --listen 127.0.0.1:27123 --mirror /srv/notes-mirror --git-repo /var/lib/ob1/journal.git --git-branch ob1/notes --git-push ssh://git@nas.example/me/notes.git --git-ssh-key /var/lib/ob1/journal-key
 # Search needs rg.
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 

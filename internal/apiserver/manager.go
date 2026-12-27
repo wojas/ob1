@@ -185,6 +185,11 @@ func (m *Manager) Close() error {
 	return errors.Join(err, m.lock.Unlock())
 }
 
+// Engine returns the sync engine, for reading the mirror. Call it after Start.
+func (m *Manager) Engine() *syncengine.Engine {
+	return m.engine
+}
+
 // Status describes the synchronization. Call it after Start.
 func (m *Manager) Status() syncengine.Status {
 	return m.engine.Status()
