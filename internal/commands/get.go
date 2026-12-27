@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -18,8 +19,32 @@ func NewGetCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "get <file1> [file2] [fileN]",
 		Short: "Fetch remote files into the current directory",
-		Args:  cobra.MinimumNArgs(1),
+		Long: strings.TrimSpace(`
+Fetch one or more remote files into the current directory.
+
+A local file is only taken to be up to date if its contents have the hash in the
+vault listing. If the vault has no hash of a file, the same size and modification
+time have to do.
+
+A download that fails, is incomplete, or does not match the hash in the vault
+listing makes the command fail before any downloaded file is written.
+
+Paths must stay inside the current directory. Absolute paths, paths that leave
+it, and paths with a ".ob1" segment in any letter case are skipped with a
+warning. So are paths that are a symbolic link here, or go through one. Other dot
+paths such as .obsidian/snippets/a.css are allowed.
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Read files through the API then; GET /api explains how.
+The API cannot start until the command is done, except on Windows.
+`),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			letAPIStart, err := keepAPIOut("get", wouldWrite, rt.IsDryRun())
+			if err != nil {
+				return err
+			}
+			defer letAPIStart()
 			logger := rt.NewLogger(*debug)
 
 			userState, err := rt.Store.Load()
@@ -65,9 +90,8 @@ func NewGetCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 			metadataUpdated := 0
 			basesCopied := 0
 			for _, arg := range args {
-				targetPath, ok := safeLocalTarget(arg)
+				targetPath, ok := safeLocalFile(logger, arg)
 				if !ok {
-					logger.Warn("skipping dangerous path", "path", arg)
 					continue
 				}
 
@@ -79,7 +103,7 @@ func NewGetCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 					return fmt.Errorf("%q is a folder", targetPath)
 				}
 
-				upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun(), rt.IsVerify())
+				upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun())
 				if err != nil {
 					return err
 				}

@@ -27,7 +27,31 @@ func NewPullCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pull",
 		Short: "Fetch all remote files into the current directory",
+		Long: strings.TrimSpace(`
+Fetch all remote files into the current directory.
+
+A local file is only taken to be up to date if its contents have the hash in the
+vault listing, so every local file that is in the vault is read. If the vault has no
+hash of a file, the same size and modification time have to do.
+
+A download that fails, is incomplete, or does not match the hash in the vault
+listing makes the command fail before any downloaded file is written.
+
+Remote paths that would leave the current directory, and remote paths with a
+".ob1" segment in any letter case, are skipped with a warning. So are paths that
+are a symbolic link here, or go through one. Other dot paths such as .obsidian/
+are fetched.
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Read files through the API then; GET /api explains how.
+The API cannot start until the command is done, except on Windows.
+`),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			letAPIStart, err := keepAPIOut("pull", wouldWrite, rt.IsDryRun())
+			if err != nil {
+				return err
+			}
+			defer letAPIStart()
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)
 
@@ -77,11 +101,8 @@ func NewPullCommand(rt Runtime, debug *bool, noCache *bool) *cobra.Command {
 			for _, entry := range snapshot.Entries {
 				scannedEntries++
 				if !entry.Folder && (!onlyNotes || strings.EqualFold(filepath.Ext(entry.Path), ".md")) {
-					targetPath, ok := safeLocalTarget(entry.Path)
-					if !ok {
-						logger.Warn("skipping dangerous path", "path", entry.Path)
-					} else {
-						upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun(), rt.IsVerify())
+					if targetPath, ok := safeLocalFile(logger, entry.Path); ok {
+						upToDate, metadataOnly, err := localFileMatchesRemote(targetPath, entry, !rt.IsDryRun())
 						if err != nil {
 							return err
 						}

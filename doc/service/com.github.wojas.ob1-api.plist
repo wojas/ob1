@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Runs `ob1 api` in your login session on macOS. See doc/running-as-a-service.md.
+  Replace /Users/you everywhere: launchd does not expand ~ or variables.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.github.wojas.ob1-api</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/go/bin/ob1</string>
+    <string>api</string>
+    <string>--listen</string>
+    <string>127.0.0.1:27123</string>
+    <string>--mirror</string>
+    <string>/Users/you/notes-mirror</string>
+  </array>
+
+  <!-- The directory where you ran `ob1 vault setup`. -->
+  <key>WorkingDirectory</key>
+  <string>/Users/you/vault</string>
+
+  <!-- Search needs rg, which launchd does not find in its default PATH. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Start again after every exit, also one with status 0, which ob1 has after SIGTERM.
+       `launchctl bootout` still stops it. -->
+  <key>KeepAlive</key>
+  <true/>
+  <!-- Seconds between two starts. 10 in 10 minutes stay below the limit of 12 connections that
+       ob1 keeps itself. In a longer crash loop, ob1 only connects every 10 minutes. -->
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <!-- Seconds to finish requests and close the mirror after SIGTERM. -->
+  <key>ExitTimeOut</key>
+  <integer>40</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/you/Library/Logs/ob1-api.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/you/Library/Logs/ob1-api.log</string>
+</dict>
+</plist>

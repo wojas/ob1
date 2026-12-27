@@ -3,6 +3,7 @@ package commands
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,13 +25,13 @@ import (
 	"github.com/wojas/ob1/internal/remotelist"
 	"github.com/wojas/ob1/internal/userstore"
 	"github.com/wojas/ob1/internal/vaultcrypto"
+	"github.com/wojas/ob1/internal/vaultstore"
 )
 
 type Runtime struct {
 	Store     *userstore.Store
 	NewLogger func(debug bool) *slog.Logger
 	DryRun    *bool
-	Verify    *bool
 }
 
 type backupSession struct {
@@ -45,10 +46,6 @@ const (
 
 func (rt Runtime) IsDryRun() bool {
 	return rt.DryRun != nil && *rt.DryRun
-}
-
-func (rt Runtime) IsVerify() bool {
-	return rt.Verify != nil && *rt.Verify
 }
 
 func (rt Runtime) requireWritable(command string) error {
@@ -72,7 +69,32 @@ func currentAPIBase(state userstore.UserState, fallback string) string {
 	return baseURL
 }
 
-func readLineIfEmpty(prompt string, current string) (string, error) {
+// readTerminal runs read, which waits for input on stdin, and gives up when ctx
+// ends. The terminal then gets its settings back.
+func readTerminal(ctx context.Context, read func() ([]byte, error)) ([]byte, error) {
+	type result struct {
+		value []byte
+		err   error
+	}
+	fd := int(os.Stdin.Fd())
+	settings, settingsErr := term.GetState(fd)
+	done := make(chan result, 1)
+	go func() {
+		value, err := read()
+		done <- result{value, err}
+	}()
+	select {
+	case r := <-done:
+		return r.value, r.err
+	case <-ctx.Done():
+		if settingsErr == nil {
+			_ = term.Restore(fd, settings)
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func readLineIfEmpty(ctx context.Context, prompt string, current string) (string, error) {
 	if strings.TrimSpace(current) != "" {
 		return current, nil
 	}
@@ -82,13 +104,12 @@ func readLineIfEmpty(prompt string, current string) (string, error) {
 	}
 
 	fmt.Fprint(os.Stderr, prompt)
-	reader := bufio.NewReader(os.Stdin)
-	value, err := reader.ReadString('\n')
+	line, err := readTerminal(ctx, func() ([]byte, error) { return bufio.NewReader(os.Stdin).ReadBytes('\n') })
 	if err != nil {
 		return "", fmt.Errorf("read input: %w", err)
 	}
 
-	value = strings.TrimSpace(value)
+	value := strings.TrimSpace(string(line))
 	if value == "" {
 		return "", errors.New("value cannot be empty")
 	}
@@ -96,7 +117,7 @@ func readLineIfEmpty(prompt string, current string) (string, error) {
 	return value, nil
 }
 
-func readPasswordIfEmpty(prompt string, current string, flagName string) (string, error) {
+func readPasswordIfEmpty(ctx context.Context, prompt string, current string, flagName string) (string, error) {
 	if current != "" {
 		return current, nil
 	}
@@ -106,7 +127,7 @@ func readPasswordIfEmpty(prompt string, current string, flagName string) (string
 	}
 
 	fmt.Fprint(os.Stderr, prompt)
-	password, err := term.ReadPassword(int(os.Stdin.Fd()))
+	password, err := readTerminal(ctx, func() ([]byte, error) { return term.ReadPassword(int(os.Stdin.Fd())) })
 	fmt.Fprintln(os.Stderr)
 	if err != nil {
 		return "", fmt.Errorf("read password: %w", err)
@@ -203,7 +224,7 @@ func writeRemoteEntryTable(out io.Writer, entries []remotelist.Entry) error {
 		entryType := "folder"
 		if !entry.Folder {
 			entryType = "file"
-			size = fmt.Sprintf("%d", entry.Size)
+			size = fmt.Sprintf("%d", entry.PlainSize())
 		}
 
 		if _, err := fmt.Fprintf(
@@ -292,6 +313,8 @@ func formatUnixMillis(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
 }
 
+// safeLocalTarget cleans a vault path for use on the local filesystem. It
+// refuses paths that leave the current directory or touch .ob1 state.
 func safeLocalTarget(remotePath string) (string, bool) {
 	trimmed := strings.TrimSpace(remotePath)
 	if trimmed == "" {
@@ -318,10 +341,36 @@ func safeLocalTarget(remotePath string) (string, bool) {
 		return "", false
 	}
 
+	if vaultstore.IsStatePath(cleaned) {
+		return "", false
+	}
+
 	return cleaned, true
 }
 
-func localFileMatchesRemote(path string, entry remotelist.Entry, applyMetadata bool, verify bool) (bool, bool, error) {
+// safeLocalFile is safeLocalTarget for a file whose contents are read or written.
+// It also refuses symbolic links, which could lead to .ob1 state or out of the
+// current directory under any name. The log says why a path is refused.
+func safeLocalFile(logger *slog.Logger, remotePath string) (string, bool) {
+	target, ok := safeLocalTarget(remotePath)
+	if !ok {
+		logger.Warn("skipping dangerous path", "path", remotePath)
+		return "", false
+	}
+	for current := target; current != "."; current = filepath.Dir(current) {
+		if info, err := os.Lstat(current); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			logger.Warn("skipping path with a symbolic link in it", "path", remotePath, "link", current)
+			return "", false
+		}
+	}
+	return target, true
+}
+
+// localFileMatchesRemote says whether a local file has the contents that the vault lists,
+// and whether its time differs or was corrected. The file is always read if the hash is
+// known: another version can have the same size and time, for example after a sync tool
+// kept the time of the file. Only without a hash, size and time have to do.
+func localFileMatchesRemote(path string, entry remotelist.Entry, applyMetadata bool) (bool, bool, error) {
 	info, err := os.Stat(path)
 	switch {
 	case err == nil:
@@ -331,33 +380,10 @@ func localFileMatchesRemote(path string, entry remotelist.Entry, applyMetadata b
 		return false, false, fmt.Errorf("stat %s: %w", path, err)
 	}
 
-	remoteMTime := entry.MTime
-	remoteSize := entry.Size
-	if remoteMTime > 0 && !info.ModTime().Equal(time.UnixMilli(remoteMTime)) {
-		remoteMTime = -1
-	}
-	if remoteSize >= 0 && info.Size() != remoteSize {
-		remoteSize = -1
-	}
-	if remoteMTime > 0 && remoteSize >= 0 {
-		remoteHash := strings.TrimSpace(entry.Hash)
-		if !verify || remoteHash == "" {
-			return true, false, nil
-		}
-
-		body, err := os.ReadFile(path)
-		if err != nil {
-			return false, false, fmt.Errorf("read %s: %w", path, err)
-		}
-		if vaultcrypto.PlaintextHash(body) == remoteHash {
-			return true, false, nil
-		}
-		return false, false, nil
-	}
-
 	remoteHash := strings.TrimSpace(entry.Hash)
 	if remoteHash == "" {
-		return false, false, nil
+		same := entry.MTime > 0 && info.ModTime().Equal(time.UnixMilli(entry.MTime)) && info.Size() == entry.PlainSize()
+		return same, false, nil
 	}
 
 	body, err := os.ReadFile(path)

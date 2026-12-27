@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -36,6 +37,19 @@ type VaultState struct {
 	NeedsInitialSync  bool      `json:"needs_initial_sync"`
 	APIBaseURL        string    `json:"api_base_url,omitempty"`
 	ConfiguredAt      time.Time `json:"configured_at"`
+}
+
+// IsStatePath reports whether path has a .ob1 segment anywhere. Such paths hold
+// credentials and state, and must never be synchronized in either direction.
+// Letter case is ignored, as macOS and Windows do. Windows also ignores dots and
+// spaces at the end of a name.
+func IsStatePath(path string) bool {
+	for _, segment := range strings.Split(filepath.ToSlash(path), "/") {
+		if strings.EqualFold(strings.TrimRight(segment, ". "), configDirName) {
+			return true
+		}
+	}
+	return false
 }
 
 func NewInDir(root string) *Store {

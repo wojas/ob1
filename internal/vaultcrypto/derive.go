@@ -132,6 +132,23 @@ func EncodeFileBody(rawKey []byte, encryptionVersion int, body []byte) ([]byte, 
 	}
 }
 
+// bodyOverhead is what the encryption adds to a body that is not empty: a nonce of
+// 12 bytes and a tag of 16, in every encryption version.
+const bodyOverhead = 28
+
+// EncryptedSize returns the size of the result of EncodeFileBody.
+func EncryptedSize(plain int64) int64 {
+	if plain == 0 {
+		return 0
+	}
+	return plain + bodyOverhead
+}
+
+// PlainSize is the reverse of EncryptedSize.
+func PlainSize(encrypted int64) int64 {
+	return max(encrypted-bodyOverhead, 0)
+}
+
 func PlaintextHash(body []byte) string {
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])

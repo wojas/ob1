@@ -35,7 +35,12 @@ The destination must be a file path (include a filename). Passing a directory
 path such as "archive/" is rejected. To move into another directory, provide
 the full destination path, for example "archive/note.md".
 
-Folder moves are not supported.
+Folder moves are not supported. Absolute paths, paths that leave the current
+directory, and paths with a ".ob1" segment in any letter case are rejected.
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Make changes through the API then; GET /api explains how.
+The API cannot start until the command is done, except on Windows.
 		`),
 		Example: strings.TrimSpace(`
   ob1 experimental mv note.md archive/note.md
@@ -44,6 +49,11 @@ Folder moves are not supported.
 `),
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			letAPIStart, err := keepAPIOut("experimental mv", wouldChange, rt.IsDryRun())
+			if err != nil {
+				return err
+			}
+			defer letAPIStart()
 			logger := rt.NewLogger(*debug)
 			backup := newBackupSession(!noBackup)
 

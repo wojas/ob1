@@ -144,6 +144,9 @@ This is why a remote object listing can be implemented by:
 
 That gives you a point-in-time remote snapshot without downloading file bodies.
 
+To keep the connection open after that, send `{"op":"ping"}` regularly. The server closes it
+about two minutes after the last message of the client; websocket-level pongs do not count.
+
 ## Phase 6: File Bodies
 
 Metadata and file contents travel separately.
@@ -159,6 +162,8 @@ The server responds with:
 2. one or more binary frames containing the file body
 
 If the file is encrypted, the client decrypts the assembled payload locally after all pieces are received.
+
+For a `uid` that does not exist the server replies `{"deleted":true}`, without pieces.
 
 This split is important when debugging “missing attachments”:
 
@@ -189,9 +194,15 @@ For a normal file upload, the client:
    - timestamps
    - size
    - piece count
-5. if the server expects file bytes, stream the binary pieces afterward
+5. if the reply is `{"res":"next"}`, send the binary pieces one by one. The reply to each
+   piece is `{"op":"next"}`, and to the last one `{"op":"ok"}`. Only then is the file stored.
+   The reply `{"res":"ok"}` to the metadata means that no body is needed.
 
 Deletes are represented as `push` operations with `deleted = true`.
+
+A rename is a `push` of the new path with the old one as the related path, followed by a
+delete of the old path, which the server does not do by itself. The `history` of the new
+path starts with the rename; the earlier versions stay in the `history` of the old path.
 
 ## Deterministic vs Random Encryption
 

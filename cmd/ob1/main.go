@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -47,20 +49,20 @@ func runWithArgs(args []string) int {
 	root.PersistentFlags().BoolVar(&debug, "debug", false, "enable debug logging")
 	root.PersistentFlags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would change without making local changes")
 	root.PersistentFlags().BoolVar(&noCache, "no-cache", false, "skip reading and writing the local remote snapshot cache")
-	root.PersistentFlags().BoolVar(&verify, "verify", false, "verify unchanged files by hashing when size and mtime match")
+	root.PersistentFlags().BoolVar(&verify, "verify", false, "verify unchanged files by hashing when size and mtime match; get and pull always do that now, if the vault has a hash")
 	root.PersistentFlags().StringVar(&apiBase, "api-base", defaultAPIBase(), "Obsidian API base URL")
 
 	runtime := commands.Runtime{
 		Store:     store,
 		NewLogger: newLogger,
 		DryRun:    &dryRun,
-		Verify:    &verify,
 	}
 
 	root.AddCommand(commands.NewLoginCommand(runtime, &apiBase, &debug))
 	root.AddCommand(commands.NewCatCommand(runtime, &debug, &noCache))
 	root.AddCommand(commands.NewGetCommand(runtime, &debug, &noCache))
 	root.AddCommand(commands.NewInfoCommand(runtime, &apiBase, &debug))
+	root.AddCommand(commands.NewAPICommand(runtime, &debug))
 	root.AddCommand(commands.NewListCommand(runtime, &debug, &noCache))
 	root.AddCommand(commands.NewExperimentalCommand(runtime, &debug, &noCache))
 	root.AddCommand(commands.NewPullCommand(runtime, &debug, &noCache))
@@ -71,8 +73,18 @@ func runWithArgs(args []string) int {
 	root.AddCommand(commands.NewVaultCommand(runtime, &apiBase, &debug))
 	root.SetArgs(args)
 
-	if err := root.ExecuteContext(context.Background()); err != nil {
-		newLogger(debug).Error(err.Error())
+	// The first signal lets the command stop in an orderly way. After it, signals
+	// have their default effect again, so a second one ends the process at once.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
+
+	if err := root.ExecuteContext(ctx); err != nil {
+		message := err.Error()
+		if ctx.Err() != nil {
+			message = "interrupted: " + message
+		}
+		newLogger(debug).Error(message)
 		return 1
 	}
 

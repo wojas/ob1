@@ -22,13 +22,30 @@ Upload one or more local files into the remote vault.
 
 Missing remote parent directories are created automatically. Directory inputs
 are rejected: pass file paths only.
+
+Paths must stay inside the current directory. Absolute paths, paths that leave
+it, and paths with a ".ob1" segment in any letter case are skipped with a
+warning. So are symbolic links and paths through one. Other dot paths such as
+.obsidian/snippets/a.css are allowed.
+
+Every uploaded piece must be acknowledged by the server. If it is not, the
+command fails; the file may or may not be stored, so check with "ob1 status".
+
+The command is refused, also with --dry-run, while "ob1 api" runs in this directory.
+Make changes through the API then; GET /api explains how.
+The API cannot start until the command is done, except on Windows.
 `),
 		Example: strings.TrimSpace(`
   ob1 put note.md
   ob1 put notes/todo.md assets/image.png
 `),
-		Args:  cobra.MinimumNArgs(1),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			letAPIStart, err := keepAPIOut("put", wouldChange, rt.IsDryRun())
+			if err != nil {
+				return err
+			}
+			defer letAPIStart()
 			if err := rt.requireWritable("put"); err != nil {
 				return err
 			}
@@ -55,13 +72,12 @@ are rejected: pass file paths only.
 
 			uploads := make([]remotelist.Upload, 0, len(args))
 			for _, arg := range args {
-				remotePath, ok := safeLocalTarget(arg)
+				remotePath, ok := safeLocalFile(logger, arg)
 				if !ok {
 					info, err := os.Stat(arg)
 					if err == nil && info.IsDir() {
 						return fmt.Errorf("%s is a directory", arg)
 					}
-					logger.Warn("skipping dangerous path", "path", arg)
 					continue
 				}
 

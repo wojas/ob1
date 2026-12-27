@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# note: read, search and change Obsidian notes through `ob1 api`, for AI agents.
+# See README.md in this folder. Needs bash, curl, jq, and git for `note save`.
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'EOF'
+note find REGEXP                 paths that match, ignoring letter case
+note grep PATTERN [NAME=VALUE]   search in the text; the parameters of GET /api/ripgrep,
+                                 such as path=projects, limit=20, files_only=true
+note cat PATH                    print a note, or list a folder as JSON
+note append PATH < TEXT          add text at the end, on a new line; creates the note
+note new PATH FILE               create a note from a file (- for standard input)
+note replace PATH OLD NEW        replace text that is in the note exactly once
+note edit PATH                   print the name of a copy to change ...
+note save FILE                   ... and store that copy, or merge first if the note changed
+note mv PATH NEW-PATH            rename or move a note
+note rm PATH                     delete a note, or an empty folder
+Paths are relative to the vault. A command that prints FAILED has stored nothing, unless
+it says that this is not known.
+EOF
+}
+
+die() { echo "FAILED: $*" >&2; exit 1; }
+
+# need N ARGS...: checks the number of arguments of a command.
+need() {
+  local want=$1; shift
+  [ $# = "$want" ] || { usage >&2; exit 2; }
+}
+
+# encode PATH: as it is written in a URL.
+encode() { jq -rn --arg p "$1" '$p | split("/") | map(@uri) | join("/")'; }
+
+# header NAME: the value of a header of the last reply.
+header() { tr -d '\r' <"$tmp/headers" | awk -v k="$1:" 'tolower($1) == k { print $2 }' | tail -n 1; }
+
+# try CURL-ARGS...: sends a request. The reply is in $tmp/body and its status in $code.
+# After 503 nothing was changed, so it waits and sends the request again.
+try() {
+  local n wait state rejected type
+  for n in 1 2 3 4; do
+    # The token goes through a pipe, so that it is not in the list of processes.
+    code=$(curl -sS -K <(printf 'header = "Authorization: Bearer %s"\n' "$OB1_SAFE_NOTES_TOKEN") \
+      -D "$tmp/headers" -o "$tmp/body" -w '%{http_code}' "$@") ||
+      die "no complete reply from the notes API. If this was a change, look whether it was stored before you repeat it. Do not edit files instead; tell the user if this lasts."
+    wait=$(header retry-after)
+    [ "$code" = 503 ] && [ "$n" -lt 4 ] && [ "${wait:-99}" -le 20 ] || break
+    sleep "$wait"
+  done
+  state=$(header x-ob1-sync-state)
+  case $state in
+    live | "") ;;
+    *) echo "WARNING: the notes are '$state', last sync $(header x-ob1-last-sync)" >&2 ;;
+  esac
+  type=$(header content-type)
+  case $type in # a version of another device that this change has replaced
+    *application/json*) jq -r '.overwrote? // empty | "WARNING: \(.hint)"' "$tmp/body" >&2 || true ;;
+  esac
+  # Only the replies to changes have the hint. After a DELETE there is no JSON.
+  rejected=$(header x-ob1-rejected-changes)
+  case ${rejected:+$code $type} in
+    "") ;;
+    204*) echo "WARNING: files were changed directly in the mirror folder ($rejected in the last 24 hours). That was undone and is not in the vault." >&2 ;;
+    *application/json*) jq -r '.rejected_changes // empty | "WARNING: \(.count) in the last 24 hours: \(.hint)"' "$tmp/body" >&2 || true ;;
+  esac
+  [[ $code = 2* ]]
+}
+
+explain() {
+  jq -r --arg code "$code" '"FAILED \($code): \(.error)\n\(.hint // "")"' "$tmp/body" >&2 2>/dev/null ||
+    echo "FAILED $code" >&2
+}
+
+# call CURL-ARGS...: like try, but a refused request ends the script.
+call() {
+  try "$@" && return
+  explain
+  case $code in
+    502 | 504) echo "It is not known whether the change was stored. Look before you repeat it." >&2 ;;
+  esac
+  exit 1
+}
+
+# call_once CURL-ARGS...: for changes that can be repeated safely, because they have a key.
+call_once() {
+  local key
+  key=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  try -H "Idempotency-Key: $key" "$@" && return
+  case $code in
+    502 | 504) sleep "${NOTE_RECONNECT_WAIT:-10}"; try -H "Idempotency-Key: $key" "$@" && return ;;
+  esac
+  explain
+  exit 1
+}
+
+cmd=${1:-help}
+[ $# = 0 ] || shift
+case $cmd in
+  help | -h | --help) usage; exit ;;
+  find | grep | cat | append | new | replace | edit | save | mv | rm) ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+config=${NOTE_ENV:-$HOME/.config/ob1-api.env} # sets OB1_SAFE_NOTES_URL and OB1_SAFE_NOTES_TOKEN
+[ -r "$config" ] || die "cannot read $config. Ask the user to set it up."
+[ -z "$(find -L "$config" \( -perm -040 -o -perm -004 \))" ] || die "$config can be read by other users. Ask the user to run chmod 600 on it."
+# shellcheck source=/dev/null
+. "$config"
+[ -n "${OB1_SAFE_NOTES_URL:-}" ] && [ -n "${OB1_SAFE_NOTES_TOKEN:-}" ] || die "$config must set OB1_SAFE_NOTES_URL and OB1_SAFE_NOTES_TOKEN."
+api=${OB1_SAFE_NOTES_URL%/}/api
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/note.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+case $cmd in
+  find)
+    need 1 "$@"
+    call -G "$api/list" -d ignore_case=true --data-urlencode "regexp=$1"
+    jq -r '[.entries[] | select(.type == "file").path] | .[:200][], (length - 200 | select(. > 0) | "INCOMPLETE: \(.) more; use a longer pattern")' "$tmp/body"
+    ;;
+  grep)
+    [ $# -ge 1 ] || { usage >&2; exit 2; }
+    params=(--data-urlencode "q=$1"); shift
+    case " $* " in *" ignore_case="*) ;; *) params+=(-d ignore_case=true) ;; esac
+    for param in "$@"; do params+=(--data-urlencode "$param"); done
+    call -G "$api/ripgrep" "${params[@]}"
+    jq -r '(.files // [])[], ((.matches // [])[] | "\(.path):\(.line): \(.text[0:300])"), (select(.truncated) | "INCOMPLETE: \(.hint)")' "$tmp/body"
+    jq -r '(.warnings // [])[] | "WARNING: \(.)"' "$tmp/body" >&2
+    ;;
+  cat)
+    need 1 "$@"
+    call "$api/notes/$(encode "$1")"
+    cat "$tmp/body"
+    ;;
+  append)
+    need 1 "$@"
+    cat >"$tmp/text"
+    call_once --data-binary "@$tmp/text" "$api/append/$(encode "$1")"
+    echo "appended: $1"
+    ;;
+  new)
+    need 2 "$@"
+    if [ "$2" = - ]; then cat >"$tmp/text"; else cat "$2" >"$tmp/text"; fi
+    [ -s "$tmp/text" ] || die "there is no text for the note."
+    call -X PUT -H 'If-None-Match: *' --data-binary "@$tmp/text" "$api/notes/$(encode "$1")"
+    echo "created: $1"
+    ;;
+  replace)
+    need 3 "$@"
+    jq -n --arg old "$2" --arg new "$3" '$ARGS.named' >"$tmp/text"
+    call_once --data-binary "@$tmp/text" "$api/edit/$(encode "$1")"
+    echo "replaced: $1"
+    ;;
+  edit)
+    need 1 "$@"
+    call "$api/notes/$(encode "$1")"
+    etag=$(header x-ob1-etag)
+    [ -n "$etag" ] || die "$1 is a folder."
+    # Next to the copy: the version it was made from, and the ETag and path of that.
+    file=$(mktemp -d "${TMPDIR:-/tmp}/note-edit.XXXXXX")/$(basename "$1")
+    cp "$tmp/body" "$file.base"
+    printf '%s\n%s\n' "$etag" "$1" >"$file.meta"
+    cp "$tmp/body" "$file"
+    echo "$file"
+    ;;
+  save)
+    need 1 "$@"
+    file=$1
+    [ -f "$file.meta" ] && [ -f "$file.base" ] || die "$file does not come from: note edit PATH"
+    [ -s "$file" ] || die "$file is empty or missing."
+    ! grep -qE '^(<<<<<<<|>>>>>>>) ' "$file" || die "$file has conflict markers. Resolve them first."
+    { read -r etag; read -r path; } <"$file.meta"
+    url=$api/notes/$(encode "$path")
+    if try -X PUT -H "If-Match: $etag" --data-binary "@$file" "$url"; then
+      etag=$(jq -r .etag "$tmp/body")
+      cp "$file" "$file.base"
+      printf '%s\n%s\n' "$etag" "$path" >"$file.meta"
+      echo "saved: $path"
+      exit
+    fi
+    case $code in
+      412) ;;
+      502 | 504) explain; die "it is not known whether $path was stored. Wait ten seconds and save again; that is safe." ;;
+      *) explain; exit 1 ;;
+    esac
+    call "$url"
+    etag=$(header x-ob1-etag)
+    [ -n "$etag" ] || die "$path is a folder now."
+    cp "$file" "$tmp/merged"
+    conflicts=0
+    git merge-file -L yours -L before -L theirs "$tmp/merged" "$file.base" "$tmp/body" || conflicts=$?
+    [ "$conflicts" -lt 128 ] || die "$path was changed by somebody else, and git cannot merge it. Nothing is saved; start again with: note edit"
+    # The ETag last: with it, the next save replaces the version that was merged here.
+    cp "$tmp/merged" "$file"
+    cp "$tmp/body" "$file.base"
+    printf '%s\n%s\n' "$etag" "$path" >"$file.meta"
+    [ "$conflicts" = 0 ] || die "somebody else changed the note. Nothing is saved yet. Their version was merged into $file WITH CONFLICT MARKERS: resolve them, then save again."
+    die "somebody else changed the note. Nothing is saved yet. Their version was merged into $file without conflicts: read it, then save again."
+    ;;
+  mv)
+    need 2 "$@"
+    call "$api/notes/$(encode "$1")"
+    etag=$(header x-ob1-etag)
+    [ -n "$etag" ] || die "$1 is a folder. Move its notes one by one."
+    jq -n --arg from "$1" --arg to "$2" '$ARGS.named' >"$tmp/text"
+    call -H "If-Match: $etag" --data-binary "@$tmp/text" "$api/rename"
+    echo "renamed: $1 -> $2"
+    ;;
+  rm)
+    need 1 "$@"
+    call "$api/notes/$(encode "$1")"
+    etag=$(header x-ob1-etag)
+    # A folder has no ETag. The API deletes it only if it is empty.
+    if [ -n "$etag" ]; then
+      call -X DELETE -H "If-Match: $etag" "$api/notes/$(encode "$1")"
+    else
+      call -X DELETE "$api/notes/$(encode "$1")"
+    fi
+    echo "deleted: $1"
+    ;;
+esac

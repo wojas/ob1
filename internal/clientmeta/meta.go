@@ -12,7 +12,22 @@ const RepositoryURL = "https://github.com/wojas/ob1"
 var (
 	userAgentOnce sync.Once
 	userAgent     string
+
+	versionOnce sync.Once
+	version     string
 )
+
+// Version returns the version of the program, with the commit if it is known.
+func Version() string {
+	versionOnce.Do(func() {
+		var revision string
+		version, revision = buildVersion()
+		if revision != "" {
+			version += " (commit " + revision + ")"
+		}
+	})
+	return version
+}
 
 func UserAgent() string {
 	userAgentOnce.Do(func() {
@@ -23,8 +38,15 @@ func UserAgent() string {
 }
 
 func buildUserAgent() string {
-	version := "dev"
-	revision := ""
+	version, revision := buildVersion()
+	if revision == "" {
+		return fmt.Sprintf("ob1/%s (%s)", version, RepositoryURL)
+	}
+	return fmt.Sprintf("ob1/%s (%s; commit %s)", version, RepositoryURL, revision)
+}
+
+func buildVersion() (version string, revision string) {
+	version = "dev"
 	modified := false
 
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -42,15 +64,11 @@ func buildUserAgent() string {
 		}
 	}
 
-	if revision == "" {
-		return fmt.Sprintf("ob1/%s (%s)", version, RepositoryURL)
-	}
-
-	if modified {
+	if modified && revision != "" {
 		revision += "-dirty"
 	}
 
-	return fmt.Sprintf("ob1/%s (%s; commit %s)", version, RepositoryURL, revision)
+	return version, revision
 }
 
 func shortRevision(value string) string {

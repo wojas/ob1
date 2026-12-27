@@ -2,10 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/wojas/ob1/internal/testserver"
@@ -194,6 +197,30 @@ func TestPullDryRunDoesNotWriteState(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cli.workDir, ".ob1", "backup")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("backup directory was created during dry-run, err=%v", err)
+	}
+}
+
+func TestAPIDryRunDoesNotWriteState(t *testing.T) {
+	server, err := testserver.New(testserver.Options{})
+	if err != nil {
+		t.Fatalf("start test server: %v", err)
+	}
+	t.Cleanup(server.Close)
+
+	cli := newCLIHarness(t, server.APIBaseURL())
+	loginAndSetup(t, cli, server)
+
+	result := cli.run("--dry-run", "api", "--listen", "127.0.0.1:27123")
+	result.requireFailure(t)
+	if !strings.Contains(result.stderr, "--dry-run is not supported for api") {
+		t.Fatalf("api dry-run error should explain unsupported dry-run:\n%s", result.stderr)
+	}
+
+	if _, err := os.Stat(filepath.Join(cli.workDir, ".ob1", "api-auth.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("api auth was written during dry-run, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cli.workDir, ".ob1", "api-cache")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("api cache was created during dry-run, err=%v", err)
 	}
 }
 
@@ -739,6 +766,14 @@ func newCLIHarness(t *testing.T, apiBase string) *cliHarness {
 	t.Helper()
 
 	rootDir := t.TempDir()
+	t.Cleanup(func() { // the folders of a mirror are read-only
+		_ = filepath.WalkDir(rootDir, func(name string, entry fs.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				_ = os.Chmod(name, 0o700)
+			}
+			return nil
+		})
+	})
 	homeDir := filepath.Join(rootDir, "home")
 	workDir := filepath.Join(rootDir, "vault")
 
@@ -858,4 +893,72 @@ func (r cliResult) requireFailure(t *testing.T) {
 	}
 
 	t.Fatalf("command unexpectedly succeeded\nstdout:\n%s\nstderr:\n%s", r.stdout, r.stderr)
+}
+
+// Another version of a note can have the size and the time of the local file.
+func TestChangeWithTheSameSizeAndTime(t *testing.T) {
+	server, cli := newAPITest(t, map[string]string{"a.md": "alpha"})
+	cli.run("pull").requireSuccess(t)
+	info, err := os.Stat("a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, args := range [][]string{{"pull"}, {"get", "a.md"}, {"--verify", "pull"}, {"--verify", "get", "a.md"}, {"--no-cache", "pull"}} {
+		body := fmt.Sprintf("beta%d", i)
+		if err := server.SetFileBodyAt("a.md", []byte(body), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		cli.run(append([]string{"--dry-run"}, args...)...).requireSuccess(t)
+		if cli.read("a.md") == body {
+			t.Fatalf("a dry run of %v changed the file", args)
+		}
+		cli.run(args...).requireSuccess(t)
+		if got := cli.read("a.md"); got != body {
+			t.Fatalf("%v: %q, want %q", args, got, body)
+		}
+		if after, err := os.Stat("a.md"); err != nil || !after.ModTime().Equal(info.ModTime()) || after.Size() != info.Size() {
+			t.Fatalf("the case is not tested: %v %v", after, err)
+		}
+	}
+}
+
+// The server lists the sizes of encrypted bodies.
+func TestSizes(t *testing.T) {
+	server, cli := newAPITest(t, map[string]string{"a.md": "alpha", "empty.md": ""})
+	size := func(path string) string {
+		for _, args := range [][]string{{"list"}, {"list", "--cached"}} {
+			result := cli.run(args...)
+			result.requireSuccess(t)
+			for _, line := range strings.Split(result.stdout, "\n") {
+				if fields := strings.Fields(line); len(fields) > 2 && fields[0] == path {
+					return fields[2]
+				}
+			}
+		}
+		return ""
+	}
+	if size("a.md") != "5" || size("empty.md") != "0" {
+		t.Fatalf("sizes %s and %s", size("a.md"), size("empty.md"))
+	}
+
+	// A rename has the size of the encrypted body, like an upload.
+	var mu sync.Mutex
+	sent := make(map[string]int64)
+	server.SetHook(func(ev testserver.Event) testserver.Fault {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Op == "push" && !ev.Deleted {
+			sent[ev.Path] = ev.Size
+		}
+		return testserver.Fault{}
+	})
+	cli.write("new.md", "new text")
+	cli.run("put", "new.md").requireSuccess(t)
+	cli.run("experimental", "mv", "new.md", "moved.md").requireSuccess(t)
+	cli.run("experimental", "mv", "empty.md", "moved-empty.md").requireSuccess(t)
+	mu.Lock()
+	defer mu.Unlock()
+	if sent["new.md"] != 8+28 || sent["moved.md"] != 8+28 || sent["moved-empty.md"] != 0 {
+		t.Fatalf("sizes sent: %v", sent)
+	}
 }

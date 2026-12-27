@@ -1,0 +1,51 @@
+# Runs `ob1 api` as a systemd system service with a Unix user of its own. See
+# "A system service with its own user" in doc/running-as-a-service.md, which has
+# the commands that create the user and the folders.
+# Copy to /etc/systemd/system/ob1-api.service and adjust the paths.
+
+[Unit]
+Description=ob1 Safe Notes API
+Documentation=https://github.com/wojas/ob1
+Wants=network-online.target
+After=network-online.target
+# Keep trying. RestartSec below is what limits the rate.
+StartLimitIntervalSec=0
+
+[Service]
+User=ob1
+Group=ob1
+# The directory where you ran `ob1 vault setup` as the user ob1.
+WorkingDirectory=/var/lib/ob1/vault
+ExecStart=/usr/local/bin/ob1 api --listen 127.0.0.1:27123 --mirror /srv/notes-mirror
+# Search needs rg.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+# "always", because ob1 exits with 0 after SIGTERM, also if something else than
+# systemd sent it, such as earlyoom. `systemctl stop` still stops it.
+Restart=always
+# 10 starts in 10 minutes stay below the limit of 12 connections that ob1 keeps itself. In a
+# longer crash loop, ob1 only connects every 10 minutes, however often it is started.
+RestartSec=60
+# Time to finish requests and close the mirror after SIGTERM.
+TimeoutStopSec=40
+
+# The service can write to its home directory and the mirror, and nowhere else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ob1 /srv/notes-mirror
+# The files of the mirror get their modes from ob1, whatever the umask is.
+UMask=0077
+
+# Limits for the memory, if you want them. MemoryHigh slows the service down, and at
+# MemoryMax the kernel kills it, also in the middle of an upload; it starts again after
+# RestartSec. GOMEMLIMIT only makes Go clean up earlier: it does not limit what is in
+# use, and a single large upload or download is held in memory as a whole, more than
+# once. Leave room for several times the size of your largest file.
+#MemoryHigh=768M
+#MemoryMax=1G
+#Environment=GOMEMLIMIT=600MiB
+
+[Install]
+WantedBy=multi-user.target
