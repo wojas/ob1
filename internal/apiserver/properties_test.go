@@ -101,6 +101,7 @@ func TestQueryConditions(t *testing.T) {
 		{[]string{"where", "status=done", "where", "Status=next"}, args{"where": args{"status": list{"done", "next"}}}, "books/c.md books/old/d.md books/old/e.MD"},
 		{[]string{"where", "status=reading", "where", "pages=400"}, args{"where": args{"status": "reading", "pages": 400}}, "books/a.md books/b.md"},
 		{[]string{"where", "pages=+400.00"}, args{"where": args{"pages": "4e2"}}, "books/a.md books/b.md"},
+		{[]string{"where", "Status=done", "where", "status=next"}, args{"where": args{"Status": "done", "status": "next"}}, "books/c.md books/old/d.md books/old/e.MD"},
 		{[]string{"where", "pages=100"}, args{"where": args{"pages": 100.0}}, "books/c.md"},
 		{[]string{"where", "owned=true"}, args{"where": args{"owned": true}}, "books/c.md"},
 		{[]string{"where", "started=2026-12-25"}, args{"where": args{"started": "2026-12-25"}}, "books/a.md"},
@@ -487,5 +488,15 @@ func TestQueryTime(t *testing.T) {
 		if got.paths() != fmt.Sprintf("%02d/%04d.md", (count-1)%40, count-1) {
 			t.Fatalf("%+v", got)
 		}
+	}
+}
+
+// A number with an exponent goes through a float64, which is exact for 15 digits.
+func TestLongNumbersAreComparedAsText(t *testing.T) {
+	if sameText("9007199254740993e0", "9007199254740992") {
+		t.Fatal("a rounded number is equal to another one")
+	}
+	if !sameText("4e2", "400.0") || !sameText("123456789012345e-5", "1234567890.12345") {
+		t.Fatal("equal numbers are not equal")
 	}
 }

@@ -1010,7 +1010,7 @@ The frontmatter is never written anew. The API finds the bytes of a value from i
 replaces these:
 
 - Properties keep their order. New ones come last, sorted by name. Comments, blank lines, indentation, line ends, a byte order mark and
-  the text stay byte for byte. The comments between the items of a list go only if the property is removed,
+  the text stay byte for byte. The comments and blank lines between the items of a list go only if the property is removed,
   and a comment on the line of a value or item goes with that line.
 - A list in brackets stays one, and so does a list in lines. Items that stay keep their quotes and comments. A new list, or one in
   the place of a scalar, has lines with `  - `. An empty list is `[]`.

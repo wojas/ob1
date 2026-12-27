@@ -109,7 +109,11 @@ func conditionsOf(what string, in map[string]any) ([]condition, error) {
 		if !ok {
 			values = []any{given}
 		}
-		add := condition{name: name}
+		at := slices.IndexFunc(out, func(c condition) bool { return strings.EqualFold(c.name, name) })
+		if at < 0 {
+			at = len(out)
+			out = append(out, condition{name: name})
+		}
 		for _, value := range values {
 			var text string
 			switch value := value.(type) {
@@ -126,9 +130,8 @@ func conditionsOf(what string, in map[string]any) ([]condition, error) {
 			default:
 				return nil, errHTTP(http.StatusBadRequest, fmt.Sprintf("wrong value for %q in %s", name, what), "Give a string, a number, a boolean, or a list of these.")
 			}
-			add.values = append(add.values, newWantedValue(name, text))
+			out[at].values = append(out[at].values, newWantedValue(name, text))
 		}
-		out = append(out, add)
 	}
 	return out, nil
 }

@@ -280,6 +280,10 @@ func plainNumber(text string) (string, bool) {
 		return "", false
 	}
 	if parts[4] != "" {
+		// A float64 has 15 exact digits. A longer number is compared as text.
+		if len(strings.TrimLeft(parts[2]+parts[3], "0")) > 15 {
+			return "", false
+		}
 		number, err := strconv.ParseFloat(text, 64)
 		if err != nil {
 			return "", false

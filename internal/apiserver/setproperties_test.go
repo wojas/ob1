@@ -150,6 +150,10 @@ var refusedChanges = []struct {
 	{"link without quotes", "a: [[X]]\n", args{"a": "z"}, nil, 409, "[[a link]] without quotes"},
 	{"list of mappings", "a:\n  - b: 1\n    c: 2\n", nil, []string{"a"}, 409, "simple values"},
 	{"twice in other letter case", "a: 1\nA: 2\n", args{"a": 3}, nil, 409, "more than once"},
+	{"remove twice in other letter case", "a: 1\nA: 2\n", nil, []string{"a"}, 409, "more than once"},
+	// Lower case alone does not make these two the same, but they are.
+	{"remove twice with a final sigma", "\u039f\u03a3: 1\n\u03bf\u03c2: 2\n", nil, []string{"\u03bf\u03c2"}, 409, "more than once"},
+	{"set twice with a final sigma", "\u039f\u03a3: 1\n\u03bf\u03c2: 2\n", args{"\u03bf\u03c3": 3}, nil, 409, "more than once"},
 	{"twice", "a: 1\na: 2\nb: 1\n", args{"b": 3}, nil, 409, "not valid"},
 	{"anchor", "a: &x 1\nb: 2\n", args{"b": 3}, nil, 409, "anchor"},
 	{"alias", "a: &x 1\nc: *x\nb: 2\n", nil, []string{"b"}, 409, "alias"},

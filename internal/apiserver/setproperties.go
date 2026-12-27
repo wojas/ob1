@@ -50,7 +50,17 @@ func (c *propertyChange) asked(name string) *askedValue {
 }
 
 func (c *propertyChange) removes(name string) bool {
-	return slices.ContainsFunc(c.remove, func(gone string) bool { return strings.EqualFold(gone, strings.TrimSpace(name)) })
+	_, ok := c.removed(name)
+	return ok
+}
+
+// removed returns the name in remove that stands for a property.
+func (c *propertyChange) removed(name string) (string, bool) {
+	at := slices.IndexFunc(c.remove, func(gone string) bool { return strings.EqualFold(gone, strings.TrimSpace(name)) })
+	if at < 0 {
+		return "", false
+	}
+	return c.remove[at], true
 }
 
 func newPropertyChange(set map[string]any, remove []string) (*propertyChange, error) {
@@ -192,9 +202,13 @@ func verifyProperties(before []byte, after []byte, change *propertyChange) (chan
 	} else if err != nil {
 		return nil, wrong("the properties are not valid")
 	}
-	found := map[string]bool{}
+	found, gone := map[string]bool{}, map[string]bool{}
 	for _, property := range old {
-		if change.removes(property.name) {
+		if name, remove := change.removed(property.name); remove {
+			if gone[name] {
+				return nil, wrong(fmt.Sprintf("%q stands for more than one property", name))
+			}
+			gone[name] = true
 			changes = append(changes, inlineText(property.name, false)+": removed")
 			continue
 		}
@@ -357,11 +371,12 @@ func (e *propertyEditor) run(change *propertyChange) error {
 		if key.Kind != yaml.ScalarNode {
 			continue
 		}
-		asked, remove := change.asked(key.Value), change.removes(key.Value)
+		asked := change.asked(key.Value)
+		name, remove := change.removed(key.Value)
 		if asked == nil && !remove {
 			continue
 		}
-		name := strings.ToLower(strings.TrimSpace(key.Value))
+		// The name in the request, which is found in the same way as the property.
 		if asked != nil {
 			name = asked.name
 		}
