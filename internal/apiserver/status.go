@@ -150,7 +150,7 @@ func (m *Manager) Report() StatusReport {
 		},
 		Mirror: MirrorReport{
 			Path:        m.engine.FilesDir(),
-			Readable:    m.config.MirrorDir != "" && status.Filled && status.MirrorError == "",
+			Readable:    m.readable(status),
 			Error:       status.MirrorError,
 			RetryAt:     status.MirrorRetryAt.UTC(),
 			Files:       status.Files,
@@ -180,6 +180,11 @@ func (m *Manager) Report() StatusReport {
 		report.Journal = m.journalStatus()
 	}
 	return report
+}
+
+// readable reports whether agents may read the files of the mirror directly.
+func (m *Manager) readable(status syncengine.Status) bool {
+	return m.config.MirrorDir != "" && status.Filled && status.MirrorError == ""
 }
 
 func problemReport(problems syncengine.Problems) ProblemReport {

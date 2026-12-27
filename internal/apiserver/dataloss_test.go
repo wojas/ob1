@@ -316,7 +316,7 @@ func TestEmptyNotes(t *testing.T) {
 	if got := h.put("empty.md", "text", map[string]string{"If-Match": emptyETag}); got.status != http.StatusOK {
 		t.Fatalf("PUT over empty note status=%d body=%s", got.status, got.body)
 	}
-	if got := h.put("new-empty.md", "", nil); got.status != http.StatusOK {
+	if got := h.put("new-empty.md?empty=true", "", nil); got.status != http.StatusOK {
 		t.Fatalf("PUT empty note status=%d body=%s", got.status, got.body)
 	}
 

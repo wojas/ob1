@@ -17,11 +17,8 @@ import (
 
 	"github.com/wojas/ob1/internal/filelock"
 	"github.com/wojas/ob1/internal/syncengine"
-	"github.com/wojas/ob1/internal/vaultcrypto"
 	"github.com/wojas/ob1/internal/vaultstore"
 )
-
-var emptyHash = vaultcrypto.PlaintextHash(nil)
 
 // Manager gives the HTTP handlers access to the mirrored vault. It adds the
 // ETag rules of the API and the action log to a sync engine.
@@ -215,6 +212,11 @@ func (m *Manager) ReadFile(vaultPath string) (syncengine.File, error) {
 	return m.engine.Read(vaultPath)
 }
 
+// ReadFileIf is ReadFile without the body if want reports false, see syncengine.Engine.ReadIf.
+func (m *Manager) ReadFileIf(vaultPath string, want func(path string, size int64) bool) (syncengine.File, error) {
+	return m.engine.ReadIf(vaultPath, want)
+}
+
 // Resolve returns the exact path in the vault for a path in any Unicode form.
 func (m *Manager) Resolve(vaultPath string) string {
 	return m.engine.Resolve(vaultPath)
@@ -226,6 +228,38 @@ func (m *Manager) isFolder(vaultPath string) bool {
 	return slices.ContainsFunc(m.engine.Entries(), func(entry syncengine.Entry) bool {
 		return entry.Folder && entry.Path == vaultPath
 	})
+}
+
+// Find returns everything in a folder, or in the vault if folder is empty, whose path
+// matches a regular expression. An empty one matches all.
+func (m *Manager) Find(folder string, pattern string, ignoreCase bool) ([]EntryDTO, error) {
+	if folder != "" {
+		var err error
+		if folder, err = validateVaultPath(folder, false); err != nil {
+			return nil, err
+		}
+	}
+	if pattern == "" {
+		return m.List(folder, true, nil)
+	}
+	if ignoreCase {
+		pattern = "(?i)" + pattern
+	}
+	compiled, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, errHTTP(http.StatusBadRequest, "invalid regexp: "+err.Error(), `Use Go regexp syntax, and put a backslash before characters that you mean literally, such as \. and \(.`)
+	}
+	return m.List(folder, true, compiled)
+}
+
+// changePath checks the path of a file or folder that is to be changed. Whether that is
+// allowed comes before everything else that can be wrong with a request.
+func (m *Manager) changePath(raw string) (string, error) {
+	vaultPath, err := validateVaultPath(raw, false)
+	if err != nil {
+		return "", err
+	}
+	return vaultPath, m.writes.Check(vaultPath)
 }
 
 // List returns the direct children of a folder, or with recursive everything below
@@ -243,7 +277,8 @@ func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([
 			if prefix != "" {
 				if entry.Path == prefix {
 					if !entry.Folder {
-						return nil, errHTTP(http.StatusBadRequest, "path is a file", "Send the path of a folder, or GET /api/notes/"+escapePath(prefix)+" to read the file.")
+						return nil, errHTTP(http.StatusBadRequest, "path is a file", "Send the path of a folder, or GET /api/notes/"+escapePath(prefix)+" to read the file.").
+							tools("", "Give the path of a folder, or use read_note to read this file.")
 					}
 					found = true
 				}
@@ -258,7 +293,8 @@ func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([
 			out = append(out, dtoFromEntry(entry))
 		}
 		if !found {
-			return nil, errHTTP(http.StatusNotFound, "folder does not exist", "Letter case matters in path. Leave path out and send ignore_case=true with regexp to look for the folder.")
+			return nil, errHTTP(http.StatusNotFound, "folder does not exist", "Letter case matters in path. Leave path out and send ignore_case=true with regexp to look for the folder.").
+				tools("", "Letter case matters. Leave folder out to look for it by a part of its name.")
 		}
 		sortDTOs(out)
 		return out, nil
@@ -291,30 +327,38 @@ func (m *Manager) List(prefix string, recursive bool, pattern *regexp.Regexp) ([
 
 // ConditionalPut creates or updates a file. A non-empty ifMatch requires the
 // file to exist in that version; createOnly requires that it does not exist.
-// An empty body replaces a file that is not empty only with allowEmpty.
-func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []byte, ifMatch string, createOnly bool, allowEmpty bool) (syncengine.PutResult, error) {
+// need says what body must have.
+func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []byte, ifMatch string, createOnly bool, need Need) (syncengine.PutResult, error) {
+	vaultPath, err := m.changePath(vaultPath)
+	if err != nil {
+		return syncengine.PutResult{}, err
+	}
+	if !need.met(body) {
+		return syncengine.PutResult{}, errNoText("Most likely the command that should have made the text failed: send the complete text as the request body. ")
+	}
 	hasIfMatch := strings.TrimSpace(ifMatch) != ""
 	m.logAction("put_start", "path", vaultPath, "bytes", len(body), "has_if_match", hasIfMatch)
 	result, err := m.engine.Put(ctx, vaultPath, body, func(current *syncengine.Version) error {
 		switch {
 		case current == nil && hasIfMatch:
-			return errHTTP(http.StatusPreconditionFailed, "If-Match was sent but the file does not exist", "The note was deleted or renamed since you read it. Call GET /api/list to look for its new path and repeat your change there. Only if you mean to create a new note at this path, retry the PUT without If-Match.")
+			return errHTTP(http.StatusPreconditionFailed, "If-Match was sent but the file does not exist", "The note was deleted or renamed since you read it. Call GET /api/list to look for its new path and repeat your change there. Only if you mean to create a new note at this path, retry the PUT without If-Match.").
+				tools("version was given, but the note does not exist", "The note was deleted or renamed since you read it. Look for it with find_notes and repeat your change there. Use create_note only if you mean to create a new note at this path.")
 		case current == nil:
 			return nil
 		case createOnly:
-			return errHTTP(http.StatusPreconditionFailed, "If-None-Match: * was sent but the file exists", "Choose another path, or GET the file and retry the PUT with its ETag in If-Match instead of If-None-Match.")
+			return errHTTP(http.StatusPreconditionFailed, "If-None-Match: * was sent but the file exists", "Choose another path, or GET the file and retry the PUT with its ETag in If-Match instead of If-None-Match.").
+				tools("the note exists", "Nothing was changed. Choose another path, or read_note and then use edit_note or append_to_note on the existing note.")
 		case !hasIfMatch:
-			return errHTTP(http.StatusPreconditionRequired, "If-Match is required for existing files", "GET the file first, then retry the PUT with the returned ETag or X-Ob1-ETag in If-Match.")
+			return errVersionRequired()
 		case !ifMatchContains(ifMatch, quoteETag(current.Hash)):
-			return errStale(current, "Refetch the file, merge your intended change with the latest body, then retry with the new ETag.")
-		case len(body) == 0 && !allowEmpty && current.Hash != emptyHash:
-			return errHTTP(http.StatusBadRequest, "the request body is empty, but the file is not", "Nothing was changed. Most likely the command that should have made the new text failed: send the complete text as the request body. Only if you mean to empty the file, repeat the request with ?empty=true. To delete the file, use DELETE.")
+			return errStale(current, "Refetch the file, merge your intended change with the latest body, then retry with the new ETag.", "Nothing was changed. Use read_note again, make your change to the text that is there now, and give its new version. edit_note does not need a version.")
 		}
 		return nil
 	})
 	cause := err
 	if errors.Is(err, syncengine.ErrIsFolder) {
-		err = errHTTP(http.StatusConflict, "path is a folder", "Choose a file path, or list the folder with GET before deciding where to write.")
+		err = errHTTP(http.StatusConflict, "path is a folder", "Choose a file path, or list the folder with GET before deciding where to write.").
+			tools("", "Nothing was changed. Give the path of a file. find_notes with folder shows what is in the folder.")
 	}
 	err = keepFolders(err, cause)
 	if err != nil {
@@ -330,6 +374,10 @@ func (m *Manager) ConditionalPut(ctx context.Context, vaultPath string, body []b
 // ConditionalDelete deletes a file, or an empty folder. The result is a version of
 // another device that was deleted unseen, or nil.
 func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMatch string) (*syncengine.Overwritten, error) {
+	vaultPath, err := m.changePath(vaultPath)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(ifMatch) == "" {
 		if m.isFolder(vaultPath) { // which has no ETag
 			if err := m.deleteFolder(ctx, vaultPath); !errors.Is(err, syncengine.ErrIsFile) {
@@ -337,18 +385,20 @@ func (m *Manager) ConditionalDelete(ctx context.Context, vaultPath string, ifMat
 			}
 		}
 		m.logAction("delete_rejected", "path", vaultPath, "reason", "missing_if_match")
-		return nil, errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE", "GET the file first and look at it, then retry the DELETE with the returned ETag or X-Ob1-ETag in If-Match.")
+		return nil, errHTTP(http.StatusPreconditionRequired, "If-Match is required for DELETE", "GET the file first and look at it, then retry the DELETE with the returned ETag or X-Ob1-ETag in If-Match.").
+			tools("version is required to delete a file", "Nothing was deleted. Use read_note first and look at the text, then give the version that it returns.")
 	}
 
 	m.logAction("delete_start", "path", vaultPath)
 	over, err := m.engine.Delete(ctx, vaultPath, func(current *syncengine.Version) error {
 		if !ifMatchContains(ifMatch, quoteETag(current.Hash)) {
-			return errStale(current, "Refetch the file and only retry the DELETE if you still intend to delete the current version.")
+			return errStale(current, "Refetch the file and only retry the DELETE if you still intend to delete the current version.", "Nothing was deleted. Use read_note again, and delete the note only if that is still right for the text that is there now.")
 		}
 		return nil
 	})
 	if errors.Is(err, syncengine.ErrIsFolder) {
-		err = errHTTP(http.StatusConflict, "path is a folder", "Nothing was changed. A folder has no ETag. If you mean to delete the folder, which is only possible if it is empty, send the DELETE without If-Match.")
+		err = errHTTP(http.StatusConflict, "path is a folder", "Nothing was changed. A folder has no ETag. If you mean to delete the folder, which is only possible if it is empty, send the DELETE without If-Match.").
+			tools("", "Nothing was changed. A folder has no version. If you mean to delete the folder, which is only possible if it is empty, leave version out.")
 	}
 	if err != nil {
 		m.logger.Warn("api delete failed", "path", vaultPath, "error", err)
@@ -371,6 +421,8 @@ func (m *Manager) deleteFolder(ctx context.Context, vaultPath string) error {
 			message: full.Error(),
 			hint:    "Nothing was changed. Only an empty folder can be deleted, and there is no recursive delete. GET /api/list?path=" + url.QueryEscape(vaultPath) + " lists what is in it. Do not delete notes just to get rid of the folder.",
 			extra:   map[string]any{"entries": full.Entries},
+
+			toolHint: "Nothing was changed. Only an empty folder can be deleted. find_notes with folder lists what is in it. Do not delete notes just to get rid of the folder.",
 		}
 	}
 	if err != nil {
@@ -383,11 +435,18 @@ func (m *Manager) deleteFolder(ctx context.Context, vaultPath string) error {
 	return nil
 }
 
-func errStale(current *syncengine.Version, hint string) error {
+func errVersionRequired() error {
+	return errHTTP(http.StatusPreconditionRequired, "If-Match is required for existing files", "GET the file first, then retry the PUT with the returned ETag or X-Ob1-ETag in If-Match.").
+		tools("version is required", "Nothing was changed. Use read_note first, and give the version that it returns.")
+}
+
+func errStale(current *syncengine.Version, hint string, toolHint string) error {
 	if !current.Mirrored {
 		hint += " The latest version is still being downloaded: while GET returns the ETag that was refused now, wait a few seconds and try the GET again."
+		toolHint += " The latest text is still being downloaded: while read_note returns the version that was refused now, wait a few seconds and read again."
 	}
-	return errHTTP(http.StatusPreconditionFailed, "If-Match does not match current ETag", hint)
+	return errHTTP(http.StatusPreconditionFailed, "If-Match does not match current ETag", hint).
+		tools("the note is not the version that you read", toolHint)
 }
 
 func (m *Manager) CacheFilesDir() string {

@@ -37,11 +37,12 @@ func NewAPICommand(rt Runtime, debug *bool) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "api --listen HOST:PORT",
-		Short: "Run the authenticated local Safe Notes REST API",
+		Short: "Run the authenticated local MCP server for agents, and REST API for scripts",
 		Long: strings.TrimSpace(`
-Run a local REST API for safer agent access to vault files.
+Run a local MCP server for AI agents, and a REST API for scripts and for agents without
+MCP, for safer access to vault files.
 
-Every /api request requires Authorization: Bearer <token>. The token is stored
+Every request requires Authorization: Bearer <token>, except below /transfer/. The token is stored
 in .ob1/api-auth.json and generated once when missing. Agents should receive
 the token from their operator or environment and must never read or modify
 .ob1/ state directly.
@@ -66,11 +67,13 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               case, path=FOLDER lists only what is inside a folder.
                               Without parameters, the whole vault. Others are refused.
   GET    /api/ripgrep?q=      search in the text of notes
-  PUT    /api/notes/<path>    create or replace a file. An empty body is refused for a
-                              file that is not empty, unless ?empty=true is given.
+  PUT    /api/notes/<path>    create or replace a file. An empty body is refused, also
+                              for a new file, unless ?empty=true is given.
   POST   /api/append/<path>   add text at the end of a file, or create it; no ETag
                               needed. Text files only. ?newline=none adds no line
                               break before the text, ?must_exist=true creates nothing.
+                              An empty body is refused; ?empty=true creates an empty
+                              file with it, if there is none.
                               A repeated Idempotency-Key does not add the text again,
                               for 24 hours, also after a restart (the last 256 keys).
   POST   /api/edit/<path>     {"old": "text", "new": "other text"}: replace old by new,
@@ -99,6 +102,39 @@ again on top of that change ("merged_with_concurrent_change": true), and if that
 possible, and for the others, the reply says in "overwrote" which version was replaced. That
 one stays in the version history in Obsidian. GET /api/status lists the last 20 cases.
 A DELETE has no reply body otherwise.
+
+Agents use these operations as tools of the Model Context Protocol (MCP), at /mcp of the
+same address, always on. The transport is Streamable HTTP; there is
+no stdio transport. The token is the same, and so are all rules below. Tools:
+  find_notes, search_notes, read_note, notes_status
+  append_to_note, edit_note   no version needed
+  create_note                 never replaces a note
+  replace_note, rename_note   need the version that read_note returned
+  delete_note                 the same, or without a version for an empty folder
+  get_download_url, get_upload_url   transfer files that are not text, see below
+No tool leaves a note empty or with nothing but whitespace, and there is no way to allow it.
+read_note shows PNG, JPEG, GIF and WebP images of up to 2 MiB; of other files that are not
+text, only type, size and version. find_notes shows the size of files other than .md. Results do not say where the files are on the disk.
+Paths are given as in the vault, without encoding. With --read-only, the tools that
+change something do not exist. A request with an Origin header that is not from a
+loopback address gets 403, and so does one that arrives at a loopback address with
+another name in its Host header. doc/mcp.md in the repository says how to connect.
+
+get_download_url and get_upload_url return a curl command for the shell of the agent, with a
+URL below /transfer/ of the same address. The random token in it is the only credential there. It
+works for 10 minutes and until a restart, and is never logged. At most 100 URLs work at a time:
+  download  GET or HEAD, repeatable. One file in the version that the tool named, or several,
+            by paths or by folder with an optional glob, as a tar archive of at most 1000
+            files and 256 MiB. With separate, a URL for each of at most 20 files. No ranges.
+            If a file differs from what was announced, the connection is broken off.
+            A file that the server has not downloaded yet gives 503 and is named. An
+            archive cannot have two paths that only differ in letter case or Unicode form.
+  upload    PUT of one file of at most 64 MiB, not empty. It creates the file, or replaces
+            the version given to the tool, with the same checks as other changes, and works
+            until one is stored or has an unknown outcome. Not with --read-only.
+Two transfers can run at the same time; others wait 5 seconds and then get 503. The URL has the
+IP address and port that the MCP request arrived at. If the Host header of that request has
+another port or IP address, as with some tunnels, these two tools refuse.
 
 The API answers as soon as it has checked the files of an earlier run, without
 waiting for the network. Before the first sync has delivered the list of files,
@@ -180,7 +216,7 @@ limits the API: whoever can run ob1 or read .ob1 here can still change everythin
 
 Operator diagnostics are written as JSON lines under .ob1/api-cache/logs/.
 These logs include paths, counts, sync decisions, and errors, but not bearer
-tokens or file bodies. They are limited by --log-max-mib per file, --log-max-files
+tokens, tokens of transfers or file bodies. They are limited by --log-max-mib per file, --log-max-files
 and --log-max-age.
 
 --dry-run is not supported: the command fails before it writes anything.
@@ -217,6 +253,7 @@ takes longer than 30 seconds, the reply has what was found, and "truncated": tru
   ob1 api --listen 127.0.0.1:27123 --read-only
   ob1 api --listen 127.0.0.1:27123 --write-path inbox --write-path projects/agent
   ob1 api --listen 127.0.0.1:27123 --mirror /data/notes-mirror --mirror-moved
+  claude mcp add --transport http ob1 http://127.0.0.1:27123/mcp --header "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN"
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" http://127.0.0.1:27123/api/status
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -G http://127.0.0.1:27123/api/ripgrep --data-urlencode 'q=status: *done' -d path=projects -d context=1

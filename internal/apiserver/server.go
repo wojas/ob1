@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -37,6 +36,8 @@ type Server struct {
 	authToken string
 	manager   *Manager
 	logger    *slog.Logger
+	mcp       http.Handler
+	transfers *transfers
 }
 
 type EntryDTO struct {
@@ -54,6 +55,10 @@ type httpError struct {
 	hint       string
 	retryAfter time.Duration
 	extra      map[string]any // more fields for the reply
+
+	// What the tools of the MCP server say in place of message and hint, where those
+	// name parts of an HTTP request. Empty if the same words fit.
+	toolMessage, toolHint string
 }
 
 type statusRecorder struct {
@@ -69,6 +74,9 @@ func (r *statusRecorder) WriteHeader(status int) {
 	r.ResponseWriter.WriteHeader(status)
 }
 
+// Unwrap is for http.ResponseController.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (r *statusRecorder) Write(body []byte) (int, error) {
 	if r.status == 0 {
 		r.status = http.StatusOK
@@ -79,11 +87,14 @@ func (r *statusRecorder) Write(body []byte) (int, error) {
 }
 
 func NewServer(authToken string, manager *Manager, logger *slog.Logger) *Server {
-	return &Server{
+	s := &Server{
 		authToken: authToken,
 		manager:   manager,
 		logger:    logger,
+		transfers: newTransfers(),
 	}
+	s.mcp = s.newMCPHandler()
+	return s
 }
 
 func (s *Server) Handler() http.Handler {
@@ -95,14 +106,59 @@ func (s *Server) Handler() http.Handler {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			s.logger.Info("api request completed", "method", r.Method, "path", r.URL.Path, "status", status, "bytes", recorder.bytes, "duration", time.Since(started))
+			s.logger.Info("api request completed", "method", r.Method, "path", loggedPath(r.URL.Path), "status", status, "bytes", recorder.bytes, "duration", time.Since(started))
 		}()
-		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
-			s.withAuth(s.handleAPI)(recorder, r)
+		for _, front := range fronts {
+			if !front.matches(r.URL.Path) {
+				continue
+			}
+			if front.programs && !localOrigin(r) {
+				writeError(recorder, http.StatusForbidden, "requests from this origin are not allowed", "Only programs, and web pages of this machine, may use the MCP server.")
+				return
+			}
+			handle := func(w http.ResponseWriter, r *http.Request) { front.handle(s, w, r) }
+			if !front.ownToken {
+				handle = s.withAuth(handle)
+			}
+			handle(recorder, r)
 			return
 		}
 		writeError(recorder, http.StatusNotFound, "not found", "")
 	})
+}
+
+// front is a part of the server. Every request needs the bearer token, except with ownToken.
+type front struct {
+	path     string
+	exact    bool // also without anything after path
+	below    bool // for path followed by a slash and more
+	programs bool // not for web pages of other machines
+	ownToken bool // handle checks a token that is in the URL
+	handle   func(*Server, http.ResponseWriter, *http.Request)
+}
+
+var fronts = []front{
+	{path: mcpPath, exact: true, programs: true, handle: func(s *Server, w http.ResponseWriter, r *http.Request) { s.mcp.ServeHTTP(w, r) }},
+	{path: "/api", exact: true, below: true, handle: (*Server).handleAPI},
+	{path: transferPath, below: true, ownToken: true, handle: (*Server).handleTransfer},
+}
+
+func (f front) matches(path string) bool {
+	return f.exact && path == f.path || f.below && strings.HasPrefix(path, f.path+"/")
+}
+
+// loggedPath is what the log shows for the path of a request. One that is not known could
+// be the URL of a transfer with a mistake in it.
+func loggedPath(path string) string {
+	for _, front := range fronts {
+		if front.matches(path) {
+			if front.ownToken {
+				return front.path
+			}
+			return path
+		}
+	}
+	return "(unknown)"
 }
 
 func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
@@ -241,7 +297,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		params := newParams(r, "empty")
-		allowEmpty := params.bool("empty")
+		need := needOf(params)
 		if params.err != nil {
 			writeHTTPError(w, params.err)
 			return
@@ -251,7 +307,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, err)
 			return
 		}
-		result, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*", allowEmpty)
+		result, err := s.manager.ConditionalPut(r.Context(), vaultPath, body, ifMatch, ifNoneMatch == "*", need)
 		if err != nil {
 			writeHTTPError(w, err)
 			return
@@ -272,8 +328,7 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if over != nil {
-			const hint = "Another device changed this note at the same moment, just before it was deleted, so you have deleted a version that you have not read. It is still in the version history of the note in Obsidian. Tell the user, who can restore it there."
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": over.Path, "overwrote": overwroteReply(over, hint)})
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": over.Path, "overwrote": overwroteReply(over, deletedUnreadHint)})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -289,25 +344,8 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	params := newParams(r, "regexp", "ignore_case", "path")
-	folder, ignoreCase := params.one("path"), params.bool("ignore_case")
-	if folder != "" {
-		var err error
-		if folder, err = validateVaultPath(folder, false); err != nil && params.err == nil {
-			params.err = err
-		}
-	}
-	var pattern *regexp.Regexp
-	if rawPattern := strings.TrimSpace(params.one("regexp")); rawPattern != "" {
-		flags := ""
-		if ignoreCase {
-			flags = "(?i)"
-		}
-		compiled, err := regexp.Compile(flags + rawPattern)
-		if err != nil {
-			params.fail("invalid regexp: "+err.Error(), `Use Go regexp syntax, and put a backslash before characters that you mean literally, such as \. and \(.`)
-		}
-		pattern = compiled
-	} else if ignoreCase {
+	folder, pattern, ignoreCase := params.one("path"), strings.TrimSpace(params.one("regexp")), params.bool("ignore_case")
+	if pattern == "" && ignoreCase {
 		params.fail("ignore_case needs regexp", "Send the part of the path to look for in regexp, or leave ignore_case out.")
 	}
 	if params.err != nil {
@@ -315,7 +353,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entries, err := s.manager.List(folder, true, pattern)
+	entries, err := s.manager.Find(folder, pattern, ignoreCase)
 	if err != nil {
 		writeHTTPError(w, err)
 		return
@@ -445,20 +483,26 @@ func ifMatchContains(header string, etag string) bool {
 	return false
 }
 
-func boundedInt(value string, min int, max int) (int, bool) {
-	n64, err := strconv.ParseInt(value, 10, 32)
-	if err != nil || n64 < int64(min) || n64 > int64(max) {
-		return 0, false
+// inRange returns the value of a parameter, or preset if there is none.
+func inRange(value *int, preset int, least int, most int) (int, bool) {
+	if value == nil {
+		return preset, true
 	}
-	return int(n64), true
+	return *value, *value >= least && *value <= most
 }
 
-func errHTTP(status int, message string, hint ...string) error {
+func errHTTP(status int, message string, hint ...string) httpError {
 	httpErr := httpError{status: status, message: message}
 	if len(hint) != 0 {
 		httpErr.hint = strings.TrimSpace(hint[0])
 	}
 	return httpErr
+}
+
+// tools sets the words for the MCP server. An empty one stays the same.
+func (e httpError) tools(message string, hint string) httpError {
+	e.toolMessage, e.toolHint = message, hint
+	return e
 }
 
 func (e httpError) Error() string {
@@ -489,11 +533,12 @@ func fromEngine(err error) error {
 		return httpError{
 			status:     http.StatusServiceUnavailable,
 			message:    contended.Error(),
-			hint:       "Nothing was changed. Somebody is editing the file. Wait for the time in Retry-After and send the same request again.",
+			hint:       "Nothing was changed. Somebody is editing the file. Wait for the time in retry_after_seconds and send the same request again.",
 			retryAfter: 5 * time.Second,
 		}
 	case errors.As(err, &otherName):
-		return errHTTP(http.StatusConflict, otherName.Error(), "Nothing was changed. If you mean the existing one, GET /api/notes/"+escapePath(otherName.Existing)+" and use exactly that path, with its ETag. If not, choose a name that differs in more than letter case or accents.")
+		return errHTTP(http.StatusConflict, otherName.Error(), "Nothing was changed. If you mean the existing one, GET /api/notes/"+escapePath(otherName.Existing)+" and use exactly that path, with its ETag. If not, choose a name that differs in more than letter case or accents.").
+			tools("", "Nothing was changed. If you mean the existing one, use exactly its path, after reading it. If not, choose a name that differs in more than letter case or accents.")
 	case errors.As(err, &parent):
 		return errHTTP(http.StatusConflict, parent.Error(), "Choose a different path; files cannot contain child paths.")
 	case errors.As(err, &tooLarge):
@@ -502,18 +547,19 @@ func fromEngine(err error) error {
 		out := httpError{
 			status:     http.StatusServiceUnavailable,
 			message:    initial.Error(),
+			toolHint:   "There is no complete copy of the vault yet, so it is not known what exists. Do not conclude that something is missing. Wait for the time in retry_after_seconds and make the same call again; notes_status shows the progress.",
 			hint:       "The API has no complete copy of the vault yet, so it cannot tell what exists. Do not conclude that something is missing. Follow the progress with GET /api/status, wait for the time in Retry-After, and send the same request again.",
 			retryAfter: initial.RetryAfter,
 		}
 		if initial.AuthRejected {
-			out.hint = authRejectedHint
+			out.hint, out.toolHint = authRejectedHint, ""
 		}
 		return out
 	case errors.As(err, &notReady):
 		out := httpError{
 			status:     http.StatusServiceUnavailable,
 			message:    notReady.Error(),
-			hint:       "The file was not changed. Writes are only possible while the API is connected and up to date. Wait for the time in Retry-After and send the same request again.",
+			hint:       "The file was not changed. Writes are only possible while the API is connected and up to date. Wait for the time in retry_after_seconds and send the same request again.",
 			retryAfter: notReady.RetryAfter,
 		}
 		if notReady.AuthRejected {
@@ -525,29 +571,34 @@ func fromEngine(err error) error {
 		if unknown.Timeout {
 			status = http.StatusGatewayTimeout
 		}
+		// The tools have hints of their own, see mcpTool.unknown.
 		return errHTTP(status, unknown.Error(), "Do not repeat the request blindly. Wait about ten seconds for the API to reconnect, then GET the file. If it has your change, or is gone after a DELETE, the write was stored. If it has the old text, or does not exist after a PUT that creates it, send the same request again. If it has other text, somebody else changed it: merge your change and use the ETag of that GET.")
 	case errors.As(err, &notMirrored):
 		out := httpError{
 			status:     http.StatusServiceUnavailable,
 			message:    notMirrored.Error(),
-			hint:       "The file exists, but the API has no copy of it yet. Nothing was changed. Wait for the time in Retry-After and send the same request again. Do not write this file before a GET succeeds.",
+			hint:       "The file exists, but the API has no copy of it yet. Nothing was changed. Wait for the time in retry_after_seconds and send the same request again. Do not write this file before reading it succeeds.",
 			retryAfter: 2 * time.Second,
 		}
 		if notMirrored.Problem != "" {
-			out.hint = "The file exists, but downloading it failed. The API tries again by itself, at the latest after the time in Retry-After. Do not write this file before a GET succeeds; tell the operator if it stays unavailable."
+			out.hint = "The file exists, but downloading it failed. The API tries again by itself, at the latest after the time in retry_after_seconds. Do not write this file before reading it succeeds; tell the operator if it stays unavailable."
 			out.retryAfter = max(time.Until(notMirrored.RetryAt), out.retryAfter)
 		}
 		return out
 	case errors.As(err, &gone):
 		return errMirrorGone(gone)
 	case errors.Is(err, syncengine.ErrKeyReused):
-		return errHTTP(http.StatusConflict, "the Idempotency-Key was used for another request", "Nothing was changed. Use a new key for each change, and the same key only to repeat exactly the same request.")
+		return errHTTP(http.StatusConflict, "the Idempotency-Key was used for another request", "Nothing was changed. Use a new key for each change, and the same key only to repeat exactly the same request.").
+			tools("the idempotency_key was used for another call", "Nothing was changed. Use a new key for each change, and the same key only to repeat exactly the same call.")
 	case errors.Is(err, syncengine.ErrKeyNotSaved):
 		return httpError{
-			status:     http.StatusServiceUnavailable,
-			message:    err.Error(),
-			hint:       "Nothing was changed. The API cannot write to its own directory, so after a restart it could not tell that this request was repeated. Tell the operator. Without an Idempotency-Key the change is possible, but then look whether it was stored before you repeat it.",
-			retryAfter: time.Minute,
+			status:  http.StatusServiceUnavailable,
+			message: err.Error(),
+			hint:    "Nothing was changed. The API cannot write to its own directory, so after a restart it could not tell that this request was repeated. Tell the operator. Without an Idempotency-Key the change is possible, but then look whether it was stored before you repeat it.",
+			// The message has the name of a file of the API.
+			toolMessage: "the idempotency_key cannot be recorded",
+			toolHint:    "Nothing was changed. The server cannot write its own records, so after a restart it could not tell that this call was repeated. Tell the user. Without idempotency_key the change is possible, but if its outcome is not known then, use read_note to see whether it was stored before you repeat it.",
+			retryAfter:  time.Minute,
 		}
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return httpError{
@@ -560,7 +611,7 @@ func fromEngine(err error) error {
 		return httpError{
 			status:     http.StatusServiceUnavailable,
 			message:    err.Error(),
-			hint:       "The API downloads the file again. Wait briefly and retry the GET. Do not write this file before a GET succeeds.",
+			hint:       "The API downloads the file again. Wait briefly and read it again. Do not write this file before reading it succeeds.",
 			retryAfter: 2 * time.Second,
 		}
 	}
@@ -569,10 +620,12 @@ func fromEngine(err error) error {
 
 func errMirrorGone(gone *syncengine.MirrorGoneError) error {
 	return httpError{
-		status:     http.StatusServiceUnavailable,
-		message:    gone.Error(),
-		hint:       "Tell the operator, who has to put the folder with the local copy back. Do not conclude that something is missing, and do not write until this is solved. Retrying helps only after that.",
-		retryAfter: time.Minute,
+		status:      http.StatusServiceUnavailable,
+		message:     gone.Error(),
+		hint:        "Tell the operator, who has to put the folder with the local copy back. Do not conclude that something is missing, and do not write until this is solved. Retrying helps only after that.",
+		retryAfter:  time.Minute,
+		toolMessage: "the server has lost its copy of the notes",
+		toolHint:    "Tell the user, who has to repair that on the server. Do not conclude that something is missing, and change nothing until this is solved. Retrying helps only after that.",
 	}
 }
 
@@ -588,7 +641,7 @@ func keepFolders(err error, from error) error {
 
 const createdFoldersHint = "The parent folders in created_folders were created before that, and stay."
 
-// describe returns what to tell the client about an error.
+// describe returns what to answer for any error, over REST and MCP.
 func describe(err error) httpError {
 	out := describeOne(err)
 	extra := map[string]any{}
@@ -599,6 +652,9 @@ func describe(err error) httpError {
 	if errors.As(err, &created) {
 		extra["created_folders"] = created.Folders
 		out.hint = strings.TrimSpace(out.hint + " " + createdFoldersHint)
+		if out.toolHint != "" {
+			out.toolHint += " " + createdFoldersHint
+		}
 	}
 	maps.Copy(extra, out.extra)
 	out.extra = extra
@@ -611,9 +667,11 @@ func describeOne(err error) httpError {
 		return httpErr
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		return httpError{status: http.StatusNotFound, message: "path does not exist", hint: "Look for the path with GET /api/list?ignore_case=true&regexp=<part of the name>; letter case matters in paths. The note can have been renamed or deleted."}
+		return errHTTP(http.StatusNotFound, "path does not exist", "Look for the path with GET /api/list?ignore_case=true&regexp=<part of the name>; letter case matters in paths. The note can have been renamed or deleted.").
+			tools("", "Look for it with find_notes; letter case matters in paths. The note can have been renamed or deleted.")
 	}
-	return httpError{status: http.StatusInternalServerError, message: err.Error(), hint: "The request failed, and repeating it at once will most likely fail again. GET the file to see what is there before you try again, and tell the operator if the error repeats."}
+	return errHTTP(http.StatusInternalServerError, err.Error(), "The request failed, and repeating it at once will most likely fail again. GET the file to see what is there before you try again, and tell the operator if the error repeats.").
+		tools("", "The call failed, and repeating it at once will most likely fail again. Use read_note to see what is there before you try again, and tell the user if the error repeats.")
 }
 
 func writeHTTPError(w http.ResponseWriter, err error) {
@@ -644,7 +702,7 @@ func writeErrorWith(w http.ResponseWriter, status int, message string, hint stri
 func defaultErrorHint(status int) string {
 	switch status {
 	case http.StatusUnauthorized:
-		return "Get the bearer token from the API operator or configured environment and send Authorization: Bearer <token> on every /api request. Never read or modify .ob1/ state directly."
+		return "Get the bearer token from the API operator or configured environment and send Authorization: Bearer <token> on every request. Never read or modify .ob1/ state directly."
 	case http.StatusMethodNotAllowed:
 		return "Use GET for /api, /api/status, /api/notes, /api/list, and /api/ripgrep; use PUT or DELETE only with /api/notes/<path>, and POST only with /api/append/<path>, /api/edit/<path> and /api/rename."
 	case http.StatusNotFound:
@@ -661,6 +719,8 @@ type writeReply struct {
 	http.ResponseWriter
 	rejected func() int // the number of changes in the last 24 hours
 }
+
+const rejectedToolHint = "Somebody edited files of the server without these tools. That was undone and is not in the notes: make every change with these tools. notes_status lists the files, and the operator has the rejected versions."
 
 const rejectedHint = "Files that were changed directly in the mirror folder were put back as they are in the vault; send changes through this API only. GET /api/status lists them in mirror.foreign_changes, and the operator has the rejected versions."
 
