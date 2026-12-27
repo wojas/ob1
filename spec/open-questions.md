@@ -310,3 +310,13 @@ documentation and observed traffic.
   `---`. `tags: a, b` is one value.
 - Why this matters: a query could miss a note that Obsidian shows for the same property. Notes with
   properties that are not valid are named in a warning.
+
+2. How Obsidian writes the properties of a note
+- Context: `POST /api/properties` and `set_properties` replace only the bytes of the values that change.
+- Unclear: what the Properties editor of Obsidian does with comments, quotes and lists in brackets when
+  somebody changes another property there, and whether it reads words such as `yes` and `on`, or
+  times such as `12:30`, as text.
+- Current client behavior: such words and times are written without quotes, because they are text in YAML
+  1.2. The documentation says that Obsidian may write all of the frontmatter anew.
+- Why this matters: the format that this API keeps can be lost with the next change in the app, and another
+  program with YAML 1.1 can read `yes` as true.

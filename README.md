@@ -204,6 +204,7 @@ Useful endpoints:
 | `PUT /api/notes/<path>` | Create or update a file. Existing files require `If-Match`; `If-None-Match: *` creates only. An empty body needs `?empty=true`, also for a new file. |
 | `POST /api/append/<path>` | Add text at the end of a file, or create it. No `If-Match` needed. To create an empty file, `?empty=true` is needed. |
 | `POST /api/edit/<path>` | Replace a piece of text: `{"old": "a", "new": "b"}`. Refused unless `old` is in the current text exactly once. No `If-Match` needed. |
+| `POST /api/properties` | Set or remove properties (YAML frontmatter) and leave the rest of the note byte for byte: `{"path": "a.md", "set": {"status": "done"}, "remove": ["rating"]}`. Refused for nested properties, values on several lines, and YAML anchors. No `If-Match` needed. |
 | `POST /api/rename` | Rename or move a file: `{"from": "a.md", "to": "b.md"}`. Requires `If-Match` with the ETag of the source. |
 | `DELETE /api/notes/<path>` | Delete a file, which requires `If-Match`, or an empty folder. |
 | `GET /api/ripgrep?q=<regexp>` | Search with ripgrep. Options: `path`, `glob`, `files_only`, `all`, `hidden`, `ignore_case`, `fixed`, `word`, `multiline`, `context`, `max_count` per file, `limit` in total (default 100 matches). |

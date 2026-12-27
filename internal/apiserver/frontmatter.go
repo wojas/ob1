@@ -375,10 +375,14 @@ func sameText(a string, b string) bool {
 
 func scalarText(name string, text string) string {
 	text = strings.TrimSpace(text)
-	if strings.EqualFold(name, "tags") || strings.EqualFold(name, "tag") {
+	if isTags(name) {
 		text = strings.TrimPrefix(text, "#")
 	}
 	return text
+}
+
+func isTags(name string) bool {
+	return strings.EqualFold(name, "tags") || strings.EqualFold(name, "tag")
 }
 
 // linkText returns what is in the brackets of a text that is one wikilink.

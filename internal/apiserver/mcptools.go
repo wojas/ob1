@@ -75,6 +75,12 @@ type editInput struct {
 	Key  string `json:"idempotency_key,omitempty"`
 }
 
+type setInput struct {
+	Path   string         `json:"path"`
+	Set    map[string]any `json:"set,omitempty" jsonschema:"property: string, number, boolean or list of these"`
+	Remove []string       `json:"remove,omitempty" jsonschema:"properties to take out"`
+}
+
 type createInput struct {
 	Path string `json:"path"`
 	Text string `json:"text"`
@@ -105,6 +111,7 @@ func (s *Server) addTools(server *mcp.Server) {
 	addTool(s, server, reads("read_note", "Read a note. Also returns its version, which other tools need, and says if there is more to read with offset. Shows PNG, JPEG, GIF and WebP images of up to 2 MiB. For other files that are not text, use get_download_url."), m.toolRead)
 	addTool(s, server, changes("append_to_note", "Add text at the end of a note, on a new line. Creates the note if needed. A repeated call adds the text again, unless both have the same idempotency_key (any unique text).", false, false, ""), m.toolAppend)
 	addTool(s, server, changes("edit_note", "Replace old by new in a note. old must be in the note exactly once, with the same spaces and line breaks: include text around it if needed. An empty new deletes old. idempotency_key (any unique text) makes it safe to repeat the call.", true, false, ""), m.toolEdit)
+	addTool(s, server, changes("set_properties", `Set or remove properties (YAML frontmatter) of a note, and leave everything else in it as it is. Example: {"path": "books/a.md", "set": {"status": "done", "tags": ["book", "poetry"]}, "remove": ["rating"]}. A list replaces the whole list. Safe to repeat. Refuses what it cannot change safely, such as nested properties and values on several lines: use edit_note for those.`, true, true, ""), m.toolSet)
 	addTool(s, server, changes("create_note", "Create a note, and its folders. Never replaces an existing note.", false, true,
 		"Wait about ten seconds, then use read_note. If the note has your text, it was stored. If it does not exist, make the same call again. If it has other text, somebody else created it: do not replace that."), m.toolCreate)
 	addTool(s, server, changes("replace_note", "Replace the whole text of a note. Prefer edit_note or append_to_note, which cannot lose the rest of it. version is from read_note, after reading all of the note; refused if the note has changed since.", true, true,
@@ -431,6 +438,21 @@ func (m *Manager) toolEdit(ctx context.Context, in editInput) (answer, error) {
 		return answer{}, err
 	}
 	return stored("Edited", result.PutResult, result.Repeated, result.Merged), nil
+}
+
+func (m *Manager) toolSet(ctx context.Context, in setInput) (answer, error) {
+	result, changes, err := m.SetProperties(ctx, in.Path, in.Set, in.Remove, "")
+	if err != nil {
+		return answer{}, err
+	}
+	if result.Unchanged {
+		return stored("Nothing to change: the properties are as asked already in", result.PutResult, false, false), nil
+	}
+	out := stored("Changed", result.PutResult, false, result.Merged)
+	if len(changes) != 0 {
+		out.text += "\n" + strings.Join(changes, "\n")
+	}
+	return out, nil
 }
 
 func (m *Manager) toolCreate(ctx context.Context, in createInput) (answer, error) {

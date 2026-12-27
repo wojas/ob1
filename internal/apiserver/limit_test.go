@@ -44,7 +44,11 @@ func TestEveryWriteRouteIsLimited(t *testing.T) {
 				if route.below {
 					path += "/a.md"
 				}
-				resp := h.requestWithHeaders(method, path, strings.NewReader(`{"from": "in/b.md", "to": "b.md"}`), map[string]string{
+				body := `{"from": "in/b.md", "to": "b.md"}`
+				if route.path == "/api/properties" {
+					body = `{"path": "a.md", "set": {"x": 1}}`
+				}
+				resp := h.requestWithHeaders(method, path, strings.NewReader(body), map[string]string{
 					"Authorization": "Bearer " + testAPIToken, "If-Match": etagOf("beta"),
 				})
 				if !slices.Contains(route.methods, method) {
@@ -55,7 +59,7 @@ func TestEveryWriteRouteIsLimited(t *testing.T) {
 				resp.require(t, http.StatusForbidden, hint)
 			}
 		}
-		if covered < 5 { // PUT, DELETE, append, edit, rename
+		if covered < 6 { // PUT, DELETE, append, edit, properties, rename
 			t.Fatalf("only %d write routes", covered)
 		}
 		h.remote.SetHook(nil)

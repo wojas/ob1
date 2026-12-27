@@ -223,7 +223,7 @@ var routes = []route{
 	{"/api/status", false, []string{http.MethodGet}, (*Server).handleStatus},
 	{"/api/list", false, []string{http.MethodGet}, (*Server).handleList},
 	{"/api/ripgrep", false, []string{http.MethodGet}, (*Server).handleRipgrep},
-	{"/api/properties", false, []string{http.MethodGet}, (*Server).handleProperties},
+	{"/api/properties", false, []string{http.MethodGet, http.MethodPost}, (*Server).handleProperties},
 	{"/api/append", true, []string{http.MethodPost}, (*Server).handleAppend},
 	{"/api/edit", true, []string{http.MethodPost}, (*Server).handleEdit},
 	{"/api/rename", false, []string{http.MethodPost}, (*Server).handleRename},
@@ -705,9 +705,9 @@ func defaultErrorHint(status int) string {
 	case http.StatusUnauthorized:
 		return "Get the bearer token from the API operator or configured environment and send Authorization: Bearer <token> on every request. Never read or modify .ob1/ state directly."
 	case http.StatusMethodNotAllowed:
-		return "Use GET for /api, /api/status, /api/notes, /api/list, /api/ripgrep, and /api/properties; use PUT or DELETE only with /api/notes/<path>, and POST only with /api/append/<path>, /api/edit/<path> and /api/rename."
+		return "Use GET for /api, /api/status, /api/notes, /api/list, /api/ripgrep, and /api/properties; use PUT or DELETE only with /api/notes/<path>, and POST only with /api/append/<path>, /api/edit/<path>, /api/properties and /api/rename."
 	case http.StatusNotFound:
-		return "There is no such endpoint. The endpoints are GET /api (the instructions), /api/status, /api/notes/<path>, /api/list, /api/ripgrep (search in the text) and /api/properties (find notes by their properties), PUT and DELETE /api/notes/<path>, and POST /api/append/<path>, /api/edit/<path> and /api/rename."
+		return "There is no such endpoint. The endpoints are GET /api (the instructions), /api/status, /api/notes/<path>, /api/list, /api/ripgrep (search in the text) and /api/properties (find notes by their properties), PUT and DELETE /api/notes/<path>, and POST /api/append/<path>, /api/edit/<path>, /api/properties (change them) and /api/rename."
 	default:
 		return ""
 	}

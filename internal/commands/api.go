@@ -86,6 +86,9 @@ Requests, with paths as in the vault; GET /api explains them for agents:
                               optional. Text files only, exact match, no patterns.
                               "new": "" deletes the text; ?empty=true allows an empty
                               file as the result. An Idempotency-Key works as for append.
+  POST   /api/properties      {"path": "a.md", "set": {"status": "done"}, "remove": ["x"]}:
+                              set or remove properties of a .md file, see below. No ETag
+                              needed, If-Match is optional.
   POST   /api/rename          {"from": "a.md", "to": "b.md"}: rename or move one
                               file. An existing target is refused. To complete a
                               rename that was interrupted, add "resume": true: if the
@@ -111,7 +114,7 @@ Agents use these operations as tools of the Model Context Protocol (MCP), at /mc
 same address, always on. The transport is Streamable HTTP; there is
 no stdio transport. The token is the same, and so are all rules below. Tools:
   find_notes, search_notes, query_notes, read_note, notes_status
-  append_to_note, edit_note   no version needed
+  append_to_note, edit_note, set_properties   no version needed
   create_note                 never replaces a note
   replace_note, rename_note   need the version that read_note returned
   delete_note                 the same, or without a version for an empty folder
@@ -319,6 +322,20 @@ without a leading #, and links by target, last part of the target, or alias. Dat
 A nested mapping never equals anything. There are no ranges, and tags in the text are not
 found. Properties are what is between a first line --- and the next line ---, at most 64
 KiB. Notes with invalid or unclosed ones are left out and named in "warnings".
+
+POST /api/properties and set_properties change properties of one note and leave all other
+bytes as they are: order, comments, blank lines, line ends, and the text. A value is a string,
+a number, a boolean, or a list of these, which replaces the whole list. Names match without
+letter case. The quotes and the form of a list stay as they are; a new property goes to the end,
+with quotes only if YAML needs them, and a new list in lines with "  - ". A leading # of tags is
+dropped. A note without properties gets them at the top. If all is as asked, nothing is stored,
+so repeating is safe. Refused with 409, change these with /api/edit or edit_note:
+  - a property that has properties of its own, a value on several lines, a YAML tag, or a list
+    with more than simple values, or that is there twice in different letter case
+  - frontmatter with YAML anchors or aliases, or that is not valid, not a mapping, or not closed
+null, objects and lists in lists are refused with 400, and so is a name that is in both set
+and remove. The result is read again and compared before it is stored. When somebody later
+changes a property in Obsidian itself, that may write all of the frontmatter anew.
 `),
 		Example: strings.TrimSpace(`
   ob1 api --listen 127.0.0.1:27123
@@ -337,6 +354,7 @@ KiB. Notes with invalid or unclosed ones are left out and named in "warnings".
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -G http://127.0.0.1:27123/api/properties -d where=status=reading -d missing=rating -d field=author
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" --data-binary '- new entry' http://127.0.0.1:27123/api/append/log.md
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -d '{"old": "- [ ] call Ann", "new": "- [x] call Ann"}' http://127.0.0.1:27123/api/edit/todo.md
+  curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -d '{"path": "books/a.md", "set": {"status": "done", "tags": ["book"]}, "remove": ["rating"]}' http://127.0.0.1:27123/api/properties
   curl -H "Authorization: Bearer $OB1_SAFE_NOTES_TOKEN" -H "If-Match: $ETAG" -d '{"from": "a.md", "to": "archive/a.md"}' http://127.0.0.1:27123/api/rename
 `),
 		RunE: func(cmd *cobra.Command, _ []string) error {

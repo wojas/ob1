@@ -89,6 +89,14 @@ func TestNoteCommands(t *testing.T) {
 	}
 	n.fails("name=value", "", "query", "where=status")
 	n.ok("books/a.md", "", "query")
+	if out := n.ok("", "", "set", "books/a.md", "status=a = b", "pages=5", `tags=["#x", "-y"]`, "n=007", "s=\"5\"", "text=z"); out != "changed: books/a.md\n  status: reading -> a = b\n  pages: 400 -> 5\n  text: \"x\\ny.md\" -> z\n  n: added 007\n  s: added 5\n  tags: added [x, -y]\n" {
+		t.Fatalf("set: %q", out)
+	}
+	n.ok("nothing to change: books/a.md\n", "", "set", "books/a.md", "pages=5")
+	n.ok("  text: removed\n", "", "unset", "books/a.md", "text", "-n")
+	n.h.get("books/a.md").require(t, http.StatusOK, "---\nstatus: a = b\npages: 5\nn: \"007\"\ns: \"5\"\ntags:\n  - x\n  - -y\n---\n")
+	n.fails("given twice", "", "set", "books/a.md", "a=1", "A=2")
+	n.fails("NAME=VALUE", "", "set", "books/a.md", "a")
 	n.ok("", "", "rm", "books/a.md")
 	n.ok("INCOMPLETE: There is more", "", "grep", "b", "path=Garden/b.md", "limit=1")
 	n.ok(plan, "", "grep", "call", "files_only=true")

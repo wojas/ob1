@@ -47,6 +47,10 @@ type noteQuery struct {
 }
 
 func (s *Server) handleProperties(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		s.handleSetProperties(w, r)
+		return
+	}
 	query, err := parseNoteQuery(r)
 	if err != nil {
 		writeHTTPError(w, err)

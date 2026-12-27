@@ -102,6 +102,17 @@ Letter case does not matter, `400` equals `400.0`, a `#` before a tag is ignored
 target, note name or alias. Not possible: ranges of dates or numbers, and tags in the text.
 Notes in `warnings` have wrong YAML or were not read: they can match too.
 
+`POST` sets and removes properties of one note, and leaves every other byte of it as it is:
+
+```sh
+api -d '{"path": "projects/Garden.md", "set": {"status": "done", "tags": ["home"]}, "remove": ["rating"]}' "$base/properties"
+```
+
+A value is a string, number, boolean, or a list of these, which replaces the whole list. It needs no ETag, and
+repeating it is safe: `changes` is empty if all was as asked. `409` for nested properties, values
+on several lines, YAML anchors and wrong YAML: use edit for these. Obsidian may write all properties
+anew when somebody changes one there.
+
 ## Edit and append
 
 - Edit compares exact bytes, without patterns; spaces and case count. A note with `\r\n` line

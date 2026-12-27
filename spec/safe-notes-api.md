@@ -992,6 +992,49 @@ All conditions have to hold; without any, all notes match. `name=value` is split
 - As in a search, the contents are not compared with their hash, because most of a note is not read.
 - `503` as for a search.
 
+### `POST /api/properties`
+
+Changes properties of one `.md` file and nothing else in it. The body is JSON:
+
+```json
+{"path": "books/a.md", "set": {"status": "done", "tags": ["book", "poetry"]}, "remove": ["rating"]}
+```
+
+At least one of `set` and `remove` is needed. A value is a string, a number, a boolean, or a list of these, which replaces
+the whole list. The reply has `path`, `etag`, `size` and `changes`, such as
+`["status: develop -> done", "rating: removed", "tags: added [book, poetry]"]`. `If-Match` is optional, as for an edit, and
+so is everything that is said there about changes of other devices. If all is as asked already,
+nothing is stored and `changes` is empty. So a request can be repeated without an `Idempotency-Key`, which has no effect here.
+
+The frontmatter is never written anew. The API finds the bytes of a value from its place in the YAML, and
+replaces these:
+
+- Properties keep their order. New ones come last, sorted by name. Comments, blank lines, indentation, line ends, a byte order mark and
+  the text stay byte for byte. The comments between the items of a list go only if the property is removed,
+  and a comment on the line of a value or item goes with that line.
+- A list in brackets stays one, and so does a list in lines. Items that stay keep their quotes and comments. A new list, or one in
+  the place of a scalar, has lines with `  - `. An empty list is `[]`.
+- If the old value, or all items of the old list, have the same quotes or none, the new one gets the same if it can be
+  written like that. So the text `800` in the place of `400` has no quotes, and the number 5 in the place of `"4"` is `"5"`.
+- Otherwise there are double quotes only if YAML needs them, or if a string would be read as a number, boolean or null. Dates have none.
+- Names match without regard to letter case, and keep their spelling. For `tags` and `tag`, a leading `#` is dropped.
+- A note without frontmatter gets it at the top. After the last property is removed, the two lines `---` stay.
+
+Refused, with nothing changed:
+
+| Status | Reason |
+|---|---|
+| `400` | A value that is null, an object or has a list in a list; a name that is empty, or given twice, also in both `set` and `remove` or in other letter case; a number of 2^53 or more, which is not exact in JSON; more than 100 properties; frontmatter that would be larger than 64 KiB; a path without `.md`. |
+| `404` | The note does not exist. It is not created. |
+| `409` | The property is a mapping, is on several lines, has a YAML tag, is a list with other than scalars (such as `[[link]]` without quotes), or is there twice. The frontmatter has an anchor or alias, is `{in: braces}`, has unusual line breaks, is not valid, or is not closed. |
+| `500` | The check of the result has failed. |
+
+Before anything is stored, the new text is read again, without what the change has found out: every property has to have
+the value and place that it should, and the text after them has to be the same bytes. For example, an
+indented comment after a removed property can become part of a literal text before it. That is found here.
+
+When somebody changes a property in Obsidian itself, that may write all of the frontmatter in another format.
+
 ## Listing Shape
 
 JSON list entries use this shape:
